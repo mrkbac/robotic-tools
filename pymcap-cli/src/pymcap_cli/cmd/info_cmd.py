@@ -556,7 +556,9 @@ def info(
     watch_interval
         Polling interval in seconds for watch mode (default: 0.5).
     link
-        Generate a shareable URL for the web inspector. Incompatible with
+        Generate a shareable URL for the web inspector. Deprecated: the MCAP web
+        inspector will be removed in a future release; open recordings in
+        Digitalis (https://digitalis.marko.im/) instead. Incompatible with
         --json, --compress, and --watch.
 
     Examples
@@ -615,6 +617,10 @@ def info(
 
     # Link output mode
     if link:
+        logger.warning(
+            "--link is deprecated: the MCAP web inspector will be removed in a future "
+            "release. Open recordings in Digitalis (https://digitalis.marko.im/) instead."
+        )
         mode: ScanMode = "exact" if exact_sizes else ("rebuild" if rebuild else "summary")
         for file in files:
             info_data, file_size, label = _load_info(
@@ -701,6 +707,6 @@ def info(
         # Show shareable web inspector link
         mode: ScanMode = "exact" if exact_sizes else ("rebuild" if rebuild else "summary")
         url = generate_link(data, label, file_size, mode)
-        console.print(f"\n[link={url}][dim]View in web inspector[/dim][/]")
+        console.print(f"\n[link={url}][dim]View in web inspector (deprecated)[/dim][/]")
 
     return 0

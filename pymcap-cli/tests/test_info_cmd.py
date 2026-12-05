@@ -104,3 +104,23 @@ def test_info_renders_recording_without_duration(tmp_path: Path) -> None:
 
     assert code == 0
     assert "Duration:" in out.getvalue()
+
+
+def test_info_link_warns_that_the_web_inspector_is_deprecated(
+    image_fixtures: dict[str, Path],
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert info_cmd.info([str(image_fixtures["image_small"])], link=True) == 0
+    assert capsys.readouterr().out.startswith("https://mrkbac.github.io/robotic-tools/view#")
+    assert "--link is deprecated" in caplog.text
+    assert "https://digitalis.marko.im/" in caplog.text
+
+
+def test_info_marks_web_inspector_link_deprecated(image_fixtures: dict[str, Path]) -> None:
+    out = io.StringIO()
+    console = Console(file=out, force_terminal=False, color_system=None, width=200)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(info_cmd, "console", console)
+        assert info_cmd.info([str(image_fixtures["image_small"])]) == 0
+    assert "View in web inspector (deprecated)" in out.getvalue()

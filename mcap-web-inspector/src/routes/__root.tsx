@@ -1,5 +1,7 @@
 import { createRootRoute, Link, Outlet } from "@tanstack/react-router";
 import {
+  Alert,
+  Anchor,
   Container,
   Stack,
   Group,
@@ -59,6 +61,12 @@ function RootLayoutInner() {
             </Title>
             <ColorSchemeToggle />
           </Group>
+          <Alert color="yellow" title="Deprecated">
+            MCAP Web Inspector will be removed in a future release. Open
+            recordings in{" "}
+            <Anchor href="https://digitalis.marko.im/">Digitalis</Anchor>{" "}
+            instead.
+          </Alert>
           <Outlet />
         </Stack>
       </Container>
