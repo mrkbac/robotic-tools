@@ -51,7 +51,11 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
             recording["dataset"] = directories[0]
         if len(directories) > 1:
             recording["session"] = "/".join(directories[1:])
-        recording.update(index.get(path, entry.path) or {})
+        try:
+            fields = index.get(path, entry.path)
+        except FileNotFoundError:
+            continue  # deleted while serving; the other recordings are still listed
+        recording.update(fields or {})
         recordings.append(recording)
     return {"version": 1, "name": library.root.name, "recordings": recordings}
 

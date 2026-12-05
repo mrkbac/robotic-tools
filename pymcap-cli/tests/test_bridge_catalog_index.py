@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import math
+import threading
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
@@ -21,6 +22,7 @@ from pymcap_cli.cmd.bridge._catalog_index import (
 from small_mcap import ChunkIndex, CompressionType, McapWriter, Schema
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 _TIME = """
@@ -276,3 +278,70 @@ def test_catalog_index_samples_json_encoded_foxglove_topics(tmp_path: Path) -> N
     assert preview["topic"] == "/camera/front"
     jpeg = (tmp_path / "cache" / preview["frames"][0]["url"].removeprefix("previews/")).read_bytes()
     assert Image.open(io.BytesIO(jpeg)).size == (240, 180)
+
+
+def test_catalog_index_without_pillow_keeps_topics_and_tracks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing_pillow(_data: bytes, _width: int) -> bytes:
+        raise ImportError("Pillow is not installed")
+
+    monkeypatch.setattr(catalog_index_module, "compressed_image_to_jpeg_thumbnail", missing_pillow)
+    recording = tmp_path / "example.mcap"
+    _write_recording(recording, duration_s=20)
+    index = CatalogIndex(tmp_path / "cache")
+    index.get(recording, "example.mcap")
+    index.wait()
+
+    fields = index.get(recording, "example.mcap")
+
+    assert fields is not None
+    assert fields["messages"] == 20 + 40 + 40 + 2
+    assert [track["topic"] for track in fields["tracks"]] == ["/gps/fix"]
+    assert "previews" not in fields
+    assert "thumbnail" not in fields
+
+
+def test_catalog_index_reports_an_unwritable_cache_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording = tmp_path / "example.mcap"
+    _write_recording(recording, duration_s=10)
+    cache_dir = tmp_path / "cache"
+    cache_dir.write_text("not a directory")
+    index = CatalogIndex(cache_dir)
+
+    assert index.get(recording, "example.mcap") is None
+    index.wait()
+
+    assert "Catalog index failed" in capsys.readouterr().out
+    assert index.get(recording, "example.mcap") is None
+    index.wait()
+    assert capsys.readouterr().out == ""
+
+
+def test_catalog_index_close_stops_a_running_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original_pick_chunks = catalog_index_module.pick_chunks
+
+    def blocking_pick_chunks(*args: Sequence[ChunkIndex] | Sequence[int] | int) -> list[ChunkIndex]:
+        started.set()
+        release.wait(5)
+        return original_pick_chunks(*args)
+
+    monkeypatch.setattr(catalog_index_module, "pick_chunks", blocking_pick_chunks)
+    recording = tmp_path / "example.mcap"
+    _write_recording(recording, duration_s=20)
+    index = CatalogIndex(tmp_path / "cache")
+    index.get(recording, "example.mcap")
+    assert started.wait(5)
+
+    index.close()
+    release.set()
+    index.wait()
+
+    assert list((tmp_path / "cache").iterdir()) == []
+    assert capsys.readouterr().out == ""

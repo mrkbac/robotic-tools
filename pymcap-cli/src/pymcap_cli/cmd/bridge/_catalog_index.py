@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
 from mcap_ros2_support_fast.decoder import DecoderFactory as Ros2DecoderFactory
 from rich.markup import escape
@@ -39,13 +39,46 @@ MAX_IMAGE_TOPICS = 2
 PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
-_NAVSAT_FIX = "sensor_msgs/NavSatFix"
-_FIX_SCHEMAS = frozenset({_NAVSAT_FIX, "foxglove_msgs/LocationFix", "foxglove.LocationFix"})
+_FIX_SCHEMAS = frozenset(
+    {"sensor_msgs/NavSatFix", "foxglove_msgs/LocationFix", "foxglove.LocationFix"}
+)
 _IMAGE_SCHEMAS = frozenset(
     {"sensor_msgs/CompressedImage", "foxglove_msgs/CompressedImage", "foxglove.CompressedImage"}
 )
 _STATUS_NO_FIX = -1
 _CACHE_FORMAT = "catalog-index-v2"
+
+
+class IndexingStoppedError(Exception):
+    """Raised inside an indexing job once its ``CatalogIndex`` is closed."""
+
+
+@runtime_checkable
+class _FixMessage(Protocol):
+    """A decoded ROS 2 ``NavSatFix`` or ``LocationFix``."""
+
+    latitude: float
+    longitude: float
+
+
+class _NavSatStatus(Protocol):
+    status: int
+
+
+@runtime_checkable
+class _NavSatFixMessage(_FixMessage, Protocol):
+    status: _NavSatStatus
+
+
+class _ImageMessage(Protocol):
+    """A decoded ROS 2 ``CompressedImage``."""
+
+    data: bytes
+
+
+# ROS 2 CDR messages decode to objects; JSON messages (foxglove schemas) decode to dicts.
+_DecodedFix: TypeAlias = "_FixMessage | dict[str, JsonValue]"
+_DecodedImage: TypeAlias = "_ImageMessage | dict[str, JsonValue]"
 
 
 def sample_count(duration_ns: int) -> int:
@@ -113,34 +146,44 @@ def ns_to_rfc3339(timestamp_ns: int) -> str:
 
 
 class _Decoders:
-    """ROS 2 CDR messages decode to objects, JSON messages (foxglove schemas) to dicts."""
-
     def __init__(self) -> None:
         self._factories = (Ros2DecoderFactory(), JSONDecoderFactory())
 
-    def decoder_for(
+    def fix_decoder_for(
         self, message_encoding: str, schema: Schema | None
-    ) -> Callable[[bytes | memoryview], Any] | None:
+    ) -> Callable[[bytes | memoryview], _DecodedFix] | None:
+        for factory in self._factories:
+            if (decoder := factory.decoder_for(message_encoding, schema)) is not None:
+                return decoder
+        return None
+
+    def image_decoder_for(
+        self, message_encoding: str, schema: Schema | None
+    ) -> Callable[[bytes | memoryview], _DecodedImage] | None:
         for factory in self._factories:
             if (decoder := factory.decoder_for(message_encoding, schema)) is not None:
                 return decoder
         return None
 
 
-def _fix_to_point(decoded: Any, is_navsat_fix: bool) -> tuple[float, float] | None:
+def _fix_to_point(decoded: _DecodedFix) -> tuple[float, float] | None:
     if isinstance(decoded, dict):
         latitude, longitude = decoded.get("latitude"), decoded.get("longitude")
         status = decoded.get("status")
         status = status.get("status") if isinstance(status, dict) else None
-    else:
+    elif isinstance(decoded, _FixMessage):
         latitude, longitude = decoded.latitude, decoded.longitude
-        status = decoded.status.status if is_navsat_fix else None
+        status = decoded.status.status if isinstance(decoded, _NavSatFixMessage) else None
+    else:
+        return None
     if not isinstance(latitude, int | float) or not isinstance(longitude, int | float):
+        return None
+    if status is not None and not isinstance(status, int):
         return None
     return fix_to_point(float(latitude), float(longitude), status)
 
 
-def _frame_data(decoded: Any) -> bytes:
+def _frame_data(decoded: _DecodedImage) -> bytes:
     if not isinstance(decoded, dict):
         return bytes(decoded.data)
     data = decoded.get("data")
@@ -190,9 +233,18 @@ def _topics(recording: McapFile) -> list[JsonValue]:
 
 
 def _sample(
-    recording: McapFile, out_dir: Path, url_prefix: str, origin_ns: int | None
+    recording: McapFile,
+    out_dir: Path,
+    url_prefix: str,
+    origin_ns: int | None,
+    *,
+    has_previews: bool,
+    stop: threading.Event,
 ) -> dict[str, JsonValue]:
-    """GPS tracks and preview frames from evenly picked chunks, one message per topic each."""
+    """GPS tracks and preview frames from evenly picked chunks, one message per topic each.
+
+    Raises IndexingStoppedError once ``stop`` is set.
+    """
     summary = recording.summary
     assert summary is not None
     decoders = _Decoders()
@@ -207,12 +259,12 @@ def _sample(
         if schema_by_channel[channel.id] not in _FIX_SCHEMAS | _IMAGE_SCHEMAS:
             return False
         schema = summary.schemas.get(channel.schema_id)
-        return decoders.decoder_for(channel.message_encoding, schema) is not None
+        return decoders.fix_decoder_for(channel.message_encoding, schema) is not None
 
     channels = [channel for channel in summary.channels.values() if is_sampled(channel)]
     gps = [channel for channel in channels if schema_by_channel[channel.id] in _FIX_SCHEMAS]
     image_messages: dict[str, int] = {}
-    for channel in channels:
+    for channel in channels if has_previews else ():
         if schema_by_channel[channel.id] in _IMAGE_SCHEMAS:
             image_messages[channel.topic] = image_messages.get(channel.topic, 0) + counts.get(
                 channel.id, 0
@@ -237,6 +289,8 @@ def _sample(
     points: dict[str, list[list[float]]] = {channel.topic: [] for channel in gps}
     frames: dict[str, list[tuple[int, bytes]]] = {topic: [] for topic in cameras}
     for chunk in chunks:
+        if stop.is_set():
+            raise IndexingStoppedError
         done: set[str] = set()
         for schema, channel, message in recording.read_message(
             lambda channel, _schema: channel.id in channel_ids,
@@ -245,18 +299,19 @@ def _sample(
         ):
             if channel.topic in done:
                 continue
-            decoder = decoders.decoder_for(channel.message_encoding, schema)
-            assert decoder is not None
-            decoded = decoder(message.data)
             if channel.topic in points:
-                point = _fix_to_point(decoded, _schema_name(schema) == _NAVSAT_FIX)
+                fix_decoder = decoders.fix_decoder_for(channel.message_encoding, schema)
+                assert fix_decoder is not None
+                point = _fix_to_point(fix_decoder(message.data))
                 if point is None:
                     continue  # a later fix in this chunk may be valid
                 track = points[channel.topic]
                 if not track or track[-1] != list(point):
                     track.append(list(point))
             else:
-                data = _frame_data(decoded)
+                image_decoder = decoders.image_decoder_for(channel.message_encoding, schema)
+                assert image_decoder is not None
+                data = _frame_data(image_decoder(message.data))
                 if not data:
                     continue
                 frames[channel.topic].append((message.log_time, data))
@@ -272,6 +327,8 @@ def _sample(
     for camera_index, topic in enumerate(cameras):
         rendered: list[JsonValue] = []
         for log_time_ns, data in frames[topic]:
+            if stop.is_set():
+                raise IndexingStoppedError
             try:
                 jpeg = compressed_image_to_jpeg_thumbnail(data, PREVIEW_WIDTH)
             except (OSError, ValueError):
@@ -298,9 +355,18 @@ def _sample(
 
 
 def index_recording(
-    path: Path, out_dir: Path, url_prefix: str, now_ns: int
+    path: Path,
+    out_dir: Path,
+    url_prefix: str,
+    now_ns: int,
+    *,
+    has_previews: bool,
+    stop: threading.Event,
 ) -> dict[str, JsonValue]:
-    """Catalog fields for one MCAP; preview JPEGs are written below ``out_dir``."""
+    """Catalog fields for one MCAP; preview JPEGs are written below ``out_dir``.
+
+    Raises IndexingStoppedError once ``stop`` is set.
+    """
     with McapFile.open(path) as recording:
         summary = recording.summary
         if summary is None:
@@ -312,8 +378,9 @@ def index_recording(
         if bounds is not None:
             fields["start"] = ns_to_rfc3339(bounds[0])
             fields["end"] = ns_to_rfc3339(bounds[1])
+        origin_ns = None if bounds is None else bounds[0]
         fields.update(
-            _sample(recording, out_dir, url_prefix, None if bounds is None else bounds[0])
+            _sample(recording, out_dir, url_prefix, origin_ns, has_previews=has_previews, stop=stop)
         )
         return fields
 
@@ -339,10 +406,11 @@ class CatalogIndex:
         self._pending: dict[str, Future[None]] = {}
         self._failed: set[str] = set()
         self._done = 0
+        self._stop = threading.Event()
         # Previews depend on Pillow, so an index made without it is redone once it is installed.
-        has_pillow = _has_pillow()
-        self._format = f"{_CACHE_FORMAT}-{'previews' if has_pillow else 'no-previews'}"
-        if not has_pillow:
+        self._has_previews = _has_pillow()
+        self._format = f"{_CACHE_FORMAT}-{'previews' if self._has_previews else 'no-previews'}"
+        if not self._has_previews:
             console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli[bridge,image]")
 
     def get(self, path: Path, label: str) -> dict[str, JsonValue] | None:
@@ -374,20 +442,34 @@ class CatalogIndex:
         wait(futures)
 
     def close(self) -> None:
+        """Cancel queued jobs and stop running ones; their partial output is discarded."""
+        self._stop.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _index(self, path: Path, key: str, label: str) -> None:
         started = time.monotonic()
         tmp_dir = self.cache_dir / f"{key}.tmp-{threading.get_ident()}"
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        tmp_dir.mkdir(parents=True)
         try:
-            fields = index_recording(path, tmp_dir, f"previews/{key}", time.time_ns())
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir.mkdir(parents=True)
+            fields = index_recording(
+                path,
+                tmp_dir,
+                f"previews/{key}",
+                time.time_ns(),
+                has_previews=self._has_previews,
+                stop=self._stop,
+            )
             (tmp_dir / "summary.json").write_text(json.dumps(fields))
             try:
                 tmp_dir.replace(self.cache_dir / key)
             except OSError:
                 shutil.rmtree(tmp_dir, ignore_errors=True)  # another server indexed it first
+        except IndexingStoppedError:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            with self._lock:
+                self._pending.pop(key, None)
+            return
         except Exception as exc:  # noqa: BLE001 - one bad file must not stop the catalog
             shutil.rmtree(tmp_dir, ignore_errors=True)
             with self._lock:

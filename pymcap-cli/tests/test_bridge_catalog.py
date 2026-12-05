@@ -11,8 +11,8 @@ from urllib.parse import urljoin, urlsplit
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pytest
-from pymcap_cli.cmd.bridge._catalog import CatalogServer, parse_range
-from pymcap_cli.cmd.bridge._catalog_index import ns_to_rfc3339
+from pymcap_cli.cmd.bridge._catalog import CatalogServer, create_catalog, parse_range
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, ns_to_rfc3339
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from small_mcap import McapWriter
 
@@ -271,3 +271,18 @@ def test_catalog_server_does_not_serve_unknown_paths(
     response, _ = _request(server, path)
 
     assert response.status == 404
+
+
+def test_create_catalog_skips_a_recording_deleted_while_serving(tmp_path: Path) -> None:
+    kept = tmp_path / "example.mcap"
+    deleted = tmp_path / "example 2.mcap"
+    _write_mcap(kept, "/LIDAR_TOP", [1_700_000_000_000_000_000])
+    _write_mcap(deleted, "/LIDAR_TOP", [1_700_000_000_000_000_000])
+    library = RecordingLibrary.from_paths((kept, deleted))
+    deleted.unlink()
+    index = CatalogIndex(tmp_path / "cache")
+
+    catalog = create_catalog(library, index)
+
+    index.close()
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
