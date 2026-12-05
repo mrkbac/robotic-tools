@@ -704,9 +704,4 @@ def info(
             )
         )
 
-        # Show shareable web inspector link
-        mode: ScanMode = "exact" if exact_sizes else ("rebuild" if rebuild else "summary")
-        url = generate_link(data, label, file_size, mode)
-        console.print(f"\n[link={url}][dim]View in web inspector (deprecated)[/dim][/]")
-
     return 0

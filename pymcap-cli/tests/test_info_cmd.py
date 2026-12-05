@@ -117,10 +117,10 @@ def test_info_link_warns_that_the_web_inspector_is_deprecated(
     assert "https://digitalis.marko.im/" in caplog.text
 
 
-def test_info_marks_web_inspector_link_deprecated(image_fixtures: dict[str, Path]) -> None:
+def test_info_omits_web_inspector_link_by_default(image_fixtures: dict[str, Path]) -> None:
     out = io.StringIO()
     console = Console(file=out, force_terminal=False, color_system=None, width=200)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(info_cmd, "console", console)
         assert info_cmd.info([str(image_fixtures["image_small"])]) == 0
-    assert "View in web inspector (deprecated)" in out.getvalue()
+    assert "web inspector" not in out.getvalue()
