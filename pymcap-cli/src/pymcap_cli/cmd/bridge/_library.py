@@ -118,6 +118,9 @@ _INDEX_HTML = """\
 <body>
   <main>
     <h1>MCAP recordings</h1>
+    <p class="deprecation" role="note"><strong>Deprecated:</strong> this recording browser
+      will be removed in a future release. Browse these recordings in
+      <a id="digitalis" href="https://digitalis.marko.im/">Digitalis</a> instead.</p>
     <p class="muted">Open one recording, or select several to merge them by log time.</p>
     <div class="toolbar">
       <a id="open" class="button" aria-disabled="true">Open selected in Foxglove</a>
@@ -228,6 +231,13 @@ select {
 .path:hover { color: var(--accent); text-decoration: underline; }
 .details { margin-top: .15rem; font-size: 12px; }
 .size { color: var(--muted); white-space: nowrap; }
+.deprecation {
+  padding: .6rem .8rem;
+  border: 1px solid #d8a723;
+  border-radius: 6px;
+  background: color-mix(in srgb, #d8a723 15%, var(--card));
+}
+.deprecation a { color: var(--accent); }
 """
 
 _APP_JS = """\
@@ -236,6 +246,12 @@ _APP_JS = """\
   const status = document.getElementById("status");
   const open = document.getElementById("open");
   const preset = document.getElementById("preset");
+
+  // The catalog server listens on the next port (`--port` + 1).
+  const catalog = new URL("/catalog.json", window.location.href);
+  catalog.port = String(Number(catalog.port || (catalog.protocol === "https:" ? 443 : 80)) + 1);
+  document.getElementById("digitalis").href =
+    `https://digitalis.marko.im/?catalog=${encodeURIComponent(catalog.toString())}`;
 
   const selected = () =>
     [...document.querySelectorAll('input[name="recording"]:checked')].map((item) => item.value);

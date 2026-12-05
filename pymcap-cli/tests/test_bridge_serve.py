@@ -245,7 +245,7 @@ def test_serve_fast_and_low_presets_scale_video(
     assert resolved_options[-1]["scale"] == 720
 
 
-def test_serve_single_file_launches_library_unless_disabled(
+def test_serve_launches_digitalis_catalog_unless_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -265,7 +265,9 @@ def test_serve_single_file_launches_library_unless_disabled(
         )
         == 0
     )
-    assert launched == ["http://127.0.0.1:9090/"]
+    assert launched == [
+        "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json"
+    ]
 
     launched.clear()
     assert (
@@ -377,4 +379,23 @@ def test_serve_prints_digitalis_catalog_link_on_next_port(
     assert "http://127.0.0.1:9091/catalog.json" in output
     assert (
         "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json" in output
+    )
+
+
+def test_serve_warns_that_the_web_view_is_deprecated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recording = tmp_path / "example.mcap"
+    recording.write_bytes(b"not opened during startup")
+    monkeypatch.setattr(serve_module, "resolve_playback_transform_config", lambda **_kw: None)
+    _patch_library_server(monkeypatch)
+
+    assert serve_module.serve([str(recording)], port=9090, no_browser=True) == 0
+    warning = capsys.readouterr().out.split("Deprecated:", 1)[1]
+    assert "web view will be removed" in warning
+    assert (
+        "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json"
+        in warning
     )

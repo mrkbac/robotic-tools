@@ -1482,3 +1482,11 @@ def test_recording_session_speed_change_restarts_at_active_clock(
     assert restarts == [(12_000_000_000, True)]
     assert state.playback_speed == 1
     assert state.did_seek is False
+
+
+def test_library_ui_shows_deprecation_banner_linking_to_digitalis() -> None:
+    assert '<p class="deprecation" role="note"><strong>Deprecated:</strong>' in _INDEX_HTML
+    assert '<a id="digitalis" href="https://digitalis.marko.im/">' in _INDEX_HTML
+    assert 'document.getElementById("digitalis").href' in _APP_JS
+    assert "https://digitalis.marko.im/?catalog=" in _APP_JS
+    assert "encodeURIComponent(catalog.toString())" in _APP_JS

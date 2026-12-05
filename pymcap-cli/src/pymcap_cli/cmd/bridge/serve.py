@@ -416,10 +416,12 @@ def serve(
 ) -> int:
     """Host MCAP files or a recording directory for Foxglove clients.
 
-    Every input opens through the same recording browser. Each Foxglove connection
-    gets an independent playback timeline and accepts repeated ``file=`` query
-    parameters at ``/ws``. A Lichtblick/Digitalis ``catalog.json`` with ranged MCAP
-    downloads is served on the next port (``--port`` + 1).
+    Each Foxglove connection at ``/ws`` gets an independent playback timeline and
+    accepts repeated ``file=`` query parameters. A Lichtblick/Digitalis
+    ``catalog.json`` with ranged MCAP downloads is served on the next port
+    (``--port`` + 1); browse recordings through the printed Digitalis link, which
+    also opens on start unless ``--no-browser`` is given. The HTML recording
+    browser on ``--port`` is deprecated and will be removed in a future release.
 
     Examples
     --------
@@ -517,11 +519,15 @@ def serve(
             for url in urls:
                 console.print(f"  [bold]{url}[/]")
             catalog_url = f"http://{hosts[0]}:{catalog_server.port}/catalog.json"
+            digitalis_url = f"https://digitalis.marko.im/?catalog={quote(catalog_url, safe='')}"
             console.print(
                 f"[green]Serving Digitalis catalog at[/] [bold]{catalog_url}[/]", soft_wrap=True
             )
+            console.print(f"  [bold]{digitalis_url}[/]", soft_wrap=True)
             console.print(
-                f"  [bold]https://digitalis.marko.im/?catalog={quote(catalog_url, safe='')}[/]",
+                "[yellow]Deprecated:[/] the recording library web view will be removed in a "
+                "future release. Browse recordings in Digitalis instead: "
+                f"[bold]{digitalis_url}[/]",
                 soft_wrap=True,
             )
             console.print(
@@ -534,7 +540,7 @@ def serve(
                     "protect remote access with a trusted network or reverse proxy."
                 )
             if not no_browser:
-                _launch_url(urls[0])
+                _launch_url(digitalis_url)
             stop_requested = asyncio.Event()
             loop = asyncio.get_running_loop()
             installed_signals: list[signal.Signals] = []

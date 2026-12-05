@@ -77,7 +77,7 @@ The remaining environment reads are platform inputs, not pymcap-cli settings:
 | External environment variable | Use |
 | --- | --- |
 | `AMENT_PREFIX_PATH` | ROS 2 message-definition discovery; use `--extra-path` / `-I` to add explicit roots |
-| `DISPLAY`, `WAYLAND_DISPLAY` | Detect whether `bridge serve` can auto-open its browser UI; `--no-browser` disables auto-open |
+| `DISPLAY`, `WAYLAND_DISPLAY` | Detect whether `bridge serve` can auto-open its Digitalis catalog link; `--no-browser` disables auto-open |
 | `WT_SESSION`, `ConEmuPID`, `ConEmuBuild`, `TERM_PROGRAM` | Detect terminal support for OSC progress reporting |
 
 ## Why pymcap-cli over the official Go CLI?
@@ -1110,10 +1110,10 @@ pymcap-cli bridge play first.mcap second.mcap --target localhost --speed 2
 # The bridge target can come from the environment
 PYMCAP_BRIDGE=localhost pymcap-cli bridge play recording.mcap -t '/camera/.*'
 
-# Host an MCAP through the minimal Foxglove launcher
+# Host an MCAP for Foxglove and Digitalis
 pymcap-cli bridge serve recording.mcap
 
-# Browse a directory and open one or more recordings in Foxglove
+# Serve a directory; browse it through the printed Digitalis catalog link
 pymcap-cli bridge serve /data/recordings --port 9090
 
 # Compress images and point clouds just in time while serving (no temporary MCAP)
@@ -1144,15 +1144,21 @@ measurements.
 and releases per-channel codec state after the last subscriber leaves. For
 `bridge play`, `--only-subscribed` uses the target's `connectionGraph` capability to
 follow consumers dynamically and pauses playback while no selected topic has one.
-`bridge serve` always serves the same minimal recording launcher. Passing explicit
-files shows only those files; passing a directory discovers recordings beneath it.
-Opening one file or a multi-file selection launches Foxglove Desktop through
-`foxglove://open`. Pass `--no-browser` for headless operation. Playback loops by
-default; pass `--no-loop` to play each connection once. Its default port is 8766,
-avoiding the official Foxglove bridge default on 8765.
+`bridge serve` also serves a Lichtblick/Digitalis `catalog.json` on the next port
+(`--port` + 1) and prints a `https://digitalis.marko.im/?catalog=…` link, which
+opens on start; this is the way to browse served recordings. Passing explicit
+files serves only those files; passing a directory discovers recordings beneath it.
+Pass `--no-browser` for headless operation. Playback loops by default; pass
+`--no-loop` to play each connection once. Its default port is 8766, avoiding the
+official Foxglove bridge default on 8765.
 
-The launcher loads indexed start/end time, duration, message count, and channel
-count after the file list appears. This reads and caches each MCAP footer/summary
+> **Deprecated:** the HTML recording launcher on `--port` (`http://127.0.0.1:8766/`)
+> still works but will be removed in a future release. Use the Digitalis catalog
+> link instead. The `/ws` Foxglove endpoint is not affected.
+
+The deprecated launcher opens one file or a multi-file selection in Foxglove
+Desktop through `foxglove://open`. It loads indexed start/end time, duration,
+message count, and channel count after the file list appears. This reads and caches each MCAP footer/summary
 by file size and modification time; it does not scan message data, so the work
 scales with the number and summary sizes of files rather than their total payload
 size. An unindexed or incomplete file shows `No indexed summary` instead of
