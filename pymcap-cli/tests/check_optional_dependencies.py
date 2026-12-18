@@ -26,6 +26,15 @@ SCENARIOS = (
         ),
     ),
     Scenario("bridge-proxy", ("pymcap-cli", "bridge", "proxy", "--help")),
+    Scenario(
+        "bridge",
+        (
+            "python",
+            "-c",
+            "import robo_ws_bridge.webtransport; "
+            "from pymcap_cli.cmd.bridge._webtransport import create_webtransport_listener",
+        ),
+    ),
     Scenario("draco", ("python", "-c", "import DracoPy; import mcap_codec_support.pointcloud")),
     Scenario("image", ("pymcap-cli", "export-images", "--help")),
     Scenario("plot", ("pymcap-cli", "plot", "--help")),

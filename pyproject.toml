@@ -5,6 +5,7 @@ requires-python = ">=3.10"
 
 [dependency-groups]
 dev = [
+    "coverage-conditional-plugin>=0.9.0",
     "import-linter>=2.15",
     "jsonschema>=4.26.0",
     "jsonschema-gentypes>=2.13.0",
@@ -174,6 +175,17 @@ ignore_imports = [
     "digitalis.reader.websocket -> robo_ws_bridge.ws_types",
     "digitalis.reader.websocket.source -> robo_ws_bridge",
     "digitalis.reader.websocket.source -> robo_ws_bridge.ws_types",
+]
+
+[[tool.importlinter.contracts]]
+name = "WebTransport dependencies stay in the robo_ws_bridge webtransport modules"
+type = "forbidden"
+source_modules = ["robo_ws_bridge", "pymcap_cli", "digitalis"]
+forbidden_modules = ["aiopquic", "cryptography"]
+allow_indirect_imports = true
+ignore_imports = [
+    "robo_ws_bridge.webtransport -> aiopquic",
+    "robo_ws_bridge._webtransport_certificate -> cryptography",
 ]
 
 [[tool.importlinter.contracts]]
