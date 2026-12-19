@@ -68,7 +68,6 @@ jobs:
           - { dir: pointcloud2, cov: true, config: pointcloud2/pyproject.toml, submodules: false }
           - { dir: pureini, cov: false, config: pyproject.toml, submodules: false }
           - { dir: robo-ws-bridge, cov: true, config: robo-ws-bridge/pyproject.toml, submodules: false }
-          - { dir: digitalis, cov: true, config: digitalis/pyproject.toml, submodules: false }
 
     name: test (${{ matrix.package.dir }}, ${{ matrix.python-version }})
 
