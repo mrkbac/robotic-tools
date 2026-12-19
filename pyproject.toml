@@ -402,6 +402,8 @@ ignore = [
 "*/benchmarks/*" = ["T201", "INP001", "PLC0415", "PTH123"]
 "*/examples/*" = ["T201", "INP001", "BLE001"]
 "scripts/*.py" = ["INP001"]
+# Package-root conftest: a tests/conftest.py would clash with other packages' tests.conftest
+"mcap-codec-support/conftest.py" = ["INP001"]
 # Typer commands - function call in defaults is required pattern
 "*/cmd/*_cmd.py" = ["B008", "B904", "TC003"]
 # jsonschema-gentypes emits `Literal["a"] | Literal["b"]`; collapsing it would dirty
