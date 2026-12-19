@@ -36,7 +36,7 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
     recordings: list[JsonValue] = []
     for entry in library.recordings():
         path = library.resolve([entry.path])[0]
-        # ponytail: rosbag2 split directories are skipped; a remote-file source is one MCAP.
+        # rosbag2 split directories are skipped: a remote-file source is one MCAP.
         if path.is_dir():
             continue
         relative = PurePosixPath(entry.path)
