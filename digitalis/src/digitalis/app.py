@@ -1,5 +1,6 @@
 import argparse
 import os
+from pathlib import Path
 
 
 def _configure_for_ssh() -> None:
@@ -14,8 +15,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Digitalis - MCAP Topic Browser")
     parser.add_argument(
         "file_or_url",
-        help="Path to MCAP file or WebSocket URL to browse",
+        help="Path to MCAP file, WebSocket URL (ws://) or WebTransport URL (https://) to browse",
         default="ws://localhost:8765",
+    )
+    parser.add_argument(
+        "--certificate",
+        type=Path,
+        help=(
+            "PEM certificate a WebTransport server must present, such as the bridge's "
+            "self-signed one. Default: trust the system roots."
+        ),
     )
     args = parser.parse_args()
 
@@ -23,7 +32,7 @@ def main() -> None:
     from digitalis._runtime import DigitalisApp, configure_logging  # noqa: PLC0415
 
     configure_logging()
-    DigitalisApp(args.file_or_url).run()
+    DigitalisApp(args.file_or_url, certificate_file=args.certificate).run()
 
 
 if __name__ == "__main__":

@@ -32,8 +32,9 @@ uv add digitalis
 ## Data Sources
 
 - Local MCAP files
-- HTTP/HTTPS URLs to MCAP files
 - WebSocket streams (Foxglove WebSocket protocol)
+- WebTransport streams (`https://`, served by `pymcap-cli bridge proxy`). On weak
+  links, small topics keep flowing while images slow down.
 
 ## Usage
 
@@ -51,6 +52,9 @@ uvx digitalis https://example.com/data.mcap
 
 # Connect to a WebSocket stream
 uvx digitalis ws://localhost:8765
+
+# Connect over WebTransport (Python 3.12+), trusting the bridge's self-signed certificate
+uvx 'digitalis[webtransport]' https://robot.local:8766/ --certificate webtransport-cert.pem
 ```
 
 ## Controls

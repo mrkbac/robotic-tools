@@ -2,6 +2,7 @@ import logging
 import time
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import ClassVar
 
 from textual import events, on
@@ -111,7 +112,7 @@ class DataScreen(Screen[None]):
     topics: reactive[list[Topic]] = reactive([])
     _previous_topic: Topic | None = None
 
-    def __init__(self, file_or_url: str) -> None:
+    def __init__(self, file_or_url: str, *, certificate_file: Path | None = None) -> None:
         super().__init__()
         self.title = "Digitalis 🪻"
         self.sub_title = file_or_url
@@ -124,6 +125,7 @@ class DataScreen(Screen[None]):
             on_source_info=self.on_source_info,
             on_time=self.on_time_update,
             on_status=self.on_status_update,
+            certificate_file=certificate_file,
         )
 
     def on_source_info(self, source_info: SourceInfo) -> None:

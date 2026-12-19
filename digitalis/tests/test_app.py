@@ -1,6 +1,7 @@
 import os
 import runpy
 import sys
+from pathlib import Path
 from types import ModuleType
 
 from digitalis.app import _configure_for_ssh, main
@@ -33,8 +34,8 @@ def test_main_configures_logging_and_runs_app(monkeypatch) -> None:
     runtime = ModuleType("digitalis._runtime")
 
     class FakeApp:
-        def __init__(self, file_or_url: str) -> None:
-            events.append(f"init:{file_or_url}")
+        def __init__(self, file_or_url: str, *, certificate_file: Path | None) -> None:
+            events.append(f"init:{file_or_url}:{certificate_file}")
 
         def run(self) -> None:
             events.append("run")
@@ -47,8 +48,19 @@ def test_main_configures_logging_and_runs_app(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["digitalis", "recording.mcap"])
 
     main()
+    monkeypatch.setattr(
+        sys, "argv", ["digitalis", "https://robot.local:8766/", "--certificate", "robot.pem"]
+    )
+    main()
 
-    assert events == ["logging", "init:recording.mcap", "run"]
+    assert events == [
+        "logging",
+        "init:recording.mcap:None",
+        "run",
+        "logging",
+        "init:https://robot.local:8766/:robot.pem",
+        "run",
+    ]
 
 
 def test_module_entrypoint_calls_main(monkeypatch) -> None:

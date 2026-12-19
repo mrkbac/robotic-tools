@@ -37,9 +37,13 @@ dependencies = [
     # only available on mac arm
     "textual-speedups>=0.2.0 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "typing-extensions>=4.14.1",
-    "robo-ws-bridge",
+    "robo-ws-bridge>=0.13.0",
     "websockets>=15.0.1",
 ]
+
+[project.optional-dependencies]
+# WebTransport (https:// URLs) needs Python 3.12+ on Linux x86_64/aarch64 or macOS arm64.
+webtransport = ["robo-ws-bridge[webtransport]>=0.13.0"]
 
 [project.urls]
 Homepage = "https://github.com/mrkbac/robotic-tools"

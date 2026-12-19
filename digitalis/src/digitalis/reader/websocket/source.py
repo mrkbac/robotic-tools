@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from mcap_ros2_support_fast.decoder import DecoderFactory
@@ -33,6 +34,7 @@ class WebSocketSource(WebSocketBridgeClient, Source):
         min_retry_delay: float = 1.0,
         max_retry_delay: float = 30.0,
         backoff_factor: float = 2.0,
+        certificate_file: Path | None = None,
     ) -> None:
         WebSocketBridgeClient.__init__(
             self,
@@ -41,6 +43,7 @@ class WebSocketSource(WebSocketBridgeClient, Source):
             min_retry_delay=min_retry_delay,
             max_retry_delay=max_retry_delay,
             backoff_factor=backoff_factor,
+            certificate_file=certificate_file,
         )
         Source.__init__(
             self,

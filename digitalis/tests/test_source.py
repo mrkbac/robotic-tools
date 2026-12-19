@@ -1,6 +1,7 @@
 """Tests for reader source selection and defaults."""
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from digitalis import reader
@@ -41,7 +42,24 @@ class _FakeSource(Source):
 
 
 class _FakeWebSocketSource(_FakeSource):
-    pass
+    def __init__(
+        self,
+        path: str,
+        *,
+        on_message: Callable[[MessageEvent], None],
+        on_source_info: Callable[[SourceInfo], None],
+        on_time: Callable[[int], None],
+        on_status: Callable[[SourceStatus], None],
+        certificate_file: Path | None,
+    ) -> None:
+        super().__init__(
+            path,
+            on_message=on_message,
+            on_source_info=on_source_info,
+            on_time=on_time,
+            on_status=on_status,
+        )
+        self.certificate_file = certificate_file
 
 
 class _FakeMcapSource(_FakeSource):
@@ -53,6 +71,7 @@ class _FakeMcapSource(_FakeSource):
     [
         ("ws://localhost:8765", _FakeWebSocketSource),
         ("wss://example.test", _FakeWebSocketSource),
+        ("https://robot.local:8766/", _FakeWebSocketSource),
         ("recording.mcap", _FakeMcapSource),
     ],
 )
@@ -71,3 +90,21 @@ def test_create_source_selects_transport(
     assert isinstance(source, expected_type)
     assert source.path == path
     assert source.get_status() is SourceStatus.READY
+
+
+def test_create_source_passes_certificate_to_webtransport_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reader, "WebSocketSource", _FakeWebSocketSource)
+
+    source = reader.create_source(
+        "https://robot.local:8766/",
+        lambda _event: None,
+        lambda _info: None,
+        lambda _time: None,
+        lambda _status: None,
+        certificate_file=Path("robot.pem"),
+    )
+
+    assert isinstance(source, _FakeWebSocketSource)
+    assert source.certificate_file == Path("robot.pem")

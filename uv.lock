@@ -786,6 +786,11 @@ dependencies = [
     { name = "websockets", version = "17.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
+[package.optional-dependencies]
+webtransport = [
+    { name = "robo-ws-bridge", extra = ["webtransport"] },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "textual-dev" },
@@ -796,6 +801,7 @@ requires-dist = [
     { name = "mcap-ros2-support-fast", editable = "mcap-ros2-support-fast" },
     { name = "pointcloud2", editable = "pointcloud2" },
     { name = "robo-ws-bridge", editable = "robo-ws-bridge" },
+    { name = "robo-ws-bridge", extras = ["webtransport"], marker = "extra == 'webtransport'", editable = "robo-ws-bridge" },
     { name = "ros-parser", editable = "ros-parser" },
     { name = "small-mcap", extras = ["compression"], editable = "small-mcap" },
     { name = "textual", specifier = ">=5.1.1" },
@@ -805,6 +811,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.14.1" },
     { name = "websockets", specifier = ">=15.0.1" },
 ]
+provides-extras = ["webtransport"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "textual-dev", specifier = ">=1.7.0" }]
