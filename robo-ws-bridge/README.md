@@ -14,6 +14,7 @@ uv add robo-ws-bridge
 - **WebSocketBridgeClient**: Async client for subscribing to data streams
 - Native channel streaming, time synchronization, playback control, subscriptions, and status messages
 - Extensible handlers for parameters, services, client publishing, connection graphs, and assets
+- Optional WebTransport (HTTP/3) transport with the same messages, for weak and lossy links
 
 ## Usage
 
@@ -127,6 +128,79 @@ async def main():
         await client.disconnect()
 
 asyncio.run(main())
+```
+
+### WebTransport
+
+The `webtransport` extra serves the same Foxglove protocol over WebTransport
+(HTTP/3 over QUIC). Each subscription gets its own QUIC stream, so a lost packet or a
+large camera frame delays only that subscription. Frames up to 16 KiB always go
+first, and large frames share the remaining bandwidth. On a weak link, high-rate topics such as `/tf` keep flowing while images slow down,
+instead of the whole connection stalling behind a TCP queue.
+
+```bash
+uv add 'robo-ws-bridge[webtransport]'
+```
+
+QUIC runs in [picoquic](https://github.com/private-octopus/picoquic), through
+[aiopquic](https://github.com/gmarzot/aiopquic), on its own thread with BBR
+congestion control, which keeps lossy links usable. aiopquic has wheels for
+Python 3.12+ on Linux (x86_64, aarch64, glibc 2.34+) and macOS arm64; elsewhere the
+extra installs nothing and only WebSocket is available. Sessions are served at the
+path `/`.
+
+```python
+from robo_ws_bridge import WebSocketBridgeServer
+from robo_ws_bridge.webtransport import WebTransportBridgeServer
+
+server = WebSocketBridgeServer(host="0.0.0.0", port=8765)
+webtransport = WebTransportBridgeServer(server, host="0.0.0.0", port=8766)
+await server.start()
+await webtransport.start()
+print(webtransport.certificate.sha256)  # pin this in clients
+```
+
+Both servers share one endpoint, so channels advertised and messages published once
+reach WebSocket and WebTransport clients alike. Without a `certificate`, the
+listener creates a 13-day self-signed ECDSA certificate, which browsers accept via
+`serverCertificateHashes`. `load_or_create_self_signed_certificate(directory)`
+stores one and reuses it until fewer than 3 days remain, so clients can keep
+pinning the same hash across restarts. Pass `load_certificate(certfile, keyfile)`
+to use your own.
+
+`WebSocketBridgeClient` connects over WebTransport when given an `https://` URL.
+`certificate_file` is a PEM certificate the server must present, such as its
+self-signed one; without it the system roots are trusted:
+
+```python
+client = WebSocketBridgeClient("https://robot.local:8766/", certificate_file="server.pem")
+```
+
+#### Wire format
+
+Messages are byte-for-byte the Foxglove WebSocket protocol messages; only the
+framing differs (all integers little-endian):
+
+- The server opens one bidirectional **control stream** after the session is
+  accepted. Both directions carry records `[u8 kind][u32 length][payload]`, where
+  kind `1` is a text (JSON) message and `2` is a binary message. Client requests
+  such as `subscribe` go here.
+- The server opens one **unidirectional stream per subscription** (and one for
+  each other ordered message class, such as time or playback state). Each frame is
+  `[u32 length][binary message]`. Unsubscribing resets the stream. Clients must
+  accept and read every incoming unidirectional stream.
+
+Browser example:
+
+```javascript
+const hash = Uint8Array.from(sha256Hex.match(/../g), (h) => parseInt(h, 16));
+const wt = new WebTransport("https://robot.local:8766/", {
+  serverCertificateHashes: [{ algorithm: "sha-256", value: hash }],
+});
+await wt.ready;
+const { value: control } = await wt.incomingBidirectionalStreams.getReader().read();
+// Read control records from control.readable, write subscribe records to
+// control.writable, and read every stream from wt.incomingUnidirectionalStreams.
 ```
 
 ## Protocol Reference

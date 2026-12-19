@@ -14,8 +14,8 @@ from typing import Annotated, Literal, Protocol
 
 from cyclopts import Parameter
 from robo_ws_bridge import (
+    BridgeConnection,
     ConnectionState,
-    ServerConnection,
     WebSocketBridgeEndpoint,
     WebSocketBridgeServer,
 )
@@ -218,7 +218,7 @@ class BridgeServerPlaybackSink:
         self._owns_server = endpoint is None
         self._is_started = False
         self.channel_ids: dict[PlaybackChannel, int] = {}
-        self._subscriptions: set[tuple[ServerConnection, int, int]] = set()
+        self._subscriptions: set[tuple[BridgeConnection, int, int]] = set()
         self._has_connection = asyncio.Event()
         self.started = asyncio.Event()
         self._clock_done = asyncio.Event()
