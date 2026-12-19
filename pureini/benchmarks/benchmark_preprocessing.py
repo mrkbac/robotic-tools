@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import TYPE_CHECKING
 
-import numba as nb  # ty: ignore[unresolved-import]
+import numba as nb  # ty: ignore[import-not-found]
 import numpy as np
 import pureini
 from pointcloud2 import PointCloud2, PointField

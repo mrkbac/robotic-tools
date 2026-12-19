@@ -5,17 +5,19 @@ requires-python = ">=3.10"
 
 [dependency-groups]
 dev = [
-    "import-linter>=2.15",
+    "import-linter>=2.15 ; python_full_version < '3.11'",
+    "import-linter>=2.17 ; python_full_version >= '3.11'",
     "jsonschema>=4.26.0",
     "jsonschema-gentypes>=2.13.0",
-    "portable-ffmpeg>=0.3.0",
-    "pyinstrument>=5.1.3",
+    "portable-ffmpeg>=0.3.0 ; python_full_version < '3.11'",
+    "portable-ffmpeg>=0.5.0 ; python_full_version >= '3.11'",
+    "pyinstrument>=5.1.4",
     "pytest>=9.2.0",
     "pytest-benchmark>=5.3.1",
     "pytest-cov>=7.1.0",
-    "pytest-xdist>=3.8.0",
+    "pytest-xdist>=3.9.0",
     "tomli>=2.0 ; python_full_version < '3.11'",
-    "ty>=0.0.95",
+    "ty>=1.4.0",
 ]
 
 
@@ -68,7 +70,8 @@ include = [
 ]
 
 [tool.ty.overrides.rules]
-unresolved-attribute = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
 
 # av (PyAV) has incomplete type stubs
 [[tool.ty.overrides]]
@@ -83,8 +86,8 @@ include = [
 ]
 
 [tool.ty.overrides.rules]
-unresolved-attribute = "ignore"
-call-non-callable = "ignore"
+missing-attribute = "ignore"
+not-callable = "ignore"
 invalid-argument-type = "ignore"
 
 
@@ -372,6 +375,8 @@ ignore = [
 "*/benchmarks/*" = ["T201", "INP001", "PLC0415", "PTH123"]
 "*/examples/*" = ["T201", "INP001", "BLE001"]
 "scripts/*.py" = ["INP001"]
+# Package-root conftest: a tests/conftest.py would clash with other packages' tests.conftest
+"mcap-codec-support/conftest.py" = ["INP001"]
 # Typer commands - function call in defaults is required pattern
 "*/cmd/*_cmd.py" = ["B008", "B904", "TC003"]
 # jsonschema-gentypes emits `Literal["a"] | Literal["b"]`; collapsing it would dirty
