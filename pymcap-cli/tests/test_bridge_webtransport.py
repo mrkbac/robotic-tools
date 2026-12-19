@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 import sys
 from pathlib import Path
@@ -131,6 +132,7 @@ def test_create_webtransport_listener_serves_websocket_only_without_dependencies
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setitem(sys.modules, "robo_ws_bridge.webtransport", None)
+    caplog.set_level(logging.INFO)
 
     listener = create_webtransport_listener(
         _unused_handler,
@@ -141,7 +143,7 @@ def test_create_webtransport_listener_serves_websocket_only_without_dependencies
 
     assert listener is None
     assert "Serving WebSocket only" in caplog.text
-    assert "uvx 'pymcap-cli[bridge]'" in caplog.text
+    assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in caplog.text
 
 
 def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> None:

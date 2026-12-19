@@ -31,6 +31,16 @@ SCENARIOS = (
         (
             "python",
             "-c",
+            "import importlib.util; import robo_ws_bridge; "
+            "from pymcap_cli.cmd.bridge._webtransport import create_webtransport_listener; "
+            "assert importlib.util.find_spec('aiopquic') is None",
+        ),
+    ),
+    Scenario(
+        "webtransport",
+        (
+            "python",
+            "-c",
             "import importlib, importlib.util, platform, sys\n"
             "from pymcap_cli.cmd.bridge._webtransport import create_webtransport_listener\n"
             "is_supported = sys.version_info >= (3, 12) and (sys.platform, platform.machine()) in "

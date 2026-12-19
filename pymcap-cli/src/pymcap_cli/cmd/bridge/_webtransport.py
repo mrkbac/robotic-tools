@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-WEBTRANSPORT_INSTALL_HINT = "uvx 'pymcap-cli[bridge]'"
+WEBTRANSPORT_INSTALL_HINT = "uvx 'pymcap-cli[bridge-proxy,webtransport]'"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,9 +82,9 @@ def create_webtransport_listener(
             load_or_create_self_signed_certificate,
         )
     except ImportError as exc:
-        logger.warning(
+        logger.info(
             "Serving WebSocket only: WebTransport needs Python 3.12+ on Linux x86_64/aarch64 "
-            "or macOS arm64, with the bridge extra (%s missing). Run with: %s",
+            "or macOS arm64, with the webtransport extra (%s missing). Run with: %s",
             exc.name or exc,
             WEBTRANSPORT_INSTALL_HINT,
         )

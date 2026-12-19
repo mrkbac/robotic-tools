@@ -111,7 +111,17 @@ def test_ros_parser_dependency_requires_stream_modifier_api() -> None:
 def test_bridge_dependency_requires_server_endpoint_api() -> None:
     requirements = metadata.requires("pymcap-cli") or []
 
-    assert "robo-ws-bridge[webtransport]>=0.13.0 ; extra == 'bridge'" in requirements
+    assert "robo-ws-bridge>=0.13.0 ; extra == 'bridge'" in requirements
+
+
+def test_webtransport_extra_keeps_native_quic_out_of_bridge() -> None:
+    requirements = metadata.requires("pymcap-cli") or []
+
+    assert "pymcap-cli[bridge] ; extra == 'webtransport'" in requirements
+    assert "robo-ws-bridge[webtransport] ; extra == 'webtransport'" in requirements
+    assert not any(
+        "robo-ws-bridge[webtransport]" in r and "extra == 'bridge'" in r for r in requirements
+    )
 
 
 def test_bridge_codecs_extra_composes_bridge_video_and_pointcloud() -> None:

@@ -35,6 +35,7 @@ binary and web stacks remain optional:
 | Extra | Enables | Why it is optional |
 | --- | --- | --- |
 | `bridge` | Foxglove WebSocket and WebTransport client, playback, and serving | Network-specific workflow |
+| `webtransport` | Serve `bridge proxy` over WebTransport too | Native QUIC wheels for a few platforms only |
 | `bridge-codecs` | JIT video and point-cloud bridge presets | Composes `bridge`, `video`, and `pointcloud` |
 | `bridge-proxy` | Live video and point-cloud transforming proxy | Reuses `bridge-codecs` |
 | `video` | Video export, compression, and decompression | PyAV and Pillow binary wheels |
@@ -1197,12 +1198,12 @@ trusted network or an authenticated reverse proxy.
 
 #### WebTransport
 
-`bridge proxy` also serves its downstream bridge over WebTransport (HTTP/3 over
-QUIC), on the WebSocket port number over UDP:
+With the `webtransport` extra, `bridge proxy` also serves its downstream bridge
+over WebTransport (HTTP/3 over QUIC), on the WebSocket port number over UDP:
 
 ```bash
-uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765    # ws:// and https:// on 8766
-uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765 --webtransport-port 8767
+uvx 'pymcap-cli[bridge-proxy,webtransport]' bridge proxy ws://robot:8765    # ws:// and https:// on 8766
+uvx 'pymcap-cli[bridge-proxy,webtransport]' bridge proxy ws://robot:8765 --webtransport-port 8767
 uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765 --no-webtransport
 ```
 
@@ -1211,7 +1212,7 @@ ones. On a weak or lossy link, images slow down while `/tf`, odometry, and
 diagnostics keep flowing. Over WebSocket, everything queues behind the images.
 
 WebTransport needs Python 3.12 or newer on Linux (x86_64, aarch64, glibc 2.34+) or
-macOS arm64; elsewhere the proxy serves WebSocket only. `bridge serve` serves
+macOS arm64. Without the extra, or elsewhere, the proxy serves WebSocket only. `bridge serve` serves
 WebSocket only for now: it selects recordings by URL query, which the QUIC stack
 does not yet pass to servers.
 

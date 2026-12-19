@@ -3680,19 +3680,19 @@ all = [
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "plotly" },
-    { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "robo-ws-bridge" },
     { name = "xxhash" },
 ]
 bridge = [
-    { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "robo-ws-bridge" },
 ]
 bridge-codecs = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
-    { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "robo-ws-bridge" },
 ]
 bridge-proxy = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
-    { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "robo-ws-bridge" },
 ]
 draco = [
     { name = "mcap-codec-support", extra = ["draco"] },
@@ -3705,7 +3705,7 @@ lite = [
     { name = "mcap-codec-support", extra = ["draco"] },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "robo-ws-bridge" },
     { name = "xxhash" },
 ]
 plot = [
@@ -3717,6 +3717,9 @@ pointcloud = [
 ]
 video = [
     { name = "mcap-codec-support", extra = ["video"] },
+]
+webtransport = [
+    { name = "robo-ws-bridge", extra = ["webtransport"] },
 ]
 xxhash = [
     { name = "xxhash" },
@@ -3733,19 +3736,21 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'image'", specifier = ">=10.0" },
     { name = "platformdirs", specifier = ">=4.0.0" },
     { name = "plotly", marker = "extra == 'plot'", specifier = ">=6.0.0" },
+    { name = "pymcap-cli", extras = ["bridge"], marker = "extra == 'webtransport'" },
     { name = "pymcap-cli", extras = ["bridge", "pointcloud", "video"], marker = "extra == 'bridge-codecs'" },
     { name = "pymcap-cli", extras = ["bridge-codecs"], marker = "extra == 'bridge-proxy'" },
     { name = "pymcap-cli", extras = ["image", "draco", "bridge", "xxhash"], marker = "extra == 'lite'" },
     { name = "pymcap-cli", extras = ["video", "pointcloud", "plot", "image", "draco", "bridge", "xxhash"], marker = "extra == 'all'" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=14.1.0" },
-    { name = "robo-ws-bridge", extras = ["webtransport"], marker = "extra == 'bridge'", editable = "robo-ws-bridge" },
+    { name = "robo-ws-bridge", marker = "extra == 'bridge'", editable = "robo-ws-bridge" },
+    { name = "robo-ws-bridge", extras = ["webtransport"], marker = "extra == 'webtransport'", editable = "robo-ws-bridge" },
     { name = "ros-parser", editable = "ros-parser" },
     { name = "small-mcap", extras = ["compression"], editable = "small-mcap" },
     { name = "typing-extensions", specifier = ">=4.15.0" },
     { name = "xxhash", marker = "extra == 'xxhash'", specifier = ">=3.0.0" },
 ]
-provides-extras = ["all", "lite", "bridge", "bridge-codecs", "bridge-proxy", "draco", "image", "plot", "pointcloud", "video", "xxhash"]
+provides-extras = ["all", "lite", "bridge", "bridge-codecs", "bridge-proxy", "draco", "image", "plot", "webtransport", "pointcloud", "video", "xxhash"]
 
 [[package]]
 name = "pytest"
