@@ -1201,9 +1201,9 @@ trusted network or an authenticated reverse proxy.
 QUIC), on the WebSocket port number over UDP:
 
 ```bash
-uvx 'pymcap-cli[bridge]' bridge proxy ws://robot:8765    # ws:// and https:// on 8766
-uvx 'pymcap-cli[bridge]' bridge proxy ws://robot:8765 --webtransport-port 8767
-uvx 'pymcap-cli[bridge]' bridge proxy ws://robot:8765 --no-webtransport
+uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765    # ws:// and https:// on 8766
+uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765 --webtransport-port 8767
+uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765 --no-webtransport
 ```
 
 Each subscription is its own QUIC stream, and small frames take priority over large

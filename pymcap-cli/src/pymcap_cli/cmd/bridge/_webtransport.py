@@ -69,6 +69,7 @@ def create_webtransport_listener(
     host: str,
     websocket_port: int,
     options: WebTransportOptions,
+    max_message_size: int | None = None,
 ) -> WebTransportListener | None:
     """Create a WebTransport listener, or ``None`` (logged) without its dependencies.
 
@@ -101,4 +102,5 @@ def create_webtransport_listener(
         host=host,
         port=options.resolve_port(websocket_port),
         certificate=certificate,
+        max_message_size=max_message_size,
     )

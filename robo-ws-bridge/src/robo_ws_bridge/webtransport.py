@@ -114,10 +114,14 @@ def encode_stream_record(frame: bytes) -> bytes:
 
 
 class RecordReader:
-    """Reassemble length-prefixed records from stream chunks."""
+    """Reassemble length-prefixed records from stream chunks.
 
-    def __init__(self, *, is_control: bool) -> None:
+    Records longer than ``max_record_bytes`` (default 256 MiB) are rejected.
+    """
+
+    def __init__(self, *, is_control: bool, max_record_bytes: int | None = None) -> None:
         self._is_control = is_control
+        self._max_record_bytes = _MAX_RECORD_BYTES if max_record_bytes is None else max_record_bytes
         self._header = _CONTROL_HEADER if is_control else _STREAM_HEADER
         self._buffer = bytearray()
 
@@ -134,7 +138,7 @@ class RecordReader:
                 (length,) = _STREAM_HEADER.unpack_from(self._buffer)
             if kind not in {CONTROL_TEXT, CONTROL_BINARY}:
                 raise ValueError(f"unknown WebTransport control record kind {kind}")
-            if length > _MAX_RECORD_BYTES:
+            if length > self._max_record_bytes:
                 raise ValueError(f"WebTransport record of {length} bytes exceeds the limit")
             end = header_size + length
             if len(self._buffer) < end:
@@ -160,15 +164,19 @@ class WebTransportSession(StreamMultiplexedConnection):
         *,
         control_stream_id: int | None,
         release: Callable[[], Awaitable[None]] | None = None,
+        max_message_size: int | None = None,
     ) -> None:
         self._quic = quic
         self._release = release
+        self._max_message_size = max_message_size
         self.path = WEBTRANSPORT_PATH
         self._incoming: asyncio.Queue[str | bytes | WebTransportClosed] = asyncio.Queue()
         self._key_streams: dict[int, int] = {}
+        self._key_generations: dict[int, int] = {}
         self._priorities: dict[int, int] = {}
         self._control_stream_id = control_stream_id
         self._control_ready = asyncio.Event()
+        self._control_lock = asyncio.Lock()
         self._closed_reason: str | None = None
         self._closed = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -215,7 +223,8 @@ class WebTransportSession(StreamMultiplexedConnection):
         await self.wait_ready()
         stream_id = self._control_stream_id
         assert stream_id is not None
-        await self._write(stream_id, encode_control_record(message))
+        async with self._control_lock:
+            await self._write(stream_id, encode_control_record(message))
 
     async def send_on_stream(self, key: int, frame: bytes) -> None:
         """Send a binary frame on the stream owned by ``key``.
@@ -228,11 +237,16 @@ class WebTransportSession(StreamMultiplexedConnection):
         self._raise_if_closed()
         stream_id = self._key_streams.get(key)
         if stream_id is None:
+            generation = self._key_generations.get(key, 0)
             try:
                 stream_id = await self._quic.create_stream(bidir=False)
             except ConnectionError as error:
                 self.mark_closed("session closed")
                 raise WebTransportClosed("session closed") from error
+            if self._key_generations.get(key, 0) != generation:
+                # release_stream(key) ran while the stream was being created.
+                self._quic.reset_stream(stream_id)
+                return
             self._key_streams[key] = stream_id
         record = encode_stream_record(frame)
         is_small = len(record) <= _SMALL_RECORD_BYTES
@@ -248,6 +262,7 @@ class WebTransportSession(StreamMultiplexedConnection):
 
     def release_stream(self, key: int) -> None:
         """Abort the stream owned by ``key``, discarding its unsent data."""
+        self._key_generations[key] = self._key_generations.get(key, 0) + 1
         stream_id = self._key_streams.pop(key, None)
         if stream_id is None or self.is_closed:
             return
@@ -301,9 +316,11 @@ class WebTransportSession(StreamMultiplexedConnection):
 
     async def _read_stream(self, stream_id: int) -> None:
         is_control = stream_id == self._control_stream_id
-        reader = RecordReader(is_control=is_control)
+        reader = RecordReader(is_control=is_control, max_record_bytes=self._max_message_size)
         async for event in self._quic.receive_stream_data(stream_id):
             if not isinstance(event, WebTransportStreamDataReceived):
+                if is_control:
+                    self.mark_closed("control stream reset")
                 return
             try:
                 records = reader.feed(event.data)
@@ -361,6 +378,7 @@ class WebTransportListener:
     ``handler`` runs for each session's lifetime; the session closes when it
     returns. Without ``certificate`` a fresh self-signed certificate is
     created; browsers pin it by :attr:`WebTransportCertificate.sha256`.
+    ``max_message_size`` closes sessions that send a larger message.
     """
 
     def __init__(
@@ -370,8 +388,10 @@ class WebTransportListener:
         host: str = "127.0.0.1",
         port: int = 8765,
         certificate: WebTransportCertificate | None = None,
+        max_message_size: int | None = None,
     ) -> None:
         self._handler = handler
+        self._max_message_size = max_message_size
         self.host = host
         self.port = port
         self.certificate = certificate or create_self_signed_certificate(_certificate_names(host))
@@ -413,7 +433,9 @@ class WebTransportListener:
             control_stream_id = await quic.create_stream(bidir=True)
         except ConnectionError:
             return
-        session = WebTransportSession(quic, control_stream_id=control_stream_id)
+        session = WebTransportSession(
+            quic, control_stream_id=control_stream_id, max_message_size=self._max_message_size
+        )
         self._sessions.add(session)
         try:
             await self._handler(session)
@@ -446,8 +468,15 @@ class WebTransportBridgeServer(WebTransportListener):
         host: str = "127.0.0.1",
         port: int = 8765,
         certificate: WebTransportCertificate | None = None,
+        max_message_size: int | None = None,
     ) -> None:
-        super().__init__(endpoint.handle_connection, host=host, port=port, certificate=certificate)
+        super().__init__(
+            endpoint.handle_connection,
+            host=host,
+            port=port,
+            certificate=certificate,
+            max_message_size=max_message_size,
+        )
         self.endpoint = endpoint
 
 

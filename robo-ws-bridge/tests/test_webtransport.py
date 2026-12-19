@@ -85,6 +85,13 @@ def test_record_reader_rejects_oversized_record() -> None:
         RecordReader(is_control=False).feed(struct.pack("<I", 1 << 30))
 
 
+def test_record_reader_rejects_record_over_configured_limit() -> None:
+    reader = RecordReader(is_control=True, max_record_bytes=4)
+    assert reader.feed(encode_control_record(b"four")) == [b"four"]
+    with pytest.raises(ValueError, match="exceeds the limit"):
+        reader.feed(struct.pack("<BI", 2, 5))
+
+
 def test_webtransport_closed_describes_reason() -> None:
     assert str(WebTransportClosed("peer left")) == "WebTransport session closed: peer left"
 
@@ -388,6 +395,7 @@ class _FakeQuic:
         self.on_arm: Callable[[int], None] = lambda _stream_id: None
         self.send_error: Exception | None = None
         self.create_error: Exception | None = None
+        self.create_gate: asyncio.Event | None = None
         self.resets: list[int] = []
         self.closes = 0
         self.cleared = 0
@@ -407,6 +415,8 @@ class _FakeQuic:
         )
 
     async def create_stream(self, *, bidir: bool) -> int:
+        if self.create_gate is not None:
+            await self.create_gate.wait()
         if self.create_error is not None:
             raise self.create_error
         return 0 if bidir else 3
@@ -445,8 +455,14 @@ class _FakeQuic:
         self.events_queue.put_nowait(WebTransportSessionClosed())
 
 
-def _scripted(quic: _FakeQuic, *, control_stream_id: int | None = 0) -> WebTransportSession:
-    return WebTransportSession(cast("QuicSession", quic), control_stream_id=control_stream_id)
+def _scripted(
+    quic: _FakeQuic, *, control_stream_id: int | None = 0, max_message_size: int | None = None
+) -> WebTransportSession:
+    return WebTransportSession(
+        cast("QuicSession", quic),
+        control_stream_id=control_stream_id,
+        max_message_size=max_message_size,
+    )
 
 
 def test_session_client_takes_first_bidirectional_stream_as_control() -> None:
@@ -574,5 +590,72 @@ def test_listener_ignores_session_that_closes_before_its_control_stream() -> Non
         listener = WebTransportListener(handler)
         await listener._accept(cast("QuicSession", quic))
         assert handled == []
+
+    asyncio.run(run())
+
+
+def test_session_closes_on_message_over_max_message_size() -> None:
+    async def run() -> None:
+        quic = _FakeQuic()
+        session = _scripted(quic, max_message_size=4)
+        quic.push(0, encode_control_record("ok"))
+        assert await asyncio.wait_for(session.recv(), 5) == "ok"
+        quic.push(0, encode_control_record("too long"))
+        with pytest.raises(WebTransportClosed, match="invalid record"):
+            await asyncio.wait_for(session.recv(), 5)
+
+    asyncio.run(run())
+
+
+def test_session_send_keeps_concurrent_control_records_whole() -> None:
+    async def run() -> None:
+        quic = _FakeQuic()
+        quic.stream_ring_cap = 8
+        session = _scripted(quic)
+        quic.ring_used[0] = 100
+        quic.full_streams.add(0)
+        first = asyncio.ensure_future(session.send(b"a" * 12))
+        await asyncio.sleep(0.01)
+        second = asyncio.ensure_future(session.send(b"b" * 12))
+        await asyncio.sleep(0.01)
+        assert quic.sent == []
+        quic.ring_used[0] = 0
+        quic.drain_events[0].set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        written = b"".join(data for stream_id, data in quic.sent if stream_id == 0)
+        assert written == encode_control_record(b"a" * 12) + encode_control_record(b"b" * 12)
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_session_release_stream_during_creation_discards_frame() -> None:
+    async def run() -> None:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.create_gate = asyncio.Event()
+        task = asyncio.ensure_future(session.send_on_stream(5, b"stale"))
+        await asyncio.sleep(0.01)
+        session.release_stream(5)
+        quic.create_gate.set()
+        await asyncio.wait_for(task, 5)
+        assert quic.sent == []
+        assert quic.resets == [3]
+
+        await session.send_on_stream(5, b"fresh")
+        assert quic.sent == [(3, encode_stream_record(b"fresh"))]
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_session_closes_when_control_stream_is_reset() -> None:
+    async def run() -> None:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.stream_queues.setdefault(0, asyncio.Queue()).put_nowait(WebTransportStreamReset(0))
+        with pytest.raises(WebTransportClosed, match="control stream reset"):
+            await asyncio.wait_for(session.recv(), 5)
+        assert session.is_closed
 
     asyncio.run(run())

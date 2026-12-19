@@ -157,7 +157,7 @@ def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> Non
                 transform=RoscompressConfig(image_format="none", pointcloud=False),
                 transform_queue_size=1,
                 throttle_hz=0,
-                max_message_size=None,
+                max_message_size=1_048_576,
             ),
             webtransport=WebTransportOptions(certificate_dir=tmp_path),
         )
@@ -170,6 +170,7 @@ def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> Non
             listener = bridge.webtransport_listener
             assert listener is not None
             assert listener.port == bridge.listen_port
+            assert listener._max_message_size == 1_048_576
             certificate_file = tmp_path / "server.pem"
             certificate_file.write_bytes(listener.certificate.certificate_pem)
             session = await connect_webtransport(

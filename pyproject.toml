@@ -50,6 +50,7 @@ exclude = [
 [tool.ty.analysis]
 # `compression.zstd` is the Python 3.14 stdlib zstd module; on the 3.10 target it's
 # unresolvable, but runtime falls back to the `zstandard` package via try/except.
+# `aiopquic` and `cryptography` install only on Python 3.12+ (robo-ws-bridge[webtransport]).
 allowed-unresolved-imports = [
     "lz4",
     "lz4.frame",
@@ -58,6 +59,8 @@ allowed-unresolved-imports = [
     "foxglove",
     "DracoPy",
     "compression",
+    "aiopquic.**",
+    "cryptography.**",
 ]
 
 [tool.ty.terminal]

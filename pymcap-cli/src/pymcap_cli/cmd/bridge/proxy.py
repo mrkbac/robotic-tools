@@ -189,6 +189,7 @@ class BridgeProxy:
                 host=self.listen_host,
                 websocket_port=self.listen_port,
                 options=self.webtransport,
+                max_message_size=self.config.max_message_size,
             )
         listener = self.webtransport_listener
         if listener is not None:
