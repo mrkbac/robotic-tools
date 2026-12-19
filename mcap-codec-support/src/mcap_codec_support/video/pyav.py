@@ -307,7 +307,7 @@ class VideoEncoder:
         if bit_rate is not None:
             self._context.bit_rate = bit_rate
         if options:
-            self._context.options = options
+            self._context.options = {**options}
 
         try:
             self._context.open()
