@@ -130,8 +130,10 @@ class ConnectionOutbox:
 
     Frames for ``"latest"`` channels replace any unsent frame with the same
     key, so a slow client always receives the newest data. ``"reliable"``
-    frames keep FIFO order; once ``hard_limit_bytes`` of frames are pending,
+    frames keep FIFO order; once ``hard_limit_bytes`` of them are pending,
     overflow is reported so the endpoint can reset the slow connection.
+    Pending ``"latest"`` frames do not count toward that limit: there is at
+    most one per key, however large.
     """
 
     def __init__(self, *, hard_limit_bytes: int = _OUTBOX_HARD_LIMIT_BYTES) -> None:
@@ -142,6 +144,7 @@ class ConnectionOutbox:
         self._has_frames = asyncio.Event()
         self._take_latest_next = False
         self.pending_bytes = 0
+        self._reliable_bytes = 0
         self.dropped_frames = 0
 
     def offer(self, key: int, frame: bytes | str, *, delivery: DeliveryPolicy) -> OfferResult:
@@ -156,10 +159,11 @@ class ConnectionOutbox:
             self._latest[key] = queued
             result: OfferResult = "replaced" if previous is not None else "queued"
         else:
-            if self.pending_bytes + len(frame) > self._hard_limit_bytes:
+            if self._reliable_bytes + len(frame) > self._hard_limit_bytes:
                 self.dropped_frames += 1
                 return "overflow"
             self._reliable.append(queued)
+            self._reliable_bytes += len(frame)
             result = "queued"
         self.pending_bytes += len(frame)
         self._has_frames.set()
@@ -178,6 +182,7 @@ class ConnectionOutbox:
             frame = self._reliable.popleft()
             if frame.key == key:
                 self.pending_bytes -= len(frame.payload)
+                self._reliable_bytes -= len(frame.payload)
                 self.dropped_frames += 1
             else:
                 remaining.append(frame)
@@ -193,13 +198,15 @@ class ConnectionOutbox:
         self._reliable.clear()
         self._latest.clear()
         self.pending_bytes = 0
+        self._reliable_bytes = 0
 
     def clear_data(self) -> None:
         """Drop queued data and time frames while preserving control messages."""
         self._latest = {key: frame for key, frame in self._latest.items() if key < _TIME_OUTBOX_KEY}
         self._reliable = deque(frame for frame in self._reliable if frame.key < 0)
-        self.pending_bytes = sum(
-            len(frame.payload) for frame in (*self._reliable, *self._latest.values())
+        self._reliable_bytes = sum(len(frame.payload) for frame in self._reliable)
+        self.pending_bytes = self._reliable_bytes + sum(
+            len(frame.payload) for frame in self._latest.values()
         )
 
     def is_key_busy(self, key: int) -> bool:
@@ -234,6 +241,7 @@ class ConnectionOutbox:
             frame = self._latest.pop(key)
         else:
             frame = self._reliable.popleft()
+            self._reliable_bytes -= len(frame.payload)
         self.pending_bytes -= len(frame.payload)
         return frame
 

@@ -519,6 +519,23 @@ def test_outbox_reliable_frames_keep_order_and_hard_cap_drops() -> None:
     assert asyncio.run(drain(2)) == [b"first", b"second"]
 
 
+def test_outbox_pending_latest_frame_does_not_overflow_reliable_frames() -> None:
+    outbox = ConnectionOutbox(hard_limit_bytes=250)
+
+    assert outbox.offer(7, b"p" * 300, delivery="latest") == "queued"
+    assert outbox.offer(1, b"tf", delivery="reliable") == "queued"
+    assert outbox.offer(1, b"x" * 249, delivery="reliable") == "overflow"
+
+    assert outbox.pending_bytes == 302
+    assert outbox.dropped_frames == 1
+
+    async def drain(count: int) -> list[bytes]:
+        return [(await outbox.next_frame()).payload for _ in range(count)]
+
+    assert asyncio.run(drain(2)) == [b"tf", b"p" * 300]
+    assert outbox.offer(1, b"x" * 250, delivery="reliable") == "queued"
+
+
 def test_outbox_time_frame_does_not_starve_reliable_control() -> None:
     outbox = ConnectionOutbox()
     outbox.offer(-2, b"playback-state", delivery="reliable")
