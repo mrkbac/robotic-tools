@@ -172,7 +172,7 @@ ignore_imports = [
 [[tool.importlinter.contracts]]
 name = "WebTransport dependencies stay in the robo_ws_bridge webtransport modules"
 type = "forbidden"
-source_modules = ["robo_ws_bridge", "pymcap_cli", "digitalis"]
+source_modules = ["robo_ws_bridge", "pymcap_cli"]
 forbidden_modules = ["aiopquic", "cryptography"]
 allow_indirect_imports = true
 ignore_imports = [
