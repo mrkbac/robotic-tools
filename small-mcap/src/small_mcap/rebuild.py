@@ -12,6 +12,7 @@ from small_mcap.reader import (
     _FOOTER_SIZE,
     _RECORD_HEADER_SIZE,
     MAGIC_SIZE,
+    _breakup_chunk_definitions,
     _get_chunk_data_stream,
     breakup_chunk,
     get_header,
@@ -354,6 +355,9 @@ def rebuild_summary(
     pending_chunk_start_offset: int = 0
     pending_indexes: list[MessageIndex] = []
     pending_message_index_offsets: dict[int, int] = {}
+    # Chunks counted from their indexes alone. An index names the channels of a chunk's
+    # messages, not the definitions it holds, so these may define a later chunk's channels.
+    undecoded_chunks: list[LazyChunk] = []
     pending_prior_message_start_time = 0
     pending_prior_message_end_time = 0
     next_offset = stream.tell()
@@ -421,7 +425,20 @@ def rebuild_summary(
                         summary.schemas[record.id] = record
                     elif isinstance(record, Message):
                         update_message(record)
+            if undecoded_chunks and any(
+                index.channel_id not in summary.channels for index in pending_indexes
+            ):
+                for chunk in undecoded_chunks:
+                    for definition in _breakup_chunk_definitions(
+                        chunk.to_chunk(stream), validate_crc=validate_crc
+                    ):
+                        if isinstance(definition, Channel):
+                            summary.channels.setdefault(definition.id, definition)
+                        else:
+                            summary.schemas.setdefault(definition.id, definition)
+                undecoded_chunks.clear()
         else:
+            undecoded_chunks.append(pending_chunk)
             if calculate_channel_sizes:
                 estimated_sizes = _estimate_size_from_indexes(
                     pending_indexes, pending_chunk.uncompressed_size

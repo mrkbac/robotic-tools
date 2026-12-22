@@ -829,3 +829,20 @@ def test_second_client_connect_does_not_duplicate_delivery_or_leak_subscription(
     before_unsub, after_unsub = asyncio.run(run())
     assert before_unsub == 1
     assert after_unsub == 0
+
+
+def test_unadvertise_ends_subscriptions_to_the_channel() -> None:
+    async def run() -> tuple[dict[int, int], list[tuple[int, int]]]:
+        endpoint = WebSocketBridgeEndpoint(name="test")
+        ended: list[tuple[int, int]] = []
+        endpoint.on_unsubscribe(lambda _state, sub_id, channel: ended.append((sub_id, channel)))
+        websocket = AsyncMock()
+        state = ConnectionState(websocket=websocket)
+        state.subscriptions.update({7: 1, 8: 2})
+        endpoint._connections[websocket] = state
+        await endpoint.unadvertise([1])
+        return state.subscriptions, ended
+
+    subscriptions, ended = asyncio.run(run())
+    assert subscriptions == {8: 2}
+    assert ended == [(7, 1)]

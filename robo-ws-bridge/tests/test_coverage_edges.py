@@ -484,7 +484,7 @@ def test_server_registration_metadata_and_broadcast_helpers() -> None:
         await endpoint.advertise_channels([channel], update_registry=False)
         await endpoint.advertise_channels([], update_registry=False)
         await endpoint.advertise_all()
-        await endpoint.unadvertise([1])
+        await endpoint.unadvertise([3])
         await endpoint.send_status(2, "warning", status_id="status")
         await endpoint.remove_status(["status"])
         await endpoint.clear_session("session-2")

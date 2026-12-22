@@ -46,23 +46,25 @@ class TopicRewriteProcessor(InputProcessor):
         self._rules: list[tuple[Pattern[str], str]] = [
             (re.compile(p), repl) for p, repl in rules.items()
         ]
-        self._rewritten_channel_ids: set[int] = set()
+        self._rewritten_topics: dict[int, str] = {}
 
     @override
     def initialize(self, context: PipelineContext) -> None:
-        self._rewritten_channel_ids.clear()
+        self._rewritten_topics.clear()
 
     @override
     def on_channel(
         self, context: ChannelContext, channel: Channel, schema: Schema | None
     ) -> Action:
-        if channel.id in self._rewritten_channel_ids:
+        # A shared channel may come back already rewritten; the same channel under its
+        # recorded topic still needs rewriting for the processors after this one.
+        if self._rewritten_topics.get(channel.id) == channel.topic:
             return Action.CONTINUE
         for pat, repl in self._rules:
             new_topic, n = pat.subn(repl, channel.topic)
             if n > 0:
                 channel.topic = new_topic
-                self._rewritten_channel_ids.add(channel.id)
+                self._rewritten_topics[channel.id] = new_topic
                 break
         return Action.CONTINUE
 
@@ -72,6 +74,6 @@ class TopicRewriteProcessor(InputProcessor):
         context: ChunkContext,
         chunk: Chunk | LazyChunk,
     ) -> ChunkDecision:
-        if self._rewritten_channel_ids:
+        if self._rewritten_topics:
             return ChunkDecision.DECODE_VERIFY
         return ChunkDecision.CONTINUE

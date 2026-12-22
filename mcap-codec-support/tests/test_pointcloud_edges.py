@@ -824,6 +824,13 @@ def test_cloudini_ros_decompress_preserves_array_field_grouping() -> None:
     assert tuple(points[0]) == (1, 2)
 
     # Fields that do not describe the decoded buffer are ignored.
-    msg.fields = [SimpleNamespace(name="other", offset=0, datatype=PointField.UINT8, count=1)]
+    msg.fields = [SimpleNamespace(name="other", offset=0, datatype=PointField.UINT8, count=2)]
     points = read_points(factories._pointcloud2_from_cloudini_ros(msg, pureini.PointcloudDecoder()))
     assert points.dtype.names == ("vec", "vec_1")
+
+
+def test_cloudini_ros_fields_ignores_oversized_count_without_expanding_it() -> None:
+    fields = [SimpleNamespace(name="x", offset=0, datatype=PointField.FLOAT32, count=2**32 - 1)]
+    info = SimpleNamespace(fields=[SimpleNamespace(name="x", offset=0, type=PointField.FLOAT32)])
+    decoded = factories._fields_from_cloudini_ros(fields, info)
+    assert [(field.name, field.count) for field in decoded] == [("x", 1)]

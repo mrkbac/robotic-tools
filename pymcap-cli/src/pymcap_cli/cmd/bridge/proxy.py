@@ -260,6 +260,9 @@ class BridgeProxy:
             await state.worker.close()
         self._governor.unregister(state.downstream_id)
         self._downstream_to_upstream.pop(state.downstream_id, None)
+        # The upstream subscription ends with the channel; clients subscribe again
+        # if it is re-advertised, which must then open a new one.
+        self._upstream_subscriptions.pop(upstream_id, None)
         self._refresh_transform_count()
         await self.downstream_server.unadvertise([state.downstream_id])
 

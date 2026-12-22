@@ -1228,7 +1228,11 @@ def _load_missing_definitions(stream: IO[bytes], summary: Summary) -> Summary:
             if isinstance(item, Schema):
                 completed.schemas.setdefault(item.id, item)
             elif isinstance(item, Channel):
-                completed.channels.setdefault(item.id, item)
+                if item.id in completed.channels:
+                    continue
+                if item.schema_id != 0 and item.schema_id not in completed.schemas:
+                    raise SchemaNotFoundError(item.schema_id, topic=item.topic)
+                completed.channels[item.id] = item
             elif isinstance(item, Message) and item.channel_id not in completed.channels:
                 raise ChannelNotFoundError(item.channel_id)
         if _has_definitions(completed, channel_ids):

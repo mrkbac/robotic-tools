@@ -126,6 +126,9 @@ def _fields_from_cloudini_info(info: Any) -> list[PointField]:
 
 def _fields_from_cloudini_ros(fields: list[PointFieldMsg], info: Any) -> list[PointField]:
     """Prefer the message's fields, which keep the array grouping CloudINI flattens."""
+    # Counts come from the recording; check the total before expanding them.
+    if sum(field.count for field in fields) != len(info.fields):
+        return _fields_from_cloudini_info(info)
     flattened = [
         (
             field.name if index == 0 else f"{field.name}_{index}",

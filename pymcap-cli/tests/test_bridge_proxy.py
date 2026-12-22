@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -39,6 +40,8 @@ from pymcap_cli.cmd.bridge._proxy_transforms import (
 from pymcap_cli.cmd.bridge.proxy import BridgeProxy, _ChannelState
 from pymcap_cli.core.processors.video_compress import ResolvedVideoCompressionBackend
 from rich.console import Console
+from robo_ws_bridge import WebSocketBridgeClient, WebSocketBridgeServer
+from robo_ws_bridge.server import Channel as BridgeChannel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -810,3 +813,50 @@ def test_transform_worker_reports_consecutive_failures_once(monkeypatch):
         assert len(errors) == 2
 
     asyncio.run(run())
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_proxy_resumes_delivery_when_upstream_channel_is_advertised_again() -> None:
+    async def run() -> list[bytes]:
+        upstream_port, proxy_port = _free_port(), _free_port()
+        channel = BridgeChannel(1, "/lidar_top", "cdr", "std_msgs/msg/String", "string data")
+        upstream = WebSocketBridgeServer(host="127.0.0.1", port=upstream_port)
+        await upstream.start()
+        await upstream.advertise_channel(channel)
+        proxy = BridgeProxy(
+            upstream_url=f"ws://127.0.0.1:{upstream_port}",
+            listen_host="127.0.0.1",
+            listen_port=proxy_port,
+            config=_proxy_config(),
+        )
+        proxy_task = asyncio.create_task(proxy.start())
+        await _wait_for(lambda: 1 in proxy._channels)
+        client = WebSocketBridgeClient(f"ws://127.0.0.1:{proxy_port}")
+        received: list[bytes] = []
+        client.on_message(lambda _channel, _ts, data: received.append(data))
+        try:
+            await client.connect()
+            await client.subscribe("/lidar_top")
+            await _wait_for(lambda: len(upstream.get_subscriptions_for_channel(1)) == 1)
+            await upstream.publish_message(1, b"before", timestamp_ns=1)
+            await _wait_for(lambda: received == [b"before"])
+
+            await upstream.unadvertise([1])
+            await _wait_for(lambda: 1 not in client.channels)
+            await upstream.advertise_channel(channel)
+            await _wait_for(lambda: len(upstream.get_subscriptions_for_channel(1)) == 1)
+            await upstream.publish_message(1, b"after", timestamp_ns=2)
+            await _wait_for(lambda: len(received) > 1)
+            return received
+        finally:
+            await client.disconnect()
+            await proxy.stop()
+            await proxy_task
+            await upstream.stop()
+
+    assert asyncio.run(asyncio.wait_for(run(), 20)) == [b"before", b"after"]

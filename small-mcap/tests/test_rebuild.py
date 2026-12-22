@@ -18,6 +18,7 @@ from small_mcap.exceptions import (
     CRCValidationError,
     EndOfFileError,
     McapError,
+    SchemaNotFoundError,
     UnsupportedCompressionError,
 )
 from small_mcap.rebuild import MESSAGE_RECORD_OVERHEAD, _estimate_size_from_indexes
@@ -922,7 +923,11 @@ def test_rebuild_multi_chunk_with_indexes_rebuilds_final():
 
 
 def _in_chunk_definitions_file(
-    *, has_message_index: bool, has_channel: bool = True, has_schema: bool = True
+    *,
+    has_message_index: bool,
+    has_channel: bool = True,
+    has_schema: bool = True,
+    is_channel_in_summary: bool = False,
 ) -> bytes:
     """A file whose schema and channel records exist only inside the chunk."""
     inner = io.BytesIO()
@@ -960,6 +965,10 @@ def _in_chunk_definitions_file(
     index_end = out.tell()
     DataEnd(data_section_crc=0).write_record_to(out)
     summary_start = out.tell()
+    if is_channel_in_summary:
+        Channel(
+            id=1, schema_id=1, topic="/lidar_top", message_encoding="cdr", metadata={}
+        ).write_record_to(out)
     ChunkIndex(
         message_start_time=1,
         message_end_time=2,
@@ -1006,10 +1015,69 @@ def test_read_message_reports_channel_defined_nowhere() -> None:
         list(read_message(io.BytesIO(data)))
 
 
-def test_read_message_matches_sequential_read_when_schema_is_defined_nowhere() -> None:
-    data = _in_chunk_definitions_file(has_message_index=True, has_schema=False)
+@pytest.mark.parametrize("is_seekable", [True, False])
+def test_read_message_rejects_in_chunk_channel_whose_schema_is_missing(is_seekable: bool) -> None:
+    stream = io.BytesIO(_in_chunk_definitions_file(has_message_index=True, has_schema=False))
+    if not is_seekable:
+        stream.seekable = lambda: False
+    with pytest.raises(SchemaNotFoundError):
+        list(read_message(stream))
+
+
+def test_read_message_tolerates_missing_schema_of_summary_channel() -> None:
+    data = _in_chunk_definitions_file(
+        has_message_index=True, has_schema=False, is_channel_in_summary=True
+    )
     messages = [(schema, msg.log_time) for schema, _ch, msg in read_message(io.BytesIO(data))]
     assert messages == [(None, 1), (None, 2)]
+
+
+def test_rebuild_finds_channel_defined_in_earlier_chunk_that_does_not_use_it() -> None:
+    def channel(channel_id: int, topic: str) -> Channel:
+        return Channel(
+            id=channel_id, schema_id=channel_id, topic=topic, message_encoding="cdr", metadata={}
+        )
+
+    def schema(schema_id: int, name: str) -> Schema:
+        return Schema(id=schema_id, name=name, encoding="ros2msg", data=b"string data")
+
+    out = io.BytesIO()
+    out.write(MAGIC)
+    Header(profile="", library="test").write_record_to(out)
+    schema(1, "std_msgs/msg/String").write_record_to(out)
+    channel(1, "/lidar_top").write_record_to(out)
+    # The first chunk also defines channel 2, which only the second chunk uses.
+    definitions = [schema(2, "std_msgs/msg/Other"), channel(2, "/cam_front")]
+    for channel_id, records in ((1, definitions), (2, [])):
+        inner = io.BytesIO()
+        for record in records:
+            record.write_record_to(inner)
+        offset = inner.tell()
+        Message(
+            channel_id=channel_id, sequence=0, log_time=1, publish_time=1, data=b"x"
+        ).write_record_to(inner)
+        data = inner.getvalue()
+        Chunk(
+            message_start_time=1,
+            message_end_time=1,
+            uncompressed_size=len(data),
+            uncompressed_crc=0,
+            compression="",
+            data=data,
+        ).write_record_to(out)
+        MessageIndex(channel_id=channel_id, timestamps=[1], offsets=[offset]).write_record_to(out)
+    DataEnd(data_section_crc=0).write_record_to(out)
+    Footer(summary_start=0, summary_offset_start=0, summary_crc=0).write_record_to(out)
+    out.write(MAGIC)
+
+    summary = rebuild_summary(
+        io.BytesIO(out.getvalue()),
+        validate_crc=False,
+        calculate_channel_sizes=False,
+        exact_sizes=False,
+    ).summary
+    assert {c.topic for c in summary.channels.values()} == {"/lidar_top", "/cam_front"}
+    assert set(summary.schemas) == {1, 2}
 
 
 def test_rebuild_indexes_records_that_follow_an_unknown_record() -> None:

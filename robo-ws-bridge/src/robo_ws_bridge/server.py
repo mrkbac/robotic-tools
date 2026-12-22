@@ -427,12 +427,23 @@ class WebSocketBridgeEndpoint:
         await self._broadcast_json(message)
 
     async def unadvertise(self, channel_ids: Iterable[int]) -> None:
-        """Broadcast unadvertise message to clients for the given channel ids."""
+        """Broadcast unadvertise to clients and end their subscriptions to the channels."""
+        removed_ids = list(channel_ids)
         message: UnadvertiseMessage = {
             "op": JsonOpCodes.UNADVERTISE.value,
-            "channelIds": list(channel_ids),
+            "channelIds": removed_ids,
         }
         await self._broadcast_json(message)
+        for state in list(self._connections.values()):
+            subscription_ids = [
+                sub_id
+                for sub_id, channel_id in state.subscriptions.items()
+                if channel_id in removed_ids
+            ]
+            await self._remove_subscriptions(
+                state,
+                {"op": JsonOpCodes.UNSUBSCRIBE.value, "subscriptionIds": subscription_ids},
+            )
 
     async def publish_message(
         self,
