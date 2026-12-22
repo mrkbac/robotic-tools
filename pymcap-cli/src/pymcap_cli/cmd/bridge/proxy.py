@@ -11,8 +11,8 @@ from cyclopts import Group as CycloptsGroup
 from cyclopts import Parameter
 from mcap_ros2_support_fast.decoder import DecoderFactory, McapROS2DecodeError
 from robo_ws_bridge import (
+    BridgeConnection,
     ConnectionState,
-    ServerConnection,
     WebSocketBridgeClient,
     WebSocketBridgeServer,
 )
@@ -43,6 +43,10 @@ from pymcap_cli.cmd._cli_options import (
     ScaleOption,
     ServerHostOption,
     ServerPortOption,
+    WebTransportCertOption,
+    WebTransportKeyOption,
+    WebTransportOption,
+    WebTransportPortOption,
 )
 from pymcap_cli.cmd._roscompress import RoscompressConfig, resolve_cleanup
 from pymcap_cli.cmd.bridge._adaptive import (
@@ -68,10 +72,17 @@ from pymcap_cli.cmd.bridge._proxy_transforms import (
     is_video_keyframe,
 )
 from pymcap_cli.cmd.bridge._shared import console, to_ws_url
+from pymcap_cli.cmd.bridge._webtransport import (
+    WebTransportOptions,
+    create_webtransport_listener,
+    create_webtransport_options,
+)
 from pymcap_cli.log_setup import ERR
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from robo_ws_bridge.webtransport import WebTransportListener
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +127,7 @@ class BridgeProxy:
         listen_host: str,
         listen_port: int,
         config: ProxyConfig,
+        webtransport: WebTransportOptions | None = None,
     ) -> None:
         self.upstream_url = upstream_url
         self.listen_host = listen_host
@@ -135,6 +147,8 @@ class BridgeProxy:
             supported_encodings=[MESSAGE_ENCODING],
             max_message_size=config.max_message_size,
         )
+        self.webtransport = webtransport
+        self.webtransport_listener: WebTransportListener | None = None
         # Downstream delivery, backpressure, and slow-client drops are owned by
         # the transport's per-connection outbox; the governor keys adaptive
         # video rungs by downstream channel id.
@@ -142,7 +156,7 @@ class BridgeProxy:
         self._shutdown_event = asyncio.Event()
         self._channels: dict[int, _ChannelState] = {}
         self._downstream_to_upstream: dict[int, int] = {}
-        self._client_subscriptions: dict[ServerConnection, dict[int, tuple[int, int]]] = {}
+        self._client_subscriptions: dict[BridgeConnection, dict[int, tuple[int, int]]] = {}
         self._upstream_subscriptions: dict[int, tuple[int, int]] = {}
         self._next_channel_id = 10000
         self._next_upstream_sub_id = 1
@@ -169,6 +183,25 @@ class BridgeProxy:
         for url in _network_urls(self.listen_port):
             logger.info("Downstream URL: %s", url)
         await asyncio.gather(self.upstream_client.connect(), self.downstream_server.start())
+        if self.webtransport is not None:
+            self.webtransport_listener = create_webtransport_listener(
+                self.downstream_server.handle_connection,
+                host=self.listen_host,
+                websocket_port=self.listen_port,
+                options=self.webtransport,
+                max_message_size=self.config.max_message_size,
+            )
+        listener = self.webtransport_listener
+        if listener is not None:
+            try:
+                await listener.start()
+            except OSError as exc:
+                logger.warning("Serving WebSocket only: cannot start WebTransport: %s", exc)
+                self.webtransport_listener = None
+            else:
+                for url in _network_urls(listener.port, scheme="https"):
+                    logger.info("Downstream WebTransport URL: %s/", url)
+                logger.info("WebTransport certificate sha256: %s", listener.certificate.sha256)
         await self._shutdown_event.wait()
 
     async def stop(self) -> None:
@@ -177,11 +210,10 @@ class BridgeProxy:
             if state.worker is not None:
                 await state.worker.close()
         self._channels.clear()
-        await asyncio.gather(
-            self.upstream_client.disconnect(),
-            self.downstream_server.stop(),
-            return_exceptions=True,
-        )
+        stops = [self.upstream_client.disconnect(), self.downstream_server.stop()]
+        if self.webtransport_listener is not None:
+            stops.append(self.webtransport_listener.stop())
+        await asyncio.gather(*stops, return_exceptions=True)
 
     async def handle_upstream_advertise(self, channel: ChannelInfo) -> None:
         upstream_id = channel["id"]
@@ -359,7 +391,7 @@ class BridgeProxy:
         await self.handle_client_disconnected(state.websocket)
 
     async def handle_client_subscribe(
-        self, websocket: ServerConnection, subscription_id: int, channel_id: int
+        self, websocket: BridgeConnection, subscription_id: int, channel_id: int
     ) -> None:
         self._client_subscriptions.setdefault(websocket, {})
         upstream_id = self._downstream_to_upstream.get(channel_id, channel_id)
@@ -374,7 +406,7 @@ class BridgeProxy:
         self._client_subscriptions[websocket][subscription_id] = (channel_id, upstream_sub_id)
 
     async def handle_client_unsubscribe(
-        self, websocket: ServerConnection, subscription_id: int
+        self, websocket: BridgeConnection, subscription_id: int
     ) -> None:
         client_subs = self._client_subscriptions.get(websocket, {})
         info = client_subs.pop(subscription_id, None)
@@ -392,7 +424,7 @@ class BridgeProxy:
         else:
             self._upstream_subscriptions[upstream_id] = (sub_id, ref_count - 1)
 
-    async def handle_client_disconnected(self, websocket: ServerConnection) -> None:
+    async def handle_client_disconnected(self, websocket: BridgeConnection) -> None:
         subscriptions = list(self._client_subscriptions.get(websocket, {}))
         for subscription_id in subscriptions:
             await self.handle_client_unsubscribe(websocket, subscription_id)
@@ -569,6 +601,10 @@ def proxy(
         bool,
         Parameter(name=["--dashboard"], negative="--no-dashboard", group=CONNECTION_GROUP),
     ] = True,
+    webtransport: WebTransportOption = True,
+    webtransport_port: WebTransportPortOption = None,
+    webtransport_cert: WebTransportCertOption = None,
+    webtransport_key: WebTransportKeyOption = None,
 ) -> int:
     """Run a low-latency transforming proxy for a live Foxglove WebSocket bridge."""
     if port <= 0:
@@ -586,6 +622,16 @@ def proxy(
     resolved_adaptive_quality = (
         image_format == "video" if adaptive_quality is None else adaptive_quality
     )
+    try:
+        webtransport_options = create_webtransport_options(
+            is_enabled=webtransport,
+            port=webtransport_port,
+            certfile=webtransport_cert,
+            keyfile=webtransport_key,
+        )
+    except ValueError as exc:
+        ERR.print(f"[red]Error:[/] {exc}")
+        return 1
     try:
         transform = RoscompressConfig(
             image_format=image_format,
@@ -629,21 +675,38 @@ def proxy(
     url = to_ws_url(target)
     try:
         return asyncio.run(
-            _proxy_async(url=url, host=host, port=port, config=config, show_dashboard=dashboard)
+            _proxy_async(
+                url=url,
+                host=host,
+                port=port,
+                config=config,
+                show_dashboard=dashboard,
+                webtransport=webtransport_options,
+            )
         )
+    except ValueError as exc:
+        ERR.print(f"[red]Error:[/] {exc}")
+        return 1
     except KeyboardInterrupt:
         console.print("[dim]Interrupted.[/]")
         return 0
 
 
 async def _proxy_async(
-    *, url: str, host: str, port: int, config: ProxyConfig, show_dashboard: bool
+    *,
+    url: str,
+    host: str,
+    port: int,
+    config: ProxyConfig,
+    show_dashboard: bool,
+    webtransport: WebTransportOptions | None = None,
 ) -> int:
     bridge = BridgeProxy(
         upstream_url=url,
         listen_host=host,
         listen_port=port,
         config=config,
+        webtransport=webtransport,
     )
     dashboard_task: asyncio.Task[None] | None = None
     try:
@@ -670,8 +733,8 @@ def _validate_optional_dependencies(config: ProxyConfig) -> None:
         import mcap_codec_support.pointcloud  # noqa: F401, PLC0415
 
 
-def _network_urls(port: int) -> list[str]:
-    urls = [f"ws://localhost:{port}"]
+def _network_urls(port: int, *, scheme: str = "ws") -> list[str]:
+    urls = [f"{scheme}://localhost:{port}"]
     try:
         hostname = socket.gethostname()
         infos = socket.getaddrinfo(hostname, None, socket.AF_INET)
@@ -681,12 +744,12 @@ def _network_urls(port: int) -> list[str]:
     for info in infos:
         ip = str(info[4][0])
         if ip not in seen:
-            urls.append(f"ws://{ip}:{port}")
+            urls.append(f"{scheme}://{ip}:{port}")
             seen.add(ip)
     return urls
 
 
-def _remote_address(websocket: ServerConnection) -> str:
+def _remote_address(websocket: BridgeConnection) -> str:
     try:
         remote = websocket.remote_address
     except (AttributeError, OSError):

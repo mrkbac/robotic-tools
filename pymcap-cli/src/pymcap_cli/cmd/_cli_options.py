@@ -210,6 +210,47 @@ ServerPortOption = Annotated[
     int,
     Parameter(name=["-p", "--port"], group=SERVER_GROUP, help="TCP port to listen on."),
 ]
+WebTransportOption = Annotated[
+    bool,
+    Parameter(
+        name=["--webtransport"],
+        negative="--no-webtransport",
+        group=SERVER_GROUP,
+        help=(
+            "Also serve the Foxglove bridge over WebTransport (HTTP/3, UDP). Every "
+            "subscription gets its own QUIC stream, so a large topic on a weak link no "
+            "longer stalls the others. Needs Python 3.12+."
+        ),
+    ),
+]
+WebTransportPortOption = Annotated[
+    int | None,
+    Parameter(
+        name=["--webtransport-port"],
+        group=SERVER_GROUP,
+        help="UDP port for WebTransport. Default: the WebSocket port number.",
+    ),
+]
+WebTransportCertOption = Annotated[
+    Path | None,
+    Parameter(
+        name=["--webtransport-cert"],
+        group=SERVER_GROUP,
+        help=(
+            "PEM certificate for WebTransport. Default: a self-signed certificate "
+            "kept in the user cache and renewed before browsers' 14-day limit; its "
+            "SHA-256 is printed for browser serverCertificateHashes."
+        ),
+    ),
+]
+WebTransportKeyOption = Annotated[
+    Path | None,
+    Parameter(
+        name=["--webtransport-key"],
+        group=SERVER_GROUP,
+        help="PEM private key for --webtransport-cert.",
+    ),
+]
 NoBrowserOption = Annotated[
     bool,
     Parameter(
