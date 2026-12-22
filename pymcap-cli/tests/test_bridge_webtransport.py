@@ -11,6 +11,7 @@ import pytest
 
 pytest.importorskip("aiopquic")
 
+import websockets
 from platformdirs import user_cache_path
 from pymcap_cli.cmd._roscompress import RoscompressConfig
 from pymcap_cli.cmd.bridge._proxy_transforms import ProxyConfig
@@ -27,6 +28,7 @@ from robo_ws_bridge.webtransport import (
     connect_webtransport,
     create_self_signed_certificate,
 )
+from websockets.typing import Subprotocol
 
 
 def test_create_webtransport_options_is_none_when_disabled() -> None:
@@ -192,6 +194,49 @@ def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> Non
         "serverInfo",
         "/CAM_FRONT/image_rect_compressed",
     ]
+
+
+def test_bridge_proxy_serves_websocket_when_webtransport_port_is_taken(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> str:
+        upstream = WebSocketBridgeServer(host="127.0.0.1", port=_free_port())
+        await upstream.start()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+            taken.bind(("127.0.0.1", 0))
+            bridge = BridgeProxy(
+                upstream_url=f"ws://127.0.0.1:{upstream._port}",
+                listen_host="127.0.0.1",
+                listen_port=_free_port(),
+                config=ProxyConfig(
+                    transform=RoscompressConfig(image_format="none", pointcloud=False),
+                    transform_queue_size=1,
+                    throttle_hz=0,
+                    max_message_size=None,
+                ),
+                webtransport=WebTransportOptions(
+                    port=int(taken.getsockname()[1]), certificate_dir=tmp_path
+                ),
+            )
+            running = asyncio.create_task(bridge.start())
+            try:
+                for _ in range(1000):
+                    if "Serving WebSocket only" in caplog.text or running.done():
+                        break
+                    await asyncio.sleep(0.01)
+                assert not running.done()
+                assert bridge.webtransport_listener is None
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{bridge.listen_port}",
+                    subprotocols=[Subprotocol("foxglove.websocket.v1")],
+                ) as client:
+                    return json.loads(await client.recv())["op"]
+            finally:
+                await bridge.stop()
+                running.cancel()
+                await upstream.stop()
+
+    assert asyncio.run(asyncio.wait_for(run(), 20)) == "serverInfo"
 
 
 def _free_port() -> int:

@@ -193,10 +193,15 @@ class BridgeProxy:
             )
         listener = self.webtransport_listener
         if listener is not None:
-            await listener.start()
-            for url in _network_urls(listener.port, scheme="https"):
-                logger.info("Downstream WebTransport URL: %s/", url)
-            logger.info("WebTransport certificate sha256: %s", listener.certificate.sha256)
+            try:
+                await listener.start()
+            except OSError as exc:
+                logger.warning("Serving WebSocket only: cannot start WebTransport: %s", exc)
+                self.webtransport_listener = None
+            else:
+                for url in _network_urls(listener.port, scheme="https"):
+                    logger.info("Downstream WebTransport URL: %s/", url)
+                logger.info("WebTransport certificate sha256: %s", listener.certificate.sha256)
         await self._shutdown_event.wait()
 
     async def stop(self) -> None:
