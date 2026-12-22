@@ -390,7 +390,9 @@ class WebSocketBridgeClient:
             from .webtransport import connect_webtransport  # noqa: PLC0415
 
             self._websocket = await connect_webtransport(
-                self._url, certificate_file=self._certificate_file
+                self._url,
+                certificate_file=self._certificate_file,
+                max_message_size=self._max_message_size,
             )
             logger.info(f"Connected to {self._url} over WebTransport")
             return

@@ -25,6 +25,7 @@ Logger = logging.getLogger(__name__)
 # Browsers accept serverCertificateHashes only for certificates valid <= 14 days.
 _SELF_SIGNED_VALIDITY = datetime.timedelta(days=13)
 _MIN_REMAINING_VALIDITY = datetime.timedelta(days=3)
+_CERTIFICATE_PEM_BEGIN = b"-----BEGIN CERTIFICATE-----"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +89,20 @@ def create_self_signed_certificate(
 def load_certificate(certfile: StrPath, keyfile: StrPath) -> WebTransportCertificate:
     """Load a PEM certificate and its unencrypted PEM private key.
 
-    Raises ValueError, or TypeError for an encrypted key, when either is unreadable.
+    Raises ValueError, or TypeError for an encrypted key, when either is
+    unreadable or the key does not belong to the certificate.
     """
-    certificate_pem = Path(certfile).read_bytes()
-    private_key_pem = Path(keyfile).read_bytes()
-    x509.load_pem_x509_certificate(certificate_pem)
-    serialization.load_pem_private_key(private_key_pem, password=None)
+    return _parse_certificate(Path(certfile).read_bytes(), Path(keyfile).read_bytes())
+
+
+def _parse_certificate(certificate_pem: bytes, private_key_pem: bytes) -> WebTransportCertificate:
+    certificate = x509.load_pem_x509_certificate(certificate_pem)
+    private_key = serialization.load_pem_private_key(private_key_pem, password=None)
+    public_format = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if private_key.public_key().public_bytes(
+        *public_format
+    ) != certificate.public_key().public_bytes(*public_format):
+        raise ValueError("private key does not match the certificate")
     return WebTransportCertificate(certificate_pem=certificate_pem, private_key_pem=private_key_pem)
 
 
@@ -108,14 +117,15 @@ def load_or_create_self_signed_certificate(
     Clients pin a self-signed certificate by its hash, which therefore stays
     the same across restarts until the certificate has less than
     ``min_remaining`` validity left (browsers accept at most 14 days).
+    Key and certificate share one file, replaced atomically, so processes
+    sharing ``directory`` never see a mismatched pair.
     """
     folder = Path(directory)
-    certfile = folder / "webtransport-cert.pem"
-    keyfile = folder / "webtransport-key.pem"
+    pairfile = folder / "webtransport.pem"
     now = datetime.datetime.now(datetime.timezone.utc)
-    if certfile.is_file() and keyfile.is_file():
+    if pairfile.is_file():
         try:
-            certificate = load_certificate(certfile, keyfile)
+            certificate = _read_certificate_pair(pairfile.read_bytes())
         except (ValueError, TypeError):
             Logger.warning("Replacing unreadable WebTransport certificate in %s", folder)
         else:
@@ -123,9 +133,16 @@ def load_or_create_self_signed_certificate(
                 return certificate
     certificate = create_self_signed_certificate(hostnames)
     folder.mkdir(parents=True, exist_ok=True)
-    _write_private_file(keyfile, certificate.private_key_pem)
-    _write_private_file(certfile, certificate.certificate_pem)
+    _write_private_file(pairfile, certificate.private_key_pem + certificate.certificate_pem)
     return certificate
+
+
+def _read_certificate_pair(data: bytes) -> WebTransportCertificate:
+    """Split a private key followed by its certificate, as written by the cache."""
+    start = data.find(_CERTIFICATE_PEM_BEGIN)
+    if start <= 0:
+        raise ValueError("certificate pair file holds no key and certificate")
+    return _parse_certificate(data[start:], data[:start])
 
 
 def _write_private_file(path: Path, data: bytes) -> None:

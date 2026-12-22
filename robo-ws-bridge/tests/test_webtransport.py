@@ -121,13 +121,31 @@ def test_load_certificate_round_trips_pem(tmp_path: Path) -> None:
     assert load_certificate(tmp_path / "cert.pem", tmp_path / "key.pem") == created
 
 
+def test_load_certificate_rejects_key_of_another_certificate(tmp_path: Path) -> None:
+    (tmp_path / "cert.pem").write_bytes(create_self_signed_certificate().certificate_pem)
+    (tmp_path / "key.pem").write_bytes(create_self_signed_certificate().private_key_pem)
+
+    with pytest.raises(ValueError, match="does not match"):
+        load_certificate(tmp_path / "cert.pem", tmp_path / "key.pem")
+
+
+def test_load_or_create_self_signed_certificate_replaces_mismatched_pair(tmp_path: Path) -> None:
+    first = create_self_signed_certificate()
+    second = create_self_signed_certificate()
+    (tmp_path / "webtransport.pem").write_bytes(second.private_key_pem + first.certificate_pem)
+
+    certificate = load_or_create_self_signed_certificate(tmp_path)
+
+    assert certificate.sha256 not in {first.sha256, second.sha256}
+
+
 def test_load_or_create_self_signed_certificate_reuses_stored_certificate(
     tmp_path: Path,
 ) -> None:
     created = load_or_create_self_signed_certificate(tmp_path / "cache")
 
     assert load_or_create_self_signed_certificate(tmp_path / "cache") == created
-    assert (tmp_path / "cache" / "webtransport-key.pem").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "cache" / "webtransport.pem").stat().st_mode & 0o777 == 0o600
 
 
 def test_load_or_create_self_signed_certificate_renews_before_expiry(tmp_path: Path) -> None:
@@ -143,14 +161,13 @@ def test_load_or_create_self_signed_certificate_renews_before_expiry(tmp_path: P
 def test_load_or_create_self_signed_certificate_replaces_unreadable_files(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    (tmp_path / "webtransport-cert.pem").write_bytes(b"not a certificate")
-    (tmp_path / "webtransport-key.pem").write_bytes(b"not a key")
+    (tmp_path / "webtransport.pem").write_bytes(b"not a key or certificate")
 
     certificate = load_or_create_self_signed_certificate(tmp_path)
 
-    assert load_certificate(
-        tmp_path / "webtransport-cert.pem", tmp_path / "webtransport-key.pem"
-    ) == (certificate)
+    assert (tmp_path / "webtransport.pem").read_bytes() == (
+        certificate.private_key_pem + certificate.certificate_pem
+    )
     assert "Replacing unreadable WebTransport certificate" in caplog.text
 
 
@@ -659,3 +676,66 @@ def test_session_closes_when_control_stream_is_reset() -> None:
         assert session.is_closed
 
     asyncio.run(run())
+
+
+def test_session_release_stream_during_write_cancels_only_that_send() -> None:
+    async def run() -> None:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.full_streams.add(3)
+        quic.ring_used[3] = 1 << 20
+        task = asyncio.ensure_future(session.send_on_stream(5, b"x" * 20_000))
+        await asyncio.sleep(0.01)
+        session.release_stream(5)
+        quic.ring_used[3] = 0
+        quic.send_error = ConnectionError("stream reset")
+        await asyncio.wait_for(task, 5)
+        assert not session.is_closed
+
+        quic.send_error = None
+        await session.send("still open")
+        assert quic.sent[-1] == (0, encode_control_record("still open"))
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_session_stops_reading_while_receive_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("robo_ws_bridge.webtransport._RECEIVE_BUDGET_BYTES", 4)
+
+    async def run() -> list[str | bytes]:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.events_queue.put_nowait(WebTransportNewStream(stream_id=3))
+        quic.push(3, b"".join(encode_stream_record(frame) for frame in (b"aaaa", b"bbbb", b"cc")))
+        await _wait_for(lambda: session._incoming_bytes == 4)
+        await asyncio.sleep(0.01)
+        assert session._incoming_bytes == 4
+        received = [await asyncio.wait_for(session.recv(), 5) for _ in range(3)]
+        await session.close()
+        with pytest.raises(WebTransportClosed):
+            await session.recv()
+        return received
+
+    assert asyncio.run(run()) == [b"aaaa", b"bbbb", b"cc"]
+
+
+def test_client_forwards_max_message_size_to_webtransport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    async def fake_connect(url: str, **options: object) -> object:
+        calls.append({"url": url, **options})
+        return object()
+
+    monkeypatch.setattr("robo_ws_bridge.webtransport.connect_webtransport", fake_connect)
+    client = WebSocketBridgeClient("https://127.0.0.1:8766/", max_message_size=1_048_576)
+
+    asyncio.run(client._attempt_connection())
+
+    assert calls == [
+        {"url": "https://127.0.0.1:8766/", "certificate_file": None, "max_message_size": 1_048_576}
+    ]

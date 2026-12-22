@@ -901,6 +901,37 @@ def test_multiplexed_connection_sends_other_subscriptions_while_one_is_blocked()
     assert json.loads(connection.control[0])["op"] == "serverInfo"
 
 
+def test_multiplexed_unsubscribe_drops_in_flight_frame_before_id_reuse() -> None:
+    async def run() -> list[tuple[int, bytes]]:
+        endpoint = WebSocketBridgeEndpoint()
+        endpoint.register_channel(Channel(1, "/CAM_FRONT", "json", "img", ""))
+        endpoint.register_channel(Channel(2, "/CAM_BACK", "json", "img", ""))
+        connection = _FakeMultiplexedConnection(blocked_key=20)
+        handler = asyncio.create_task(endpoint.handle_connection(connection))
+        connection.incoming.put_nowait(
+            json.dumps({"op": "subscribe", "subscriptions": [{"id": 20, "channelId": 1}]})
+        )
+        await _wait_for(lambda: len(endpoint.get_subscriptions_for_channel(1)) == 1)
+        await endpoint.publish_message(1, b"front", timestamp_ns=1)
+        state = endpoint.connections[0]
+        await _wait_for(lambda: 20 in state.stream_sends)
+
+        connection.incoming.put_nowait(json.dumps({"op": "unsubscribe", "subscriptionIds": [20]}))
+        connection.incoming.put_nowait(
+            json.dumps({"op": "subscribe", "subscriptions": [{"id": 20, "channelId": 2}]})
+        )
+        await _wait_for(lambda: len(endpoint.get_subscriptions_for_channel(2)) == 1)
+        await endpoint.publish_message(2, b"back", timestamp_ns=2)
+        await _wait_for(lambda: len(connection.stream_frames) >= 1)
+        await asyncio.sleep(0.01)
+        await connection.close()
+        await handler
+        return connection.stream_frames
+
+    frames = asyncio.run(run())
+    assert [payload[-4:] for _, payload in frames] == [b"back"]
+
+
 @pytest.mark.parametrize(
     ("error", "expected_close"),
     [(ConnectionClosed(None, None), []), (OSError("boom"), [(1011, "Playback sender failed")])],
@@ -908,7 +939,7 @@ def test_multiplexed_connection_sends_other_subscriptions_while_one_is_blocked()
 def test_multiplexed_send_errors_complete_the_frame(
     error: Exception, expected_close: list[tuple[int, str]]
 ) -> None:
-    async def run() -> _FakeMultiplexedConnection:
+    async def run() -> list[tuple[int, str]]:
         endpoint = WebSocketBridgeEndpoint()
         endpoint.register_channel(Channel(1, "/tf", "json", "tf", ""))
         connection = _FakeMultiplexedConnection(blocked_key=-100)
@@ -921,13 +952,13 @@ def test_multiplexed_send_errors_complete_the_frame(
         await endpoint.publish_message(1, b"tf")
         state = endpoint.connections[0]
         await _wait_for(lambda: not state.outbox.is_key_busy(10))
+        closed_by_sender = list(connection.closed)
         if not connection.closed:
             await connection.close()
         await handler
-        return connection
+        return closed_by_sender
 
-    connection = asyncio.run(run())
-    assert connection.closed[: len(expected_close)] == expected_close
+    assert asyncio.run(run()) == expected_close
 
 
 def test_multiplexed_sends_in_flight_are_cancelled_when_client_leaves() -> None:

@@ -308,6 +308,8 @@ class ConnectionState:
     subscriptions: dict[int, int] = field(default_factory=dict)
     outbox: ConnectionOutbox = field(default_factory=ConnectionOutbox)
     close_task: asyncio.Task[None] | None = None
+    # In-flight sends of a stream-multiplexed connection, by outbox key.
+    stream_sends: dict[int, asyncio.Task[None]] = field(default_factory=dict)
 
 
 JsonHandler = Callable[[ConnectionState, JsonDict], Awaitable[None] | None]
@@ -613,14 +615,13 @@ class WebSocketBridgeEndpoint:
     async def _run_multiplexed_sender(
         self, state: ConnectionState, connection: StreamMultiplexedConnection
     ) -> None:
-        sends: set[asyncio.Task[None]] = set()
         try:
             while True:
                 frame = await state.outbox.next_frame(skip_busy_keys=True)
                 task = asyncio.create_task(self._send_multiplexed(state, connection, frame))
-                sends.add(task)
-                task.add_done_callback(sends.discard)
+                state.stream_sends[frame.key] = task
         finally:
+            sends = list(state.stream_sends.values())
             for task in sends:
                 task.cancel()
             await asyncio.gather(*sends, return_exceptions=True)
@@ -639,7 +640,10 @@ class WebSocketBridgeEndpoint:
             Logger.exception("Multiplexed send failed; closing client connection")
             await state.websocket.close(code=1011, reason="Playback sender failed")
         finally:
-            state.outbox.complete(frame.key)
+            # A discarded key's send was already completed, and the key may be reused.
+            if state.stream_sends.get(frame.key) is asyncio.current_task():
+                del state.stream_sends[frame.key]
+                state.outbox.complete(frame.key)
 
     async def send_message_to_subscription(
         self,
@@ -914,6 +918,12 @@ class WebSocketBridgeEndpoint:
     @staticmethod
     def _discard_subscription_frames(state: ConnectionState, subscription_id: int) -> None:
         state.outbox.discard(subscription_id)
+        send = state.stream_sends.pop(subscription_id, None)
+        if send is not None:
+            # The frame may not have reached the transport yet; it must not
+            # reach a later subscription that reuses this id.
+            send.cancel()
+            state.outbox.complete(subscription_id)
         if isinstance(state.websocket, StreamMultiplexedConnection):
             state.websocket.release_stream(subscription_id)
 

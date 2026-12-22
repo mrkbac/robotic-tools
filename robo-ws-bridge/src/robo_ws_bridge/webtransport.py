@@ -29,6 +29,7 @@ import contextlib
 import logging
 import struct
 import tempfile
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -75,6 +76,9 @@ _STREAM_HEADER = struct.Struct("<I")
 _MAX_RECORD_BYTES = 256 * 1024 * 1024
 # Frames up to this size are small: sent ahead of larger ones, without waiting.
 _SMALL_RECORD_BYTES = 16 * 1024
+# Received records wait for the consumer up to this many bytes; stream readers
+# then stop reading, so QUIC flow control slows the sender.
+_RECEIVE_BUDGET_BYTES = 8 * 1024 * 1024
 # picoquic serves the lowest value first; equal even values share round-robin.
 _PRIORITY_CONTROL = 0
 _PRIORITY_SMALL = 2
@@ -170,7 +174,11 @@ class WebTransportSession(StreamMultiplexedConnection):
         self._release = release
         self._max_message_size = max_message_size
         self.path = WEBTRANSPORT_PATH
-        self._incoming: asyncio.Queue[str | bytes | WebTransportClosed] = asyncio.Queue()
+        self._incoming: deque[str | bytes] = deque()
+        self._incoming_bytes = 0
+        self._has_incoming = asyncio.Event()
+        self._has_receive_budget = asyncio.Event()
+        self._has_receive_budget.set()
         self._key_streams: dict[int, int] = {}
         self._key_generations: dict[int, int] = {}
         self._priorities: dict[int, int] = {}
@@ -211,12 +219,34 @@ class WebTransportSession(StreamMultiplexedConnection):
             yield await self.recv()
 
     async def recv(self) -> str | bytes:
-        """Receive the next Foxglove message from any stream."""
-        item = await self._incoming.get()
-        if isinstance(item, WebTransportClosed):
-            self._incoming.put_nowait(item)
-            raise item
-        return item
+        """Receive the next Foxglove message from any stream.
+
+        Raises WebTransportClosed once the session ended and every message
+        received before that was returned.
+        """
+        while not self._incoming:
+            if self._closed_reason is not None:
+                raise WebTransportClosed(self._closed_reason)
+            self._has_incoming.clear()
+            await self._has_incoming.wait()
+        record = self._incoming.popleft()
+        self._incoming_bytes -= len(record)
+        if self._incoming_bytes < _RECEIVE_BUDGET_BYTES:
+            self._has_receive_budget.set()
+        return record
+
+    async def _deliver(self, record: str | bytes) -> None:
+        """Queue a received record, waiting while the receive budget is spent."""
+        while self._incoming and self._incoming_bytes >= _RECEIVE_BUDGET_BYTES:
+            if self._closed_reason is not None:
+                return
+            self._has_receive_budget.clear()
+            await self._has_receive_budget.wait()
+        if self._closed_reason is not None:
+            return
+        self._incoming.append(record)
+        self._incoming_bytes += len(record)
+        self._has_incoming.set()
 
     async def send(self, message: str | bytes) -> None:
         """Send one Foxglove message on the control stream."""
@@ -235,15 +265,19 @@ class WebTransportSession(StreamMultiplexedConnection):
         leave unused.
         """
         self._raise_if_closed()
+        generation = self._key_generations.get(key, 0)
+
+        def is_released() -> bool:
+            return self._key_generations.get(key, 0) != generation
+
         stream_id = self._key_streams.get(key)
         if stream_id is None:
-            generation = self._key_generations.get(key, 0)
             try:
                 stream_id = await self._quic.create_stream(bidir=False)
             except ConnectionError as error:
                 self.mark_closed("session closed")
                 raise WebTransportClosed("session closed") from error
-            if self._key_generations.get(key, 0) != generation:
+            if is_released():
                 # release_stream(key) ran while the stream was being created.
                 self._quic.reset_stream(stream_id)
                 return
@@ -254,7 +288,9 @@ class WebTransportSession(StreamMultiplexedConnection):
         if self._priorities.get(stream_id) != priority:
             self._quic.set_stream_priority(stream_id, priority)
             self._priorities[stream_id] = priority
-        await self._write(stream_id, record)
+        await self._write(stream_id, record, is_cancelled=is_released)
+        if is_released():
+            return
         queued_limit = _SMALL_RECORD_BYTES if is_small else 0
         await self._wait_until(
             stream_id, lambda: self._quic.tx_data_ring_used(stream_id) <= queued_limit
@@ -283,7 +319,8 @@ class WebTransportSession(StreamMultiplexedConnection):
         if self._closed_reason is not None:
             return
         self._closed_reason = reason
-        self._incoming.put_nowait(WebTransportClosed(reason))
+        self._has_incoming.set()
+        self._has_receive_budget.set()
         self._control_ready.set()
         for stream_id in self._key_streams.values():
             self._quic.get_tx_data_drain_event(stream_id).set()
@@ -329,11 +366,18 @@ class WebTransportSession(StreamMultiplexedConnection):
                 await self.close(1002, "invalid record")
                 return
             for record in records:
-                self._incoming.put_nowait(record)
+                await self._deliver(record)
             if event.end_stream and is_control:
                 self.mark_closed("control stream ended")
 
-    async def _write(self, stream_id: int, data: bytes) -> None:
+    async def _write(
+        self, stream_id: int, data: bytes, *, is_cancelled: Callable[[], bool] | None = None
+    ) -> None:
+        """Send ``data`` on a stream, waiting for ring space.
+
+        Returns early, without closing the session, once ``is_cancelled``
+        reports that the stream was reset on purpose.
+        """
         capacity = self._quic.stream_ring_cap // 2
         view = memoryview(data)
         while view:
@@ -346,8 +390,12 @@ class WebTransportSession(StreamMultiplexedConnection):
                     stream_id,
                     lambda: self._quic.tx_data_ring_used(stream_id) <= capacity,
                 )
+                if is_cancelled is not None and is_cancelled():
+                    return
                 continue
             except ConnectionError as error:
+                if is_cancelled is not None and is_cancelled():
+                    return
                 self.mark_closed("session closed")
                 raise WebTransportClosed("session closed") from error
             view = view[len(chunk) :]
@@ -481,13 +529,18 @@ class WebTransportBridgeServer(WebTransportListener):
 
 
 async def connect_webtransport(
-    url: str, *, certificate_file: StrPath | None = None, timeout: float = 10.0
+    url: str,
+    *,
+    certificate_file: StrPath | None = None,
+    timeout: float = 10.0,
+    max_message_size: int | None = None,
 ) -> WebTransportSession:
     """Open a Foxglove bridge session to ``https://host:port/``.
 
     ``certificate_file`` is a PEM certificate to trust instead of the system
     roots, such as a server's self-signed certificate; the server must present
-    exactly it. Raises WebTransportClosed when the server cannot be reached or
+    exactly it. ``max_message_size`` closes the session when the server sends a
+    larger message. Raises WebTransportClosed when the server cannot be reached or
     refuses the session.
     """
     parts = urlsplit(url)
@@ -515,7 +568,9 @@ async def connect_webtransport(
     except (ConnectionError, TimeoutError) as error:
         await stack.aclose()
         raise WebTransportClosed(f"cannot connect to {url}: {error}") from error
-    return WebTransportSession(quic, control_stream_id=None, release=stack.aclose)
+    return WebTransportSession(
+        quic, control_stream_id=None, release=stack.aclose, max_message_size=max_message_size
+    )
 
 
 def _certificate_names(host: str) -> list[str]:

@@ -34,8 +34,8 @@ binary and web stacks remain optional:
 
 | Extra | Enables | Why it is optional |
 | --- | --- | --- |
-| `bridge` | Foxglove WebSocket and WebTransport client, playback, and serving | Network-specific workflow |
-| `webtransport` | Serve `bridge proxy` over WebTransport too | Native QUIC wheels for a few platforms only |
+| `bridge` | Foxglove WebSocket client, playback, and serving | Network-specific workflow |
+| `webtransport` | WebTransport (`https://`) clients, and `bridge proxy` serving over WebTransport | Native QUIC wheels for a few platforms only |
 | `bridge-codecs` | JIT video and point-cloud bridge presets | Composes `bridge`, `video`, and `pointcloud` |
 | `bridge-proxy` | Live video and point-cloud transforming proxy | Reuses `bridge-codecs` |
 | `video` | Video export, compression, and decompression | PyAV and Pillow binary wheels |
