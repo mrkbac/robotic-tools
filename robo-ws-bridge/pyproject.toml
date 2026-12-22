@@ -1,6 +1,6 @@
 [project]
 name = "robo-ws-bridge"
-version = "0.12.0"
+version = "0.13.0"
 description = "Python library implementing the Foxglove WebSocket protocol for streaming robotics data"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,9 +35,29 @@ Homepage = "https://github.com/mrkbac/robotic-tools"
 Repository = "https://github.com/mrkbac/robotic-tools"
 Issues = "https://github.com/mrkbac/robotic-tools/issues"
 
+[project.optional-dependencies]
+# aiopquic ships wheels only for these interpreters and platforms; elsewhere
+# the extra installs nothing and WebTransport is unavailable.
+webtransport = [
+    "aiopquic>=0.7.1,<0.8 ; python_full_version >= '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
+    "cryptography>=42 ; python_full_version >= '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.16,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.coverage.run]
+plugins = ["coverage_conditional_plugin"]
+
+[tool.coverage.coverage_conditional_plugin.omit]
+"not is_installed('aiopquic')" = [
+    "*/robo_ws_bridge/webtransport.py",
+    "*/robo_ws_bridge/_webtransport_certificate.py",
+]
+
+[tool.coverage.coverage_conditional_plugin.rules]
+needs-aiopquic = "not is_installed('aiopquic')"
 
 [tool.coverage.report]
 fail_under = 100.00

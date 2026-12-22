@@ -35,6 +35,7 @@ binary and web stacks remain optional:
 | Extra | Enables | Why it is optional |
 | --- | --- | --- |
 | `bridge` | Foxglove WebSocket client, playback, and serving | Network-specific workflow |
+| `webtransport` | WebTransport (`https://`) clients, and `bridge proxy` serving over WebTransport | Native QUIC wheels for a few platforms only |
 | `bridge-codecs` | JIT video and point-cloud bridge presets | Composes `bridge`, `video`, and `pointcloud` |
 | `bridge-proxy` | Live video and point-cloud transforming proxy | Reuses `bridge-codecs` |
 | `video` | Video export, compression, and decompression | PyAV and Pillow binary wheels |
@@ -1194,6 +1195,34 @@ The playback clock remains authoritative at high speeds: messages more than
 of building a backlog.
 The server has no authentication, so expose it remotely only through a
 trusted network or an authenticated reverse proxy.
+
+#### WebTransport
+
+With the `webtransport` extra, `bridge proxy` also serves its downstream bridge
+over WebTransport (HTTP/3 over QUIC), on the WebSocket port number over UDP:
+
+```bash
+uvx 'pymcap-cli[bridge-proxy,webtransport]' bridge proxy ws://robot:8765    # ws:// and https:// on 8766
+uvx 'pymcap-cli[bridge-proxy,webtransport]' bridge proxy ws://robot:8765 --webtransport-port 8767
+uvx 'pymcap-cli[bridge-proxy]' bridge proxy ws://robot:8765 --no-webtransport
+```
+
+Each subscription is its own QUIC stream, and small frames take priority over large
+ones. On a weak or lossy link, images slow down while `/tf`, odometry, and
+diagnostics keep flowing. Over WebSocket, everything queues behind the images.
+
+WebTransport needs Python 3.12 or newer on Linux (x86_64, aarch64, glibc 2.34+) or
+macOS arm64. Without the extra, or elsewhere, the proxy serves WebSocket only. `bridge serve` serves
+WebSocket only for now: it selects recordings by URL query, which the QUIC stack
+does not yet pass to servers.
+
+Without `--webtransport-cert/--webtransport-key`, a self-signed certificate is
+kept in the user cache directory and reused across restarts, so clients can keep
+pinning the same SHA-256 (browsers pass it as `serverCertificateHashes`). It is
+renewed when fewer than 3 of its 13 days remain, since browsers accept pinned
+certificates for at most 14 days. The hash is printed at startup. The message
+format is the one documented in `robo-ws-bridge`'s README; Foxglove itself
+connects over WebSocket only.
 
 ### Shell Autocompletion
 

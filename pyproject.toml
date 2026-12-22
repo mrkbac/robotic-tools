@@ -5,6 +5,7 @@ requires-python = ">=3.10"
 
 [dependency-groups]
 dev = [
+    "coverage-conditional-plugin>=0.9.0",
     "import-linter>=2.15 ; python_full_version < '3.11'",
     "import-linter>=2.17 ; python_full_version >= '3.11'",
     "jsonschema>=4.26.0",
@@ -48,6 +49,7 @@ exclude = [
 [tool.ty.analysis]
 # `compression.zstd` is the Python 3.14 stdlib zstd module; on the 3.10 target it's
 # unresolvable, but runtime falls back to the `zstandard` package via try/except.
+# `aiopquic` and `cryptography` install only on Python 3.12+ (robo-ws-bridge[webtransport]).
 allowed-unresolved-imports = [
     "lz4",
     "lz4.frame",
@@ -56,6 +58,8 @@ allowed-unresolved-imports = [
     "foxglove",
     "DracoPy",
     "compression",
+    "aiopquic.**",
+    "cryptography.**",
 ]
 
 [tool.ty.terminal]
@@ -163,6 +167,17 @@ ignore_imports = [
     "pymcap_cli.** -> ros_parser.ros2_msg",
     "pymcap_cli.** -> robo_ws_bridge",
     "pymcap_cli.** -> robo_ws_bridge.**",
+]
+
+[[tool.importlinter.contracts]]
+name = "WebTransport dependencies stay in the robo_ws_bridge webtransport modules"
+type = "forbidden"
+source_modules = ["robo_ws_bridge", "pymcap_cli", "digitalis"]
+forbidden_modules = ["aiopquic", "cryptography"]
+allow_indirect_imports = true
+ignore_imports = [
+    "robo_ws_bridge.webtransport -> aiopquic",
+    "robo_ws_bridge._webtransport_certificate -> cryptography",
 ]
 
 [[tool.importlinter.contracts]]

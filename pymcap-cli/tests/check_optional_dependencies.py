@@ -26,6 +26,30 @@ SCENARIOS = (
         ),
     ),
     Scenario("bridge-proxy", ("pymcap-cli", "bridge", "proxy", "--help")),
+    Scenario(
+        "bridge",
+        (
+            "python",
+            "-c",
+            "import importlib.util; import robo_ws_bridge; "
+            "from pymcap_cli.cmd.bridge._webtransport import create_webtransport_listener; "
+            "assert importlib.util.find_spec('aiopquic') is None",
+        ),
+    ),
+    Scenario(
+        "webtransport",
+        (
+            "python",
+            "-c",
+            "import importlib, importlib.util, platform, sys\n"
+            "from pymcap_cli.cmd.bridge._webtransport import create_webtransport_listener\n"
+            "is_supported = sys.version_info >= (3, 12) and (sys.platform, platform.machine()) in "
+            "{('linux', 'x86_64'), ('linux', 'aarch64'), ('darwin', 'arm64')}\n"
+            "assert (importlib.util.find_spec('aiopquic') is not None) == is_supported\n"
+            "if is_supported:\n"
+            "    importlib.import_module('robo_ws_bridge.webtransport')\n",
+        ),
+    ),
     Scenario("draco", ("python", "-c", "import DracoPy; import mcap_codec_support.pointcloud")),
     Scenario("image", ("pymcap-cli", "export-images", "--help")),
     Scenario("plot", ("pymcap-cli", "plot", "--help")),

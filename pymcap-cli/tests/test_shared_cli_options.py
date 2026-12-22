@@ -388,6 +388,10 @@ def test_shared_options_are_declared_only_in_central_lookup() -> None:
         "--start",
         "--var",
         "--video-decode-workers",
+        "--webtransport",
+        "--webtransport-cert",
+        "--webtransport-key",
+        "--webtransport-port",
         "--window",
     }
     # Sanctioned overrides: commands that deliberately redeclare a shared name with different
@@ -435,3 +439,15 @@ def test_file_and_bridge_check_share_spec_option(
         # Rich wraps help text to the console width; compare space-normalized.
         normalized = " ".join(output.replace("│", " ").split())
         assert "Version 1 YAML recording and live-system contract." in normalized
+
+
+def test_bridge_proxy_shows_webtransport_options(capsys: pytest.CaptureFixture[str]) -> None:
+    output = _help(capsys, "bridge", "proxy")
+    for option in (
+        "--webtransport",
+        "--no-webtransport",
+        "--webtransport-port",
+        "--webtransport-cert",
+        "--webtransport-key",
+    ):
+        assert option in output

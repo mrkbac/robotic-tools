@@ -10,7 +10,9 @@ from .client import (
     WebSocketBridgeClient,
 )
 from .server import (
+    BridgeConnection,
     ConnectionState,
+    StreamMultiplexedConnection,
     WebSocketBridgeEndpoint,
     WebSocketBridgeServer,
     install_invalid_handshake_log_filter,
@@ -24,6 +26,7 @@ from .ws_types import (
 )
 
 __all__ = [
+    "BridgeConnection",
     "ConnectionGraph",
     "ConnectionState",
     "FetchAssetError",
@@ -35,6 +38,7 @@ __all__ = [
     "ServiceCallError",
     "ServiceCallResponse",
     "StatusLevel",
+    "StreamMultiplexedConnection",
     "WebSocketBridgeClient",
     "WebSocketBridgeEndpoint",
     "WebSocketBridgeServer",
