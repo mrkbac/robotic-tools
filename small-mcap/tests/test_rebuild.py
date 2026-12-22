@@ -921,12 +921,15 @@ def test_rebuild_multi_chunk_with_indexes_rebuilds_final():
     assert len(rebuild_info.chunk_information) > 0
 
 
-def _in_chunk_definitions_file(*, has_message_index: bool, has_channel: bool = True) -> bytes:
+def _in_chunk_definitions_file(
+    *, has_message_index: bool, has_channel: bool = True, has_schema: bool = True
+) -> bytes:
     """A file whose schema and channel records exist only inside the chunk."""
     inner = io.BytesIO()
-    Schema(
-        id=1, name="std_msgs/msg/String", encoding="ros2msg", data=b"string data"
-    ).write_record_to(inner)
+    if has_schema:
+        Schema(
+            id=1, name="std_msgs/msg/String", encoding="ros2msg", data=b"string data"
+        ).write_record_to(inner)
     if has_channel:
         Channel(
             id=1, schema_id=1, topic="/lidar_top", message_encoding="cdr", metadata={}
@@ -1001,6 +1004,12 @@ def test_read_message_reports_channel_defined_nowhere() -> None:
     data = _in_chunk_definitions_file(has_message_index=True, has_channel=False)
     with pytest.raises(ChannelNotFoundError):
         list(read_message(io.BytesIO(data)))
+
+
+def test_read_message_matches_sequential_read_when_schema_is_defined_nowhere() -> None:
+    data = _in_chunk_definitions_file(has_message_index=True, has_schema=False)
+    messages = [(schema, msg.log_time) for schema, _ch, msg in read_message(io.BytesIO(data))]
+    assert messages == [(None, 1), (None, 2)]
 
 
 def test_rebuild_indexes_records_that_follow_an_unknown_record() -> None:

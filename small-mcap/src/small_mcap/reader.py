@@ -1207,7 +1207,8 @@ def _load_missing_definitions(stream: IO[bytes], summary: Summary) -> Summary:
     """Complete a summary written without repeated channels or schemas.
 
     Reads the data section only until every indexed channel is defined, which is
-    normally within the first chunk that uses it.
+    normally within the first chunk that uses it. As in a sequential read, a message that
+    precedes its channel definition is an error.
     """
     channel_ids = _indexed_channel_ids(summary) or set(summary.channels)
     if _has_definitions(summary, channel_ids):
@@ -1216,18 +1217,20 @@ def _load_missing_definitions(stream: IO[bytes], summary: Summary) -> Summary:
     completed = replace(summary, schemas=dict(summary.schemas), channels=dict(summary.channels))
     stream.seek(0, io.SEEK_SET)
     for record in stream_reader(stream, emit_chunks=True, lazy_chunks=True):
-        definitions: Iterable[McapRecord | LazyChunk]
+        contents: Iterable[McapRecord | LazyChunk]
         if isinstance(record, LazyChunk):
-            definitions = _breakup_chunk_definitions(record.to_chunk(stream))
+            contents = breakup_chunk(record.to_chunk(stream))
         elif isinstance(record, DataEnd):
             break
         else:
-            definitions = (record,)
-        for definition in definitions:
-            if isinstance(definition, Schema):
-                completed.schemas.setdefault(definition.id, definition)
-            elif isinstance(definition, Channel):
-                completed.channels.setdefault(definition.id, definition)
+            contents = (record,)
+        for item in contents:
+            if isinstance(item, Schema):
+                completed.schemas.setdefault(item.id, item)
+            elif isinstance(item, Channel):
+                completed.channels.setdefault(item.id, item)
+            elif isinstance(item, Message) and item.channel_id not in completed.channels:
+                raise ChannelNotFoundError(item.channel_id)
         if _has_definitions(completed, channel_ids):
             break
     return completed
