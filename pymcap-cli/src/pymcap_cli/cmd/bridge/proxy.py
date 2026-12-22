@@ -264,6 +264,7 @@ class BridgeProxy:
         # if it is re-advertised, which must then open a new one.
         self._upstream_subscriptions.pop(upstream_id, None)
         self._refresh_transform_count()
+        self.downstream_server.unregister_channel(state.downstream_id)
         await self.downstream_server.unadvertise([state.downstream_id])
 
     async def handle_upstream_message(
@@ -316,6 +317,10 @@ class BridgeProxy:
 
     async def handle_upstream_disconnected(self) -> None:
         self._upstream_subscriptions.clear()
+        # The next connection may give the same channel ids to other topics, so
+        # clients have to subscribe again from the new advertisements.
+        for state in list(self._channels.values()):
+            await self.handle_upstream_unadvertise(state.upstream_info)
 
     async def handle_upstream_reconnected(self) -> None:
         ref_counts: dict[int, int] = {}

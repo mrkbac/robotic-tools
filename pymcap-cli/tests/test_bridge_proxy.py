@@ -860,3 +860,58 @@ def test_proxy_resumes_delivery_when_upstream_channel_is_advertised_again() -> N
             await upstream.stop()
 
     assert asyncio.run(asyncio.wait_for(run(), 20)) == [b"before", b"after"]
+
+
+def test_proxy_follows_topic_when_restarted_upstream_reassigns_channel_ids() -> None:
+    async def run() -> tuple[list[tuple[str, bytes]], list[str]]:
+        upstream_port, proxy_port = _free_port(), _free_port()
+        lidar = BridgeChannel(1, "/lidar_top", "cdr", "std_msgs/msg/String", "string data")
+        upstream = WebSocketBridgeServer(host="127.0.0.1", port=upstream_port)
+        await upstream.start()
+        await upstream.advertise_channel(lidar)
+        proxy = BridgeProxy(
+            upstream_url=f"ws://127.0.0.1:{upstream_port}",
+            listen_host="127.0.0.1",
+            listen_port=proxy_port,
+            config=_proxy_config(),
+        )
+        proxy.upstream_client._min_retry_delay = 0.05
+        proxy_task = asyncio.create_task(proxy.start())
+        await _wait_for(lambda: 1 in proxy._channels)
+        client = WebSocketBridgeClient(f"ws://127.0.0.1:{proxy_port}")
+        late_client = WebSocketBridgeClient(f"ws://127.0.0.1:{proxy_port}")
+        received: list[tuple[str, bytes]] = []
+        client.on_message(lambda channel, _ts, data: received.append((channel["topic"], data)))
+        try:
+            await client.connect()
+            await client.subscribe("/lidar_top")
+            await _wait_for(lambda: len(upstream.get_subscriptions_for_channel(1)) == 1)
+
+            await upstream.stop()
+            await _wait_for(lambda: not proxy._channels and not client.channels)
+            await late_client.connect()
+            await asyncio.sleep(0.05)
+            stale_topics = [channel["topic"] for channel in late_client.channels.values()]
+
+            upstream = WebSocketBridgeServer(host="127.0.0.1", port=upstream_port)
+            upstream.register_channel(replace(lidar, topic="/cam_front"))
+            upstream.register_channel(replace(lidar, id=2))
+            await upstream.start()
+            for _ in range(10):
+                if upstream.get_subscriptions_for_channel(2):
+                    break
+                await asyncio.sleep(0.3)
+            await upstream.publish_message(1, b"camera", timestamp_ns=1)
+            await upstream.publish_message(2, b"lidar", timestamp_ns=2)
+            await _wait_for(lambda: bool(received))
+            return received, stale_topics
+        finally:
+            await client.disconnect()
+            await late_client.disconnect()
+            await proxy.stop()
+            await proxy_task
+            await upstream.stop()
+
+    received, stale_topics = asyncio.run(asyncio.wait_for(run(), 20))
+    assert received == [("/lidar_top", b"lidar")]
+    assert stale_topics == []
