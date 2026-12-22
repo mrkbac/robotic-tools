@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from mcap_codec_support._messages import Header, Time
 from mcap_codec_support.pointcloud._messages import PointCloud2, PointField
+from mcap_codec_support.pointcloud._pureini import _FIELD_TYPE_SIZES
 from mcap_codec_support.pointcloud.schemas import (
     COMPRESSED_POINTCLOUD2_SCHEMA,
     FOXGLOVE_COMPRESSED_POINTCLOUD_SCHEMA,
@@ -123,6 +124,22 @@ def _fields_from_cloudini_info(info: Any) -> list[PointField]:
     ]
 
 
+def _fields_from_cloudini_ros(fields: list[PointFieldMsg], info: Any) -> list[PointField]:
+    """Prefer the message's fields, which keep the array grouping CloudINI flattens."""
+    flattened = [
+        (
+            field.name if index == 0 else f"{field.name}_{index}",
+            field.offset + index * _FIELD_TYPE_SIZES.get(field.datatype, 0),
+            field.datatype,
+        )
+        for field in fields
+        for index in range(field.count)
+    ]
+    if flattened == [(field.name, field.offset, int(field.type)) for field in info.fields]:
+        return _fields_from_msg(fields)
+    return _fields_from_cloudini_info(info)
+
+
 def _pointcloud2_from_cloudini_ros(
     msg: _RosCompressedPointcloud2Msg, pc_decoder: PointcloudDecoder
 ) -> PointCloud2:
@@ -133,7 +150,7 @@ def _pointcloud2_from_cloudini_ros(
         header=_header_from_ros_msg(msg),
         height=info.height,
         width=width,
-        fields=_fields_from_cloudini_info(info),
+        fields=_fields_from_cloudini_ros(msg.fields, info),
         is_bigendian=False,
         point_step=point_step,
         row_step=point_step * width,

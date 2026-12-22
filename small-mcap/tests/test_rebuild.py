@@ -9,10 +9,12 @@ from small_mcap import (
     McapWriter,
     get_summary,
     read_info_approximate,
+    read_message,
     rebuild_summary,
     stream_reader,
 )
 from small_mcap.exceptions import (
+    ChannelNotFoundError,
     CRCValidationError,
     EndOfFileError,
     McapError,
@@ -22,13 +24,19 @@ from small_mcap.rebuild import MESSAGE_RECORD_OVERHEAD, _estimate_size_from_inde
 from small_mcap.records import (
     MAGIC,
     OPCODE_AND_LEN_STRUCT,
+    Attachment,
+    Channel,
     Chunk,
+    ChunkIndex,
     DataEnd,
+    Footer,
     Header,
     LazyChunk,
     Message,
     MessageIndex,
+    Metadata,
     Opcode,
+    Schema,
 )
 from small_mcap.writer import CompressionType, IndexType
 
@@ -911,3 +919,118 @@ def test_rebuild_multi_chunk_with_indexes_rebuilds_final():
     # Should have chunk_information populated
     assert rebuild_info.chunk_information is not None
     assert len(rebuild_info.chunk_information) > 0
+
+
+def _in_chunk_definitions_file(*, has_message_index: bool, has_channel: bool = True) -> bytes:
+    """A file whose schema and channel records exist only inside the chunk."""
+    inner = io.BytesIO()
+    Schema(
+        id=1, name="std_msgs/msg/String", encoding="ros2msg", data=b"string data"
+    ).write_record_to(inner)
+    if has_channel:
+        Channel(
+            id=1, schema_id=1, topic="/lidar_top", message_encoding="cdr", metadata={}
+        ).write_record_to(inner)
+    offsets = []
+    for log_time in (1, 2):
+        offsets.append(inner.tell())
+        Message(
+            channel_id=1, sequence=0, log_time=log_time, publish_time=log_time, data=b"x"
+        ).write_record_to(inner)
+    data = inner.getvalue()
+
+    out = io.BytesIO()
+    out.write(MAGIC)
+    Header(profile="", library="test").write_record_to(out)
+    chunk_start = out.tell()
+    Chunk(
+        message_start_time=1,
+        message_end_time=2,
+        uncompressed_size=len(data),
+        uncompressed_crc=0,
+        compression="",
+        data=data,
+    ).write_record_to(out)
+    index_start = out.tell()
+    if has_message_index:
+        MessageIndex(channel_id=1, timestamps=[1, 2], offsets=offsets).write_record_to(out)
+    index_end = out.tell()
+    DataEnd(data_section_crc=0).write_record_to(out)
+    summary_start = out.tell()
+    ChunkIndex(
+        message_start_time=1,
+        message_end_time=2,
+        chunk_start_offset=chunk_start,
+        chunk_length=index_start - chunk_start,
+        message_index_offsets={1: index_start} if has_message_index else {},
+        message_index_length=index_end - index_start,
+        compression="",
+        compressed_size=len(data),
+        uncompressed_size=len(data),
+    ).write_record_to(out)
+    Footer(summary_start=summary_start, summary_offset_start=0, summary_crc=0).write_record_to(out)
+    out.write(MAGIC)
+    return out.getvalue()
+
+
+def test_rebuild_reads_definitions_from_chunk_without_message_index() -> None:
+    summary = rebuild_summary(
+        io.BytesIO(_in_chunk_definitions_file(has_message_index=False)),
+        validate_crc=False,
+        calculate_channel_sizes=False,
+        exact_sizes=False,
+    ).summary
+    assert {channel.topic for channel in summary.channels.values()} == {"/lidar_top"}
+    assert set(summary.schemas) == {1}
+    assert summary.statistics is not None
+    assert summary.statistics.message_count == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_read_message_loads_definitions_found_only_inside_chunk(reverse: bool) -> None:
+    data = _in_chunk_definitions_file(has_message_index=True)
+    messages = [
+        (schema.name if schema else None, channel.topic, message.log_time)
+        for schema, channel, message in read_message(io.BytesIO(data), reverse=reverse)
+    ]
+    expected = [("std_msgs/msg/String", "/lidar_top", t) for t in (1, 2)]
+    assert messages == (expected[::-1] if reverse else expected)
+
+
+def test_read_message_reports_channel_defined_nowhere() -> None:
+    data = _in_chunk_definitions_file(has_message_index=True, has_channel=False)
+    with pytest.raises(ChannelNotFoundError):
+        list(read_message(io.BytesIO(data)))
+
+
+def test_rebuild_indexes_records_that_follow_an_unknown_record() -> None:
+    out = io.BytesIO()
+    out.write(MAGIC)
+    Header(profile="", library="test").write_record_to(out)
+    unknown_record = struct.pack("<BQ", 0x90, 4) + b"abcd"
+    out.write(unknown_record)
+    metadata_start = out.tell()
+    Metadata(name="calibration", metadata={"a": "b"}).write_record_to(out)
+    metadata_end = out.tell()
+    out.write(unknown_record)
+    attachment_start = out.tell()
+    Attachment(
+        log_time=1, create_time=1, name="log.txt", media_type="text/plain", data=b"hello"
+    ).write_record_to(out)
+    attachment_end = out.tell()
+    DataEnd(data_section_crc=0).write_record_to(out)
+    Footer(summary_start=0, summary_offset_start=0, summary_crc=0).write_record_to(out)
+    out.write(MAGIC)
+
+    summary = rebuild_summary(
+        io.BytesIO(out.getvalue()),
+        validate_crc=False,
+        calculate_channel_sizes=False,
+        exact_sizes=False,
+    ).summary
+    assert [(i.offset, i.length) for i in summary.metadata_indexes] == [
+        (metadata_start, metadata_end - metadata_start)
+    ]
+    assert [(i.offset, i.length) for i in summary.attachment_indexes] == [
+        (attachment_start, attachment_end - attachment_start)
+    ]

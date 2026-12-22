@@ -375,6 +375,11 @@ class WebSocketBridgeClient:
 
     async def _attempt_connection(self) -> None:
         """Attempt a single connection to the WebSocket server."""
+        # Channel and subscription ids are only valid within one connection.
+        self._advertised_channels.clear()
+        self._active_subscriptions.clear()
+        self._subscription_to_channel.clear()
+        self._channel_to_subscription.clear()
         self._websocket = await websockets.connect(
             self._url,
             subprotocols=[Subprotocol("foxglove.websocket.v1"), Subprotocol("foxglove.sdk.v1")],
@@ -422,7 +427,9 @@ class WebSocketBridgeClient:
                         break
 
                 if channel_id is not None:
-                    await self._subscribe_to_channel(channel_id)
+                    # The receiver may already have subscribed from the new advertisement.
+                    if channel_id not in self._channel_to_subscription:
+                        await self._subscribe_to_channel(channel_id)
                 else:
                     logger.debug(
                         "Topic %s not yet re-advertised, will subscribe when available", topic
@@ -468,6 +475,11 @@ class WebSocketBridgeClient:
         sub_id = self._next_subscription_id
         self._next_subscription_id += 1
 
+        # Record before sending so a concurrent advertisement does not subscribe twice.
+        self._active_subscriptions.add(sub_id)
+        self._subscription_to_channel[sub_id] = channel_id
+        self._channel_to_subscription[channel_id] = sub_id
+
         msg: SubscribeMessage = {
             "op": JsonOpCodes.SUBSCRIBE.value,
             "subscriptions": [{"id": sub_id, "channelId": channel_id}],
@@ -475,10 +487,6 @@ class WebSocketBridgeClient:
 
         await self._websocket.send(json.dumps(msg))
         logger.info(f"Subscribed to channel {channel_id} with subscription ID {sub_id}")
-
-        self._active_subscriptions.add(sub_id)
-        self._subscription_to_channel[sub_id] = channel_id
-        self._channel_to_subscription[channel_id] = sub_id
 
     async def unsubscribe(self, topic: str) -> None:
         """Unsubscribe from messages from a topic."""
@@ -783,6 +791,12 @@ class WebSocketBridgeClient:
                         else:
                             logger.warning(f"Received unknown message type: {type(raw)}")
 
+                    # Iteration ends without an exception when the server closes cleanly.
+                    logger.info("WebSocket closed by server, will reconnect...")
+                    self._websocket = None
+                    self._connection_event.clear()
+                    await self._set_connection_status(ConnectionStatus.RECONNECTING)
+
             except websockets.ConnectionClosed as error:
                 received_close = error.rcvd
                 if received_close is not None and received_close.code == CloseCode.POLICY_VIOLATION:
@@ -900,6 +914,10 @@ class WebSocketBridgeClient:
         """Handle topic unadvertisement from the server."""
         for channel_id in msg["channelIds"]:
             channel = self._advertised_channels.pop(channel_id, None)
+            sub_id = self._channel_to_subscription.pop(channel_id, None)
+            if sub_id is not None:
+                self._active_subscriptions.discard(sub_id)
+                self._subscription_to_channel.pop(sub_id, None)
             if channel:
                 logger.info(f"Topic unadvertised: {channel['topic']}")
                 await self._invoke_handlers(self._on_channel_unadvertised, channel)

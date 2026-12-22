@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
 from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 
     from pymcap_cli.exporters.base import TopicContext
 
+logger = logging.getLogger(__name__)
 
 # Canonical (short) schema names — compare via :func:`normalize_schema_name`.
 _COMPRESSED_IMAGE_SCHEMAS: frozenset[str] = frozenset(
@@ -160,7 +162,15 @@ def _raw_image_to_pil(message: _RawImage) -> PILImage:
     if not data:
         raise ValueError("Image has no data")
 
-    stride = max(0, message.step)
+    bytes_per_pixel = 1 if encoding in {"mono", "mono8", "8uc1"} else 3
+    stride = message.step
+    if stride < width * bytes_per_pixel:
+        if stride:
+            logger.warning(
+                f"Image step {stride} is too small for width {width} ({encoding}); "
+                "reading rows as tightly packed"
+            )
+        stride = 0  # Pillow: rows are tightly packed
 
     pil = _pil_image()
     if encoding in {"rgb", "rgb8"}:

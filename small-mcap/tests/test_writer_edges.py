@@ -303,7 +303,9 @@ def test_add_chunk_raw_preserves_trailing_record_padding() -> None:
     ("repeat_channels", "repeat_schemas"),
     [(False, False), (True, False), (False, True)],
 )
+@pytest.mark.parametrize("reverse", [False, True])
 def test_read_message_when_summary_omits_repeated_channels_or_schemas(
+    reverse: bool,
     repeat_channels: bool,
     repeat_schemas: bool,
 ) -> None:
@@ -322,7 +324,7 @@ def test_read_message_when_summary_omits_repeated_channels_or_schemas(
     writer.add_message(1, log_time=1_000, data=b"payload", publish_time=1_000)
     writer.finish()
 
-    msgs = list(read_message(io.BytesIO(buf.getvalue())))
+    msgs = list(read_message(io.BytesIO(buf.getvalue()), reverse=reverse))
     assert len(msgs) == 1
     schema, channel, msg = msgs[0]
     assert schema is not None

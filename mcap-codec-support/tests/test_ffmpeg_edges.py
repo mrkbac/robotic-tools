@@ -935,3 +935,11 @@ def test_ffmpeg_decompressor_decodes_raw_vp9_and_uppercase_h265() -> None:
         frames = [f for pkt in packets if (f := dec.decompress(pkt, codec_label)) is not None]
         frames.extend(dec.flush())
         assert len(frames) == 3
+
+
+def test_ffmpeg_decompressor_passes_existing_ivf_stream_through() -> None:
+    header = b"DKIF" + bytes(28)
+    dec = ffmpeg.FFmpegVideoDecompressor()
+    assert dec._format_packet(header + b"first", "vp9") == header + b"first"
+    # Later pieces continue the caller's own IVF framing and must not be wrapped again.
+    assert dec._format_packet(b"continuation", "vp9") == b"continuation"

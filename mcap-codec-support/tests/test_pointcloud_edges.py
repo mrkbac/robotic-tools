@@ -795,3 +795,35 @@ def test_cloudini_ros_decompress_normalizes_padded_row_step_and_bigendian() -> N
     assert out_be.is_bigendian is False
     pts_be = read_points(out_be)
     assert tuple(pts_be[0]) == (1.5, -2.5, 3.25)
+
+
+def test_cloudini_ros_decompress_preserves_array_field_grouping() -> None:
+    cloud = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="lidar_top"),
+        height=1,
+        width=1,
+        fields=[PointField("vec", 0, PointField.UINT16, 2)],
+        is_bigendian=False,
+        point_step=4,
+        row_step=4,
+        data=struct.pack("<HH", 1, 2),
+        is_dense=True,
+    )
+    comp = CloudiniPointCloudCompressor(encoding="lossless", compression="none")
+    wrapped = build_compressed_pointcloud2_message(cloud, comp.compress(cloud), fmt="cloudini")
+    msg = SimpleNamespace(
+        **{
+            **wrapped,
+            "header": cloud.header,
+            "fields": [SimpleNamespace(**f) for f in wrapped["fields"]],
+        }
+    )
+
+    points = read_points(factories._pointcloud2_from_cloudini_ros(msg, pureini.PointcloudDecoder()))
+    assert points.dtype.names == ("vec_0", "vec_1")
+    assert tuple(points[0]) == (1, 2)
+
+    # Fields that do not describe the decoded buffer are ignored.
+    msg.fields = [SimpleNamespace(name="other", offset=0, datatype=PointField.UINT8, count=1)]
+    points = read_points(factories._pointcloud2_from_cloudini_ros(msg, pureini.PointcloudDecoder()))
+    assert points.dtype.names == ("vec", "vec_1")

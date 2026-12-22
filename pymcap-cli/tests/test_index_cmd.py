@@ -217,9 +217,9 @@ def test_path_prefix_filter_does_not_match_sibling_prefix(tmp_path: Path) -> Non
 
     expected_prefix = str(folder.resolve()) + os.sep
     expected_upper = expected_prefix[:-1] + chr(ord(expected_prefix[-1]) + 1)
-    assert where == "WHERE (abs_path >= ? AND abs_path < ?)"
-    assert params == (expected_prefix, expected_upper)
-    lower, upper = params
+    assert where == "WHERE (abs_path = ? OR (abs_path >= ? AND abs_path < ?))"
+    assert params == (str(folder.resolve()), expected_prefix, expected_upper)
+    _exact, lower, upper = params
     assert lower <= str((folder / "rec.mcap").resolve()) < upper
     assert not (lower <= str((tmp_path / "foobar" / "rec.mcap").resolve()) < upper)
 
@@ -229,7 +229,7 @@ def test_path_prefix_filter_handles_filesystem_root() -> None:
 
     root = str(Path(os.sep).resolve())
     root_upper = root[:-1] + chr(ord(root[-1]) + 1)
-    assert params == (root, root_upper)
+    assert params == (root, root, root_upper)
 
 
 def test_format_ts_ns_zero_returns_dash() -> None:
@@ -366,6 +366,21 @@ def test_sessions_lists_scan_sessions(tmp_path: Path) -> None:
     assert row["errors"] == 0
     assert isinstance(row["duration_ns"], int)
     assert row["duration_ns"] >= 0
+
+
+def test_sessions_folder_filter_includes_scan_root_but_not_siblings(tmp_path: Path) -> None:
+    db = tmp_path / "index.sqlite"
+    for name in ("foo", "foobar"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "rec.mcap").write_bytes(create_simple_mcap(num_messages=1))
+        assert scan_cmd(folder, db=db) == 0
+
+    rc, output = _capture_stdout(lambda: sessions_cmd(tmp_path / "foo", db=db, format="json"))
+
+    assert rc == 0
+    roots = [row["root_path"] for row in _json.loads(output)]
+    assert roots == [str((tmp_path / "foo").resolve())]
 
 
 def test_errors_lists_scan_errors(tmp_path: Path) -> None:

@@ -29,6 +29,7 @@ from pymcap_cli.core.processors.base import (
     ChunkContext,
     ChunkDecision,
     InputProcessor,
+    PipelineContext,
 )
 
 if TYPE_CHECKING:
@@ -46,6 +47,10 @@ class TopicRewriteProcessor(InputProcessor):
             (re.compile(p), repl) for p, repl in rules.items()
         ]
         self._rewritten_channel_ids: set[int] = set()
+
+    @override
+    def initialize(self, context: PipelineContext) -> None:
+        self._rewritten_channel_ids.clear()
 
     @override
     def on_channel(

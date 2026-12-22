@@ -8,7 +8,7 @@ import threading
 import zlib
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from operator import attrgetter, itemgetter
 from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, cast, overload
@@ -1187,24 +1187,50 @@ def _read_message_indexed(
     )
 
 
-def _summary_can_serve_indexed_read(summary: Summary) -> bool:
-    """Return True when summary has all channels and schemas required for indexed reads."""
-    if not summary.chunk_indexes:
-        return False
-    indexed_channel_ids = {
+def _indexed_channel_ids(summary: Summary) -> set[int]:
+    return {
         channel_id
         for chunk_index in summary.chunk_indexes
         for channel_id in chunk_index.message_index_offsets
     }
-    if indexed_channel_ids:
-        if not indexed_channel_ids.issubset(summary.channels):
-            return False
-    elif not summary.channels and any(ci.uncompressed_size > 0 for ci in summary.chunk_indexes):
-        return False
+
+
+def _has_definitions(summary: Summary, channel_ids: set[int]) -> bool:
     return all(
-        channel.schema_id == 0 or channel.schema_id in summary.schemas
-        for channel in summary.channels.values()
+        (channel := summary.channels.get(channel_id)) is not None
+        and (channel.schema_id == 0 or channel.schema_id in summary.schemas)
+        for channel_id in channel_ids
     )
+
+
+def _load_missing_definitions(stream: IO[bytes], summary: Summary) -> Summary:
+    """Complete a summary written without repeated channels or schemas.
+
+    Reads the data section only until every indexed channel is defined, which is
+    normally within the first chunk that uses it.
+    """
+    channel_ids = _indexed_channel_ids(summary) or set(summary.channels)
+    if _has_definitions(summary, channel_ids):
+        return summary
+
+    completed = replace(summary, schemas=dict(summary.schemas), channels=dict(summary.channels))
+    stream.seek(0, io.SEEK_SET)
+    for record in stream_reader(stream, emit_chunks=True, lazy_chunks=True):
+        definitions: Iterable[McapRecord | LazyChunk]
+        if isinstance(record, LazyChunk):
+            definitions = _breakup_chunk_definitions(record.to_chunk(stream))
+        elif isinstance(record, DataEnd):
+            break
+        else:
+            definitions = (record,)
+        for definition in definitions:
+            if isinstance(definition, Schema):
+                completed.schemas.setdefault(definition.id, definition)
+            elif isinstance(definition, Channel):
+                completed.channels.setdefault(definition.id, definition)
+        if _has_definitions(completed, channel_ids):
+            break
+    return completed
 
 
 def _read_message_seeking(
@@ -1217,8 +1243,10 @@ def _read_message_seeking(
     num_workers: int,
 ) -> _ReaderReturnType:
     summary = get_summary(stream)
-    # No usable summary/chunk indexes (or repeat_channels/repeat_schemas omitted)
-    if summary is None or not _summary_can_serve_indexed_read(summary):
+    if summary is not None and summary.chunk_indexes:
+        summary = _load_missing_definitions(stream, summary)
+    # No summary or chunk indexes, or no channels to read the chunks with
+    if summary is None or not summary.chunk_indexes or not summary.channels:
         # seek to start
         stream.seek(0, io.SEEK_SET)
         # Unchunked, seekable, no CRC: skip filtered message bodies with seek()

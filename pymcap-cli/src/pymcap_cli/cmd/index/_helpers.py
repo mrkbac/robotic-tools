@@ -256,17 +256,17 @@ def _print_db_needs_migration(exc: IndexDbNeedsMigrationError) -> None:
     )
 
 
-def _path_prefix_bounds(path: Path) -> tuple[str, str]:
-    resolved = str(path.expanduser().resolve())
+def _path_prefix_bounds(resolved: str) -> tuple[str, str]:
     prefix = resolved if resolved.endswith(os.sep) else resolved + os.sep
     upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
     return prefix, upper
 
 
-def _path_prefix_where(path: Path) -> tuple[str, tuple[str, str]]:
-    """Build an indexable literal path-prefix WHERE clause."""
-    lower, upper = _path_prefix_bounds(path)
-    return "WHERE (abs_path >= ? AND abs_path < ?)", (lower, upper)
+def _path_prefix_where(path: Path) -> tuple[str, tuple[str, str, str]]:
+    """Build an indexable WHERE clause matching ``path`` itself and everything below it."""
+    resolved = str(path.expanduser().resolve())
+    lower, upper = _path_prefix_bounds(resolved)
+    return "WHERE (abs_path = ? OR (abs_path >= ? AND abs_path < ?))", (resolved, lower, upper)
 
 
 SqlValue = str | int | None
@@ -401,7 +401,7 @@ def _describe_error_kind(kind: str) -> str:
     return _ERROR_KIND_LABEL.get(kind, kind)
 
 
-def _path_prefix_predicate(path: Path) -> tuple[str, tuple[str, str]]:
+def _path_prefix_predicate(path: Path) -> tuple[str, tuple[str, str, str]]:
     """Same shape as ``_path_prefix_where`` but without the leading ``WHERE``."""
     where, params = _path_prefix_where(path)
     return where.removeprefix("WHERE "), params

@@ -448,3 +448,17 @@ def test_raw_image_to_pil_honors_padded_row_step() -> None:
     assert img.getpixel((1, 0)) == (0, 255, 0)
     assert img.getpixel((0, 1)) == (0, 0, 255)
     assert img.getpixel((1, 1)) == (255, 255, 0)
+
+
+@pytest.mark.parametrize("step", [0, 2])
+def test_raw_image_to_pil_reads_packed_rows_when_step_is_too_small(step: int, caplog) -> None:
+    data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+    raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=step, data=data)
+    img = _raw_image_to_pil(raw_img)
+    assert [img.getpixel((x, y)) for y in range(2) for x in range(2)] == [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 0),
+    ]
+    assert ("too small" in caplog.text) is (step > 0)

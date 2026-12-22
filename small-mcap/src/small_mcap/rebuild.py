@@ -238,6 +238,24 @@ def _breakup_chunk_with_offsets(
         pos = record_data_end
 
 
+def _skip_unknown_records(stream: IO[bytes], start: int, opcode: int) -> int:
+    """Return the offset of the first ``opcode`` record at or after ``start``.
+
+    ``stream_reader`` silently skips unknown record types, so the end of the previously
+    yielded record is not necessarily where the current one begins.
+    """
+    resume_pos = stream.tell()
+    pos = start
+    while True:
+        stream.seek(pos)
+        found, length = OPCODE_AND_LEN_STRUCT.unpack(stream.read(_RECORD_HEADER_SIZE))
+        if found == opcode:
+            break
+        pos += _RECORD_HEADER_SIZE + length
+    stream.seek(resume_pos)
+    return pos
+
+
 def rebuild_summary(
     stream: IO[bytes],
     *,
@@ -366,6 +384,7 @@ def rebuild_summary(
         if (
             force
             or exact_sizes
+            or not pending_indexes
             or any(msg_idx.channel_id not in summary.channels for msg_idx in pending_indexes)
         ):
             if rebuild_indexes:
@@ -515,10 +534,11 @@ def rebuild_summary(
                 last_message_index_end_offset = current_pos
             elif isinstance(record, Attachment):
                 statistics.attachment_count += 1
+                offset = _skip_unknown_records(stream, record_start_pos, Opcode.ATTACHMENT)
                 summary.attachment_indexes.append(
                     AttachmentIndex(
-                        offset=record_start_pos,
-                        length=current_pos - record_start_pos,
+                        offset=offset,
+                        length=current_pos - offset,
                         log_time=record.log_time,
                         create_time=record.create_time,
                         data_size=len(record.data),
@@ -528,10 +548,11 @@ def rebuild_summary(
                 )
             elif isinstance(record, Metadata):
                 statistics.metadata_count += 1
+                offset = _skip_unknown_records(stream, record_start_pos, Opcode.METADATA)
                 summary.metadata_indexes.append(
                     MetadataIndex(
-                        offset=record_start_pos,
-                        length=current_pos - record_start_pos,
+                        offset=offset,
+                        length=current_pos - offset,
                         name=record.name,
                     )
                 )

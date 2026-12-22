@@ -892,6 +892,7 @@ class FFmpegVideoDecompressor:
         self._probe_buffer = bytearray()
         self._codec_family: str | None = None
         self._ivf_header_written = False
+        self._is_ivf_input = False
         self._ivf_frame_index = 0
         self._pending_frames: deque[DecompressedFrame] = deque()
 
@@ -967,14 +968,14 @@ class FFmpegVideoDecompressor:
         self._probe_buffer.clear()
         self._codec_family = None
         self._ivf_header_written = False
+        self._is_ivf_input = False
         self._ivf_frame_index = 0
 
     def _format_packet(self, video_data: bytes, codec_family: str) -> bytes:
         """Wrap raw VP9/AV1 packets in IVF framing expected by ``ffmpeg -f ivf``."""
-        if codec_family not in _IVF_FAMILIES:
-            return video_data
         if not self._ivf_header_written and video_data.startswith(b"DKIF"):
-            self._ivf_header_written = True
+            self._is_ivf_input = True
+        if codec_family not in _IVF_FAMILIES or self._is_ivf_input:
             return video_data
         prefix = b""
         if not self._ivf_header_written:
