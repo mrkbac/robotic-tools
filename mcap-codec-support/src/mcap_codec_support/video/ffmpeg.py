@@ -10,6 +10,7 @@ import contextlib
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import threading
 from collections import deque
@@ -411,6 +412,21 @@ _CODEC_TO_FORMAT: dict[str, str] = {
 # Codec families that ffmpeg muxes into IVF (and that IVFParser splits) rather
 # than a raw Annex-B elementary stream.
 _IVF_FAMILIES = frozenset({"vp9", "av1"})
+_IVF_FOURCC: dict[str, bytes] = {
+    "vp9": b"VP90",
+    "av1": b"AV01",
+}
+
+
+def _ivf_file_header(codec_family: str) -> bytes:
+    """Build a 32-byte IVF file header for piping raw VP9/AV1 frames to ffmpeg."""
+    fourcc = _IVF_FOURCC[codec_family]
+    return struct.pack("<4sHH4sHHIIII", b"DKIF", 0, _IVF_FILE_HEADER_LEN, fourcc, 0, 0, 30, 1, 0, 0)
+
+
+def _ivf_frame(packet: bytes, frame_index: int) -> bytes:
+    """Wrap one raw VP9/AV1 packet in a 12-byte IVF frame header."""
+    return struct.pack("<IQ", len(packet), frame_index) + packet
 
 
 def _codec_family(codec_name: str) -> str:
@@ -875,6 +891,8 @@ class FFmpegVideoDecompressor:
         self._height: int | None = None
         self._probe_buffer = bytearray()
         self._codec_family: str | None = None
+        self._ivf_header_written = False
+        self._ivf_frame_index = 0
         self._pending_frames: deque[DecompressedFrame] = deque()
 
     def _start_process(self, codec: str) -> None:
@@ -882,7 +900,7 @@ class FFmpegVideoDecompressor:
         if not ffmpeg:
             raise VideoEncoderError("ffmpeg not found on PATH")
 
-        input_format = _CODEC_TO_FORMAT.get(codec, "h264")
+        input_format = _CODEC_TO_FORMAT.get(_codec_family(codec), "h264")
 
         cmd: list[str] = [
             ffmpeg,
@@ -948,6 +966,23 @@ class FFmpegVideoDecompressor:
         self._height = None
         self._probe_buffer.clear()
         self._codec_family = None
+        self._ivf_header_written = False
+        self._ivf_frame_index = 0
+
+    def _format_packet(self, video_data: bytes, codec_family: str) -> bytes:
+        """Wrap raw VP9/AV1 packets in IVF framing expected by ``ffmpeg -f ivf``."""
+        if codec_family not in _IVF_FAMILIES:
+            return video_data
+        if not self._ivf_header_written and video_data.startswith(b"DKIF"):
+            self._ivf_header_written = True
+            return video_data
+        prefix = b""
+        if not self._ivf_header_written:
+            prefix = _ivf_file_header(codec_family)
+            self._ivf_header_written = True
+        framed = prefix + _ivf_frame(video_data, self._ivf_frame_index)
+        self._ivf_frame_index += 1
+        return framed
 
     def _detect_dimensions(self, data: bytes, codec: str) -> tuple[int, int]:
         """Detect video dimensions via ffprobe."""
@@ -955,7 +990,7 @@ class FFmpegVideoDecompressor:
         if not ffprobe:
             raise VideoEncoderError("ffprobe not found on PATH")
 
-        input_format = _CODEC_TO_FORMAT.get(codec, "h264")
+        input_format = _CODEC_TO_FORMAT.get(_codec_family(codec), "h264")
         cmd = [
             ffprobe,
             "-hide_banner",
@@ -1060,7 +1095,6 @@ class FFmpegVideoDecompressor:
             self._stderr_lines.append(line.decode(errors="replace").rstrip())
 
     def decompress(self, video_data: bytes, codec: str) -> DecompressedFrame | None:
-        data_to_write = video_data
         codec_family = _codec_family(codec)
 
         if self._process is not None and self._codec_family != codec_family:
@@ -1071,11 +1105,13 @@ class FFmpegVideoDecompressor:
             self._pending_frames.extend(self.flush())
             self._reset_process_state()
 
+        data_to_write = self._format_packet(video_data, codec_family)
+
         # Start process on first call.
         if self._process is None:
             # For raw mode, detect dimensions before starting.
             if self._video_format != "compressed" and self._width is None:
-                self._probe_buffer.extend(video_data)
+                self._probe_buffer.extend(data_to_write)
                 try:
                     self._width, self._height = self._detect_dimensions(
                         bytes(self._probe_buffer), codec

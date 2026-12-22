@@ -258,8 +258,9 @@ def _print_db_needs_migration(exc: IndexDbNeedsMigrationError) -> None:
 
 def _path_prefix_bounds(path: Path) -> tuple[str, str]:
     resolved = str(path.expanduser().resolve())
-    upper = resolved[:-1] + chr(ord(resolved[-1]) + 1)
-    return resolved, upper
+    prefix = resolved if resolved.endswith(os.sep) else resolved + os.sep
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    return prefix, upper
 
 
 def _path_prefix_where(path: Path) -> tuple[str, tuple[str, str]]:

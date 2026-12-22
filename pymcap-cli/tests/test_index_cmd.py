@@ -215,10 +215,13 @@ def test_path_prefix_filter_does_not_match_sibling_prefix(tmp_path: Path) -> Non
     folder = tmp_path / "foo"
     where, params = _path_prefix_where(folder)
 
-    expected_prefix = str(folder.resolve())
+    expected_prefix = str(folder.resolve()) + os.sep
     expected_upper = expected_prefix[:-1] + chr(ord(expected_prefix[-1]) + 1)
     assert where == "WHERE (abs_path >= ? AND abs_path < ?)"
     assert params == (expected_prefix, expected_upper)
+    lower, upper = params
+    assert lower <= str((folder / "rec.mcap").resolve()) < upper
+    assert not (lower <= str((tmp_path / "foobar" / "rec.mcap").resolve()) < upper)
 
 
 def test_path_prefix_filter_handles_filesystem_root() -> None:
@@ -900,7 +903,7 @@ def test_query_time_range_overlap(tmp_path: Path) -> None:
 
 
 def test_status_with_underscore_folder_uses_literal_prefix(tmp_path: Path) -> None:
-    """Path filters are literal prefixes, not LIKE patterns or directory-only matches."""
+    """Folder filters match literal directory prefixes, excluding LIKE wildcards and siblings."""
     target = tmp_path / "foo_bar"
     prefixed = tmp_path / "foo_bar1"
     sibling = tmp_path / "fooXbar"
@@ -922,7 +925,4 @@ def test_status_with_underscore_folder_uses_literal_prefix(tmp_path: Path) -> No
         ).fetchall()
 
     paths = {row[0] for row in rows}
-    assert paths == {
-        str((target / "rec.mcap").resolve()),
-        str((prefixed / "rec.mcap").resolve()),
-    }
+    assert paths == {str((target / "rec.mcap").resolve())}

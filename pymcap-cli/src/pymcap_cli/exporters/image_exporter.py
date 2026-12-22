@@ -46,6 +46,7 @@ class _RawImage(Protocol):
     width: int
     height: int
     encoding: str
+    step: int
     data: bytes
 
 
@@ -159,13 +160,15 @@ def _raw_image_to_pil(message: _RawImage) -> PILImage:
     if not data:
         raise ValueError("Image has no data")
 
+    stride = max(0, message.step)
+
     pil = _pil_image()
     if encoding in {"rgb", "rgb8"}:
-        return pil.frombytes("RGB", (width, height), data)
+        return pil.frombytes("RGB", (width, height), data, "raw", "RGB", stride, 1)
     if encoding in {"bgr", "bgr8"}:
-        return pil.frombytes("RGB", (width, height), data, "raw", "BGR")
+        return pil.frombytes("RGB", (width, height), data, "raw", "BGR", stride, 1)
     if encoding in {"mono", "mono8", "8uc1"}:
-        return pil.frombytes("L", (width, height), data).convert("RGB")
+        return pil.frombytes("L", (width, height), data, "raw", "L", stride, 1).convert("RGB")
     raise ValueError(f"Unsupported image encoding: {encoding}")
 
 

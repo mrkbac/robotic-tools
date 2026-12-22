@@ -19,6 +19,7 @@ from robo_ws_bridge import (
     WebSocketBridgeServer,
     install_invalid_handshake_log_filter,
 )
+from robo_ws_bridge.client import WebSocketBridgeClient
 from robo_ws_bridge.server import Channel, ConnectionOutbox, ConnectionState
 from robo_ws_bridge.ws_types import (
     BinaryOpCodes,
@@ -783,3 +784,48 @@ def test_clear_pending_frames_empties_slow_client_outbox() -> None:
     before, after = asyncio.run(run())
     assert before > 0
     assert after == 0
+
+
+def test_second_client_connect_does_not_duplicate_delivery_or_leak_subscription() -> None:
+    port = _free_port()
+
+    async def run() -> tuple[int, int]:
+        server = WebSocketBridgeServer(host="127.0.0.1", port=port)
+        await server.start()
+        try:
+            await server.advertise_channel(
+                Channel(1, "/lidar_top", "cdr", "std_msgs/msg/String", "string data")
+            )
+            client1 = WebSocketBridgeClient(f"ws://127.0.0.1:{port}")
+            client2 = WebSocketBridgeClient(f"ws://127.0.0.1:{port}")
+            received: list[bytes] = []
+            client1.on_message(lambda _sub, _ts, data: received.append(data))
+
+            await client1.connect()
+            await client1.subscribe("/lidar_top")
+            await asyncio.sleep(0.05)
+
+            await client2.connect()
+            await asyncio.sleep(0.05)
+
+            await server.publish_message(1, b"msg1", timestamp_ns=100)
+            await asyncio.sleep(0.05)
+            before_unsub = len(received)
+
+            await client1.unsubscribe("/lidar_top")
+            await asyncio.sleep(0.05)
+            received.clear()
+
+            await server.publish_message(1, b"msg2", timestamp_ns=200)
+            await asyncio.sleep(0.05)
+            after_unsub = len(received)
+
+            await client1.disconnect()
+            await client2.disconnect()
+            return before_unsub, after_unsub
+        finally:
+            await server.stop()
+
+    before_unsub, after_unsub = asyncio.run(run())
+    assert before_unsub == 1
+    assert after_unsub == 0

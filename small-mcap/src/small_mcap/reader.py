@@ -1187,6 +1187,26 @@ def _read_message_indexed(
     )
 
 
+def _summary_can_serve_indexed_read(summary: Summary) -> bool:
+    """Return True when summary has all channels and schemas required for indexed reads."""
+    if not summary.chunk_indexes:
+        return False
+    indexed_channel_ids = {
+        channel_id
+        for chunk_index in summary.chunk_indexes
+        for channel_id in chunk_index.message_index_offsets
+    }
+    if indexed_channel_ids:
+        if not indexed_channel_ids.issubset(summary.channels):
+            return False
+    elif not summary.channels and any(ci.uncompressed_size > 0 for ci in summary.chunk_indexes):
+        return False
+    return all(
+        channel.schema_id == 0 or channel.schema_id in summary.schemas
+        for channel in summary.channels.values()
+    )
+
+
 def _read_message_seeking(
     stream: IO[bytes],
     should_include: _ShouldIncludeType,
@@ -1197,8 +1217,8 @@ def _read_message_seeking(
     num_workers: int,
 ) -> _ReaderReturnType:
     summary = get_summary(stream)
-    # No summary or chunk indexes exists
-    if summary is None or not summary.chunk_indexes:
+    # No usable summary/chunk indexes (or repeat_channels/repeat_schemas omitted)
+    if summary is None or not _summary_can_serve_indexed_read(summary):
         # seek to start
         stream.seek(0, io.SEEK_SET)
         # Unchunked, seekable, no CRC: skip filtered message bodies with seek()

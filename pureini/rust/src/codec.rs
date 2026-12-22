@@ -73,6 +73,7 @@ pub fn encoding_info_to_yaml(info: &EncodingInfo) -> String {
 pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
     let mut info = EncodingInfo::default();
     let mut current_field: Option<PointField> = None;
+    let mut has_known_key = false;
     for line in yaml.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -92,6 +93,7 @@ pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
                 current_field.as_mut().unwrap(),
                 split_yaml_entry(field_line)?,
             )?;
+            has_known_key = true;
             continue;
         }
 
@@ -105,25 +107,45 @@ pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
         match key {
             "version" => {
                 info.version = parse_yaml_number(value, key)?;
+                has_known_key = true;
             }
-            "width" => info.width = parse_yaml_number(value, key)?,
-            "height" => info.height = parse_yaml_number(value, key)?,
-            "point_step" => info.point_step = parse_yaml_number(value, key)?,
+            "width" => {
+                info.width = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
+            "height" => {
+                info.height = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
+            "point_step" => {
+                info.point_step = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
             "encoding_opt" => {
                 info.encoding_opt = EncodingOptions::from_str(value)
                     .ok_or_else(|| format!("Invalid encoding_opt '{value}'"))?;
+                has_known_key = true;
             }
             "compression_opt" => {
                 info.compression_opt = CompressionOption::from_str(value)
                     .ok_or_else(|| format!("Invalid compression_opt '{value}'"))?;
+                has_known_key = true;
             }
-            "encoding_config" => info.encoding_config = value.to_string(),
-            "fields" => {}
+            "encoding_config" => {
+                info.encoding_config = value.to_string();
+                has_known_key = true;
+            }
+            "fields" => {
+                has_known_key = true;
+            }
             _ => {}
         }
     }
     if let Some(field) = current_field {
         info.fields.push(field);
+    }
+    if !has_known_key {
+        return Err("Malformed CloudINI YAML header: no recognized header fields".to_string());
     }
     Ok(info)
 }
@@ -172,42 +194,11 @@ pub fn encode_header(info: &EncodingInfo, encoding: HeaderEncoding) -> Result<Ve
     }
 }
 
-pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
-    if data.len() < MAGIC_HEADER.len() + 2 {
-        return Err("Input too small to contain CloudINI header".to_string());
-    }
-    if &data[..MAGIC_HEADER.len()] != MAGIC_HEADER {
-        return Err(format!(
-            "Invalid magic header. Expected 'CLOUDINI_V', got: '{}'",
-            String::from_utf8_lossy(&data[..MAGIC_HEADER.len()])
-        ));
-    }
-
-    let version_digits = &data[MAGIC_HEADER.len()..MAGIC_HEADER.len() + 2];
-    if !version_digits.iter().all(u8::is_ascii_digit) {
-        return Err("CloudINI version is not two ASCII digits".to_string());
-    }
-    let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
-    if !(2..=ENCODING_VERSION).contains(&version) {
-        return Err(format!(
-            "Unsupported encoding version. Current is: {ENCODING_VERSION}, got: {version}"
-        ));
-    }
-
-    let mut position = MAGIC_HEADER.len() + 2;
-    if data.get(position) == Some(&b'\n') && data.get(position + 1) != Some(&b'{') {
-        position += 1;
-        let terminator = data[position..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .ok_or_else(|| "Malformed YAML header: missing null terminator".to_string())?;
-        let yaml = std::str::from_utf8(&data[position..position + terminator])
-            .map_err(|error| format!("Malformed YAML header: {error}"))?;
-        let mut info = encoding_info_from_yaml(yaml)?;
-        info.version = version;
-        return Ok((info, position + terminator + 1));
-    }
-
+fn decode_binary_header(
+    data: &[u8],
+    mut position: usize,
+    version: u8,
+) -> Result<(EncodingInfo, usize)> {
     let mut info = EncodingInfo {
         version,
         ..EncodingInfo::default()
@@ -236,6 +227,60 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
         });
     }
     Ok((info, position))
+}
+
+pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
+    if data.len() < MAGIC_HEADER.len() + 2 {
+        return Err("Input too small to contain CloudINI header".to_string());
+    }
+    if &data[..MAGIC_HEADER.len()] != MAGIC_HEADER {
+        return Err(format!(
+            "Invalid magic header. Expected 'CLOUDINI_V', got: '{}'",
+            String::from_utf8_lossy(&data[..MAGIC_HEADER.len()])
+        ));
+    }
+
+    let version_digits = &data[MAGIC_HEADER.len()..MAGIC_HEADER.len() + 2];
+    if !version_digits.iter().all(u8::is_ascii_digit) {
+        return Err("CloudINI version is not two ASCII digits".to_string());
+    }
+    let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
+    if !(2..=ENCODING_VERSION).contains(&version) {
+        return Err(format!(
+            "Unsupported encoding version. Current is: {ENCODING_VERSION}, got: {version}"
+        ));
+    }
+
+    let position = MAGIC_HEADER.len() + 2;
+    if data.get(position) == Some(&b'\n') && data.get(position + 1) != Some(&b'{') {
+        let yaml_start = position + 1;
+        let looks_like_yaml = data
+            .get(yaml_start)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'#');
+        if let Some(terminator) = data[yaml_start..].iter().position(|byte| *byte == 0)
+            && terminator > 0
+            && let Ok(yaml) = std::str::from_utf8(&data[yaml_start..yaml_start + terminator])
+        {
+            match encoding_info_from_yaml(yaml) {
+                Ok(mut info) => {
+                    info.version = version;
+                    return Ok((info, yaml_start + terminator + 1));
+                }
+                Err(yaml_err) if looks_like_yaml => {
+                    if let Ok(binary) = decode_binary_header(data, position, version) {
+                        return Ok(binary);
+                    }
+                    return Err(yaml_err);
+                }
+                Err(_) => {}
+            }
+        } else if looks_like_yaml {
+            return decode_binary_header(data, position, version)
+                .map_err(|_| "Malformed YAML header: missing null terminator".to_string());
+        }
+    }
+
+    decode_binary_header(data, position, version)
 }
 
 pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<Vec<u8>> {
@@ -1642,12 +1687,16 @@ fn validate_integer_varint_deltas(
     if info.encoding_opt == EncodingOptions::None {
         return Ok(());
     }
+    let resets_per_chunk = info.version >= 3;
     for field in &info.fields {
         if !matches!(field.field_type, FieldType::Int64 | FieldType::Uint64) {
             continue;
         }
         let mut previous = 0_i64;
-        for point in cloud_data.chunks_exact(point_step) {
+        for (index, point) in cloud_data.chunks_exact(point_step).enumerate() {
+            if resets_per_chunk && index.is_multiple_of(POINTS_PER_CHUNK) {
+                previous = 0;
+            }
             let value = read_integer(
                 &point[field.offset as usize..field.offset as usize + 8],
                 field.field_type,

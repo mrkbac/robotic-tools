@@ -405,6 +405,7 @@ class EncoderGeneratorFactory:
         with self.code.indent(f"for {random_i} in {array_var}:"):
             # Use the loop variable directly as the base for nested accesses
             self.generate_plan_writer(random_i, plan)
+        self.reset_alignment()  # Loop may execute 0 times (dynamic/bounded arrays)
 
     def generate_primitive_group_writer(
         self, parent_var: str, targets: list[tuple[str, TypeId, Any]]

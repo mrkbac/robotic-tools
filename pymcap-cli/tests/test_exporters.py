@@ -25,6 +25,7 @@ from pymcap_cli.exporters.derived_columns import ColumnSelection
 from pymcap_cli.exporters.image_exporter import (
     ImageExporter,
     _format_to_extension,
+    _raw_image_to_pil,
     _resolve_raw_encoder,
     _supported_image_formats,
 )
@@ -436,3 +437,14 @@ def test_csv_exporter_skips_blob_schemas_by_default():
     channel = SimpleNamespace(topic="/camera")
     assert CsvExporter().accepts(channel, _Schema()) is False  # type: ignore[arg-type]
     assert CsvExporter(include_blobs=True).accepts(channel, _Schema()) is True  # type: ignore[arg-type]
+
+
+def test_raw_image_to_pil_honors_padded_row_step() -> None:
+    # 2x2 rgb8 with 4-byte-aligned step=8 (2 padding bytes per row)
+    data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0])
+    raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=8, data=data)
+    img = _raw_image_to_pil(raw_img)
+    assert img.getpixel((0, 0)) == (255, 0, 0)
+    assert img.getpixel((1, 0)) == (0, 255, 0)
+    assert img.getpixel((0, 1)) == (0, 0, 255)
+    assert img.getpixel((1, 1)) == (255, 255, 0)

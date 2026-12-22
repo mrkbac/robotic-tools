@@ -604,18 +604,22 @@ class WebSocketBridgeEndpoint:
         await self._broadcast_json(self._server_info())
         return self._session_id
 
+    def _queue_json_frame(self, state: ConnectionState, frame: str) -> None:
+        """Queue a pre-serialized reliable JSON control frame for one connection."""
+        result = state.outbox.offer(_CONTROL_OUTBOX_KEY, frame, delivery="reliable")
+        if result == "overflow" and state.close_task is None:
+            state.close_task = asyncio.create_task(
+                state.websocket.close(
+                    code=1013,
+                    reason="Control queue overflow",
+                )
+            )
+
     async def _broadcast_json(self, message: JsonMessage) -> None:
         """Queue a reliable JSON control message for every connection."""
         frame = json.dumps(message)
         for state in list(self._connections.values()):
-            result = state.outbox.offer(_CONTROL_OUTBOX_KEY, frame, delivery="reliable")
-            if result == "overflow" and state.close_task is None:
-                state.close_task = asyncio.create_task(
-                    state.websocket.close(
-                        code=1013,
-                        reason="Control queue overflow",
-                    )
-                )
+            self._queue_json_frame(state, frame)
 
     async def handle_connection(self, websocket: ServerConnection) -> None:
         """Handle the lifetime of a single client connection."""
@@ -625,7 +629,12 @@ class WebSocketBridgeEndpoint:
         sender = asyncio.create_task(self._run_sender(state))
         try:
             await self._send_server_info(state)
-            await self.advertise_all()
+            if self._channels:
+                advertise_msg: AdvertiseMessage = {
+                    "op": JsonOpCodes.ADVERTISE.value,
+                    "channels": [channel.as_channel_info() for channel in self._channels.values()],
+                }
+                self._queue_json_frame(state, json.dumps(advertise_msg))
             if self._playback_state is not None:
                 self._queue_playback_state(state, self._playback_state)
             for handler in self._on_connect:

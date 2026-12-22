@@ -5,10 +5,13 @@ import sys
 from queue import Queue
 from types import SimpleNamespace
 
+import av
 import mcap_codec_support.video.ffmpeg as ffmpeg
+import numpy as np
 import portable_ffmpeg
 import pytest
 from mcap_codec_support.video.common import PROBE_JPEG, DecompressedFrame, VideoEncoderError
+from mcap_codec_support.video.pyav import VideoEncoder
 
 
 def test_ffmpeg_encoder_reports_closed_stdin_instead_of_value_error() -> None:
@@ -910,3 +913,25 @@ def test_find_binary_without_system_or_portable_dependency(monkeypatch: pytest.M
 
     assert ffmpeg.find_ffmpeg() is None
     assert ffmpeg.find_ffprobe() is None
+
+
+def test_ffmpeg_decompressor_decodes_raw_vp9_and_uppercase_h265() -> None:
+    for encoder_name, codec_label in (("libvpx-vp9", "vp9"), ("libx265", "H265")):
+        enc = VideoEncoder(64, 64, encoder_name)
+        packets = [
+            pkt
+            for i in range(3)
+            if (
+                pkt := enc.encode(
+                    av.VideoFrame.from_ndarray(
+                        np.full((64, 64, 3), i * 50, np.uint8), format="rgb24"
+                    )
+                )
+            )
+        ]
+        packets.extend(enc.flush_packets())
+
+        dec = ffmpeg.FFmpegVideoDecompressor(video_format="compressed")
+        frames = [f for pkt in packets if (f := dec.decompress(pkt, codec_label)) is not None]
+        frames.extend(dec.flush())
+        assert len(frames) == 3

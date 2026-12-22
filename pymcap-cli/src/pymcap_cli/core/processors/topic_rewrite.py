@@ -51,6 +51,8 @@ class TopicRewriteProcessor(InputProcessor):
     def on_channel(
         self, context: ChannelContext, channel: Channel, schema: Schema | None
     ) -> Action:
+        if channel.id in self._rewritten_channel_ids:
+            return Action.CONTINUE
         for pat, repl in self._rules:
             new_topic, n = pat.subn(repl, channel.topic)
             if n > 0:

@@ -9,7 +9,9 @@ from typing import IO
 
 from small_mcap.exceptions import EndOfFileError, McapError
 from small_mcap.reader import (
+    _FOOTER_SIZE,
     _RECORD_HEADER_SIZE,
+    MAGIC_SIZE,
     _get_chunk_data_stream,
     breakup_chunk,
     get_header,
@@ -23,6 +25,8 @@ from small_mcap.records import (
     Channel,
     Chunk,
     ChunkIndex,
+    DataEnd,
+    Footer,
     Header,
     LazyChunk,
     McapRecord,
@@ -148,6 +152,17 @@ def read_info_approximate(
     if summary is None:
         return None
 
+    # Read Footer.summary_start so next_offset points at the start of the summary section
+    # rather than defaulting to 0.
+    next_offset = 0
+    try:
+        stream.seek(-(_FOOTER_SIZE + MAGIC_SIZE), io.SEEK_END)
+        footer = next(iter(stream_reader(stream, skip_magic=True)))
+        if isinstance(footer, Footer) and footer.summary_start > 0:
+            next_offset = footer.summary_start
+    except (OSError, StopIteration, EndOfFileError):
+        pass
+
     chunk_information: dict[int, list[MessageIndex]] = {}
     channel_sizes: dict[int, int] = defaultdict(int)
     message_index_count = sum(
@@ -189,6 +204,7 @@ def read_info_approximate(
         channel_sizes=dict(channel_sizes),
         estimated_channel_sizes=True,
         chunk_information=chunk_information,
+        next_offset=next_offset,
     )
 
 
@@ -350,10 +366,7 @@ def rebuild_summary(
         if (
             force
             or exact_sizes
-            or (
-                not allow_incomplete_tail_only
-                and any(msg_idx.channel_id not in summary.channels for msg_idx in pending_indexes)
-            )
+            or any(msg_idx.channel_id not in summary.channels for msg_idx in pending_indexes)
         ):
             if rebuild_indexes:
                 # Rebuild MessageIndex records from chunk data
@@ -502,12 +515,28 @@ def rebuild_summary(
                 last_message_index_end_offset = current_pos
             elif isinstance(record, Attachment):
                 statistics.attachment_count += 1
-            elif isinstance(record, AttachmentIndex):
-                summary.attachment_indexes.append(record)
+                summary.attachment_indexes.append(
+                    AttachmentIndex(
+                        offset=record_start_pos,
+                        length=current_pos - record_start_pos,
+                        log_time=record.log_time,
+                        create_time=record.create_time,
+                        data_size=len(record.data),
+                        name=record.name,
+                        media_type=record.media_type,
+                    )
+                )
             elif isinstance(record, Metadata):
                 statistics.metadata_count += 1
-            elif isinstance(record, MetadataIndex):
-                summary.metadata_indexes.append(record)
+                summary.metadata_indexes.append(
+                    MetadataIndex(
+                        offset=record_start_pos,
+                        length=current_pos - record_start_pos,
+                        name=record.name,
+                    )
+                )
+            elif isinstance(record, DataEnd):
+                break
     except EndOfFileError:
         scan_ended_incomplete = True
         if stream_end is None and stream.seekable():

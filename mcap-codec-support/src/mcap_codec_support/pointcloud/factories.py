@@ -126,15 +126,17 @@ def _fields_from_cloudini_info(info: Any) -> list[PointField]:
 def _pointcloud2_from_cloudini_ros(
     msg: _RosCompressedPointcloud2Msg, pc_decoder: PointcloudDecoder
 ) -> PointCloud2:
-    raw_bytes, _info = pc_decoder.decode(_as_bytes(msg.compressed_data))
+    raw_bytes, info = pc_decoder.decode(_as_bytes(msg.compressed_data))
+    point_step = info.point_step
+    width = info.width
     return PointCloud2(
         header=_header_from_ros_msg(msg),
-        height=int(msg.height),
-        width=int(msg.width),
-        fields=_fields_from_msg(msg.fields),
-        is_bigendian=bool(msg.is_bigendian),
-        point_step=int(msg.point_step),
-        row_step=int(msg.row_step),
+        height=info.height,
+        width=width,
+        fields=_fields_from_cloudini_info(info),
+        is_bigendian=False,
+        point_step=point_step,
+        row_step=point_step * width,
         data=raw_bytes,
         is_dense=bool(msg.is_dense),
     )

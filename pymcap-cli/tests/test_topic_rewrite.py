@@ -75,3 +75,11 @@ def test_chunks_fast_copy_when_no_rules_match_anything() -> None:
     _on_channel(p, _channel(1, "/foo"))
     # Nothing was actually rewritten → fast-copy stays.
     assert _on_chunk(p, [_StubMessageIndex(channel_id=1)]) is ChunkDecision.CONTINUE
+
+
+def test_topic_rewrite_applied_once_for_deduplicated_channel_across_streams() -> None:
+    p = TopicRewriteProcessor({r"^/": "/robot1/"})
+    shared = _channel(1, "/cam_front")
+    _on_channel(p, shared)
+    _on_channel(p, shared)
+    assert shared.topic == "/robot1/cam_front"

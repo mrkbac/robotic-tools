@@ -1,9 +1,12 @@
 import io
+import struct
+import zlib
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 import small_mcap.writer as writer_module
+from small_mcap import MAGIC, DataEnd, Footer, Header, read_message
 from small_mcap.exceptions import WriterNotStartedError
 from small_mcap.reader import stream_reader
 from small_mcap.records import Channel, Chunk, LazyChunk, Message, MessageIndex, Opcode, Schema
@@ -251,3 +254,78 @@ def test_high_level_writer_chunk_passthroughs_finalize_pending_data() -> None:
     writer.add_chunk_raw(raw_source, lazy, {})
 
     writer.finish()
+
+
+def test_add_chunk_raw_preserves_trailing_record_padding() -> None:
+    inner = io.BytesIO()
+    Schema(
+        id=1, name="std_msgs/msg/String", encoding="ros2msg", data=b"string data\n"
+    ).write_record_to(inner)
+    Channel(
+        id=1, schema_id=1, topic="/lidar_top", message_encoding="cdr", metadata={}
+    ).write_record_to(inner)
+    Message(channel_id=1, sequence=0, log_time=100, publish_time=100, data=b"hi").write_record_to(
+        inner
+    )
+    inner_bytes = inner.getvalue()
+
+    crc = zlib.crc32(inner_bytes) & 0xFFFFFFFF
+    chunk_body = (
+        struct.pack("<QQQI", 100, 100, len(inner_bytes), crc)
+        + struct.pack("<I", 0)
+        + struct.pack("<Q", len(inner_bytes))
+        + inner_bytes
+        + b"\x00\x00\x00\x00"
+    )
+    in_buf = io.BytesIO()
+    in_buf.write(MAGIC)
+    Header(profile="", library="test").write_record_to(in_buf)
+    in_buf.write(struct.pack("<BQ", 0x06, len(chunk_body)) + chunk_body)
+    DataEnd(data_section_crc=0).write_record_to(in_buf)
+    Footer(summary_start=0, summary_offset_start=0, summary_crc=0).write_record_to(in_buf)
+    in_buf.write(MAGIC)
+
+    out_buf = io.BytesIO()
+    writer = McapWriterRaw(out_buf)
+    writer.start()
+    src = io.BytesIO(in_buf.getvalue())
+    for rec in stream_reader(src, emit_chunks=True, lazy_chunks=True):
+        if isinstance(rec, LazyChunk):
+            writer.add_chunk_raw(src, rec, {})
+    writer.finish()
+
+    out_buf.seek(0)
+    records = list(stream_reader(out_buf, validate_crc=True))
+    assert [r.data for r in records if isinstance(r, Message)] == [b"hi"]
+
+
+@pytest.mark.parametrize(
+    ("repeat_channels", "repeat_schemas"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_read_message_when_summary_omits_repeated_channels_or_schemas(
+    repeat_channels: bool,
+    repeat_schemas: bool,
+) -> None:
+    buf = io.BytesIO()
+    writer = McapWriter(
+        buf,
+        use_chunking=True,
+        compression=CompressionType.NONE,
+        repeat_channels=repeat_channels,
+        repeat_schemas=repeat_schemas,
+        use_statistics=False,
+    )
+    writer.start()
+    writer.add_schema(1, "std_msgs/msg/String", "ros2msg", b"string data\n")
+    writer.add_channel(1, "/lidar_top", "cdr", 1)
+    writer.add_message(1, log_time=1_000, data=b"payload", publish_time=1_000)
+    writer.finish()
+
+    msgs = list(read_message(io.BytesIO(buf.getvalue())))
+    assert len(msgs) == 1
+    schema, channel, msg = msgs[0]
+    assert schema is not None
+    assert schema.name == "std_msgs/msg/String"
+    assert channel.topic == "/lidar_top"
+    assert msg.data == b"payload"

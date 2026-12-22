@@ -199,6 +199,16 @@ class TestForEachMsgdefInSchema:
         )
         assert definitions["geometry_msgs/msg/Point"].fields[2].type == Type("float64")
 
+    def test_trailing_separator_does_not_overwrite_last_definition(self):
+        schema = b"float64 x\nfloat64 y\n===\n"
+        definitions = parse_schema_to_definitions("geometry_msgs/msg/Point", schema)
+        assert [f.name for f in definitions["geometry_msgs/msg/Point"].fields] == ["x", "y"]
+
+    def test_comment_before_msg_header_is_parsed(self):
+        schema = b"Point p\n===\n# comment before header\nMSG: geometry_msgs/msg/Point\nfloat64 x\n"
+        definitions = parse_schema_to_definitions("geometry_msgs/msg/Pose", schema)
+        assert [f.name for f in definitions["geometry_msgs/msg/Point"].fields] == ["x"]
+
 
 # ---------------------------------------------------------------------------
 # add_msgdef_to_dict

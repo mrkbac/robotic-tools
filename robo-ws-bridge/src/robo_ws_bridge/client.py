@@ -887,7 +887,10 @@ class WebSocketBridgeClient:
 
             logger.info(f"Topic advertised: {ch['topic']} (ID: {ch['id']})")
 
-            if ch["topic"] in self._subscribed_topics:
+            if (
+                ch["topic"] in self._subscribed_topics
+                and ch["id"] not in self._channel_to_subscription
+            ):
                 await self._subscribe_to_channel(ch["id"])
 
         for channel in new_channels:

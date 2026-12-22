@@ -142,14 +142,14 @@ def compress(
                 zstd_level=zstd_level,
                 compression_workers=compression_workers,
             ),
+            cleanup_on_error=True,
         )
         logger.info("[green]✓ Compression completed successfully![/green]")
         console.print(result.stats)
     except Exception:
         logger.exception("Error during compression")
-        # The output was opened "wb" (truncated) before processing, so a failed run
-        # leaves an empty/partial file. Remove it rather than leaving a 0-byte result.
-        output.unlink(missing_ok=True)
+        if in_place:
+            output.unlink(missing_ok=True)
         return 1
 
     if in_place:

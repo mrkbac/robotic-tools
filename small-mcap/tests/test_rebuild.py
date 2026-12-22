@@ -121,6 +121,16 @@ def test_read_info_approximate_reports_message_index_progress():
     assert progress_updates[-1] == (expected_total, expected_total)
     assert [completed for completed, _ in progress_updates] == list(range(expected_total + 1))
 
+    buffer.seek(0)
+    rebuilt = rebuild_summary(
+        buffer,
+        validate_crc=False,
+        calculate_channel_sizes=False,
+        exact_sizes=False,
+    )
+    assert info.next_offset == rebuilt.next_offset
+    assert info.next_offset > 0
+
 
 @pytest.mark.conformance
 def test_rebuild_simple_chunked_file():
