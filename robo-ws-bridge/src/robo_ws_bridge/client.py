@@ -43,7 +43,10 @@ from .ws_types import (
 )
 
 if TYPE_CHECKING:
+    from _typeshed import StrPath
     from websockets.asyncio.client import ClientConnection
+
+    from .webtransport import WebTransportSession
 
 logger = logging.getLogger(__name__)
 
@@ -111,8 +114,16 @@ class WebSocketBridgeClient:
         max_retry_delay: float = 30.0,
         backoff_factor: float = 2.0,
         max_message_size: int | None = None,
+        certificate_file: StrPath | None = None,
     ) -> None:
+        """Create a client for ``ws://``/``wss://`` or WebTransport ``https://`` URLs.
+
+        ``certificate_file`` is a PEM certificate a WebTransport server must
+        present, such as its self-signed one; without it the system roots are
+        trusted. WebTransport needs Python 3.12+ and the ``webtransport`` extra.
+        """
         self._url = url
+        self._certificate_file = certificate_file
         self._subprotocol = subprotocol
 
         # Connection retry configuration
@@ -121,7 +132,7 @@ class WebSocketBridgeClient:
         self._backoff_factor = backoff_factor
         self._max_message_size = max_message_size
 
-        self._websocket: ClientConnection | None = None
+        self._websocket: ClientConnection | WebTransportSession | None = None
         self._receiver_task: asyncio.Task[None] | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._connection_event = asyncio.Event()
@@ -375,6 +386,16 @@ class WebSocketBridgeClient:
 
     async def _attempt_connection(self) -> None:
         """Attempt a single connection to the WebSocket server."""
+        if self._url.startswith("https://"):  # pragma: needs-aiopquic
+            from .webtransport import connect_webtransport  # noqa: PLC0415
+
+            self._websocket = await connect_webtransport(
+                self._url,
+                certificate_file=self._certificate_file,
+                max_message_size=self._max_message_size,
+            )
+            logger.info(f"Connected to {self._url} over WebTransport")
+            return
         self._websocket = await websockets.connect(
             self._url,
             subprotocols=[Subprotocol("foxglove.websocket.v1"), Subprotocol("foxglove.sdk.v1")],

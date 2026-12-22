@@ -6,13 +6,14 @@ import logging
 import struct
 import time
 import uuid
+from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Literal, cast, overload
+from typing import Literal, Protocol, cast, overload
 
-from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.asyncio.server import Server, serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.typing import Subprotocol
 
@@ -87,6 +88,45 @@ _PLAYBACK_STATE_HEADER = struct.Struct("<BBQfBI")
 _MAX_TIMESTAMP_NS = ((1 << 32) - 1) * 1_000_000_000 + 999_999_999
 
 
+class BridgeConnection(Protocol):
+    """A client connection carrying Foxglove protocol messages.
+
+    ``websockets`` server connections satisfy it, as do WebTransport sessions.
+    Sends and iteration raise ``websockets.exceptions.ConnectionClosed`` once
+    the connection is gone.
+    """
+
+    async def send(self, message: str | bytes) -> None: ...
+
+    async def close(self, code: int = 1000, reason: str = "") -> None: ...
+
+    def __aiter__(self) -> AsyncIterator[str | bytes]: ...
+
+    @property
+    def remote_address(self) -> object: ...
+
+
+class StreamMultiplexedConnection(ABC):
+    """Connection that carries each outbox key on an independent stream.
+
+    The endpoint sends frames of different keys concurrently over such a
+    connection, keeping at most one frame per key in flight, so a large or
+    retransmitting frame delays only its own subscription.
+    """
+
+    @abstractmethod
+    async def send(self, message: str | bytes) -> None:
+        """Send a control message."""
+
+    @abstractmethod
+    async def send_on_stream(self, key: int, frame: bytes) -> None:
+        """Send a binary frame on the stream owned by ``key``; return once it left."""
+
+    @abstractmethod
+    def release_stream(self, key: int) -> None:
+        """Abort the stream owned by ``key`` and discard its unsent data."""
+
+
 @dataclass(frozen=True, slots=True)
 class Channel:
     """Description of a server channel.
@@ -130,8 +170,9 @@ class ConnectionOutbox:
 
     Frames for ``"latest"`` channels replace any unsent frame with the same
     key, so a slow client always receives the newest data. ``"reliable"``
-    frames keep FIFO order; once ``hard_limit_bytes`` of frames are pending,
-    overflow is reported so the endpoint can reset the slow connection.
+    frames keep FIFO order; once ``hard_limit_bytes`` of reliable frames are
+    pending, overflow is reported so the endpoint can reset the slow connection.
+    Pending ``latest`` frames, at most one per key, do not count toward it.
     """
 
     def __init__(self, *, hard_limit_bytes: int = _OUTBOX_HARD_LIMIT_BYTES) -> None:
@@ -141,6 +182,7 @@ class ConnectionOutbox:
         self._in_flight: set[int] = set()
         self._has_frames = asyncio.Event()
         self._take_latest_next = False
+        self._reliable_bytes = 0
         self.pending_bytes = 0
         self.dropped_frames = 0
 
@@ -156,10 +198,11 @@ class ConnectionOutbox:
             self._latest[key] = queued
             result: OfferResult = "replaced" if previous is not None else "queued"
         else:
-            if self.pending_bytes + len(frame) > self._hard_limit_bytes:
+            if self._reliable_bytes + len(frame) > self._hard_limit_bytes:
                 self.dropped_frames += 1
                 return "overflow"
             self._reliable.append(queued)
+            self._reliable_bytes += len(frame)
             result = "queued"
         self.pending_bytes += len(frame)
         self._has_frames.set()
@@ -178,6 +221,7 @@ class ConnectionOutbox:
             frame = self._reliable.popleft()
             if frame.key == key:
                 self.pending_bytes -= len(frame.payload)
+                self._reliable_bytes -= len(frame.payload)
                 self.dropped_frames += 1
             else:
                 remaining.append(frame)
@@ -192,14 +236,16 @@ class ConnectionOutbox:
         """
         self._reliable.clear()
         self._latest.clear()
+        self._reliable_bytes = 0
         self.pending_bytes = 0
 
     def clear_data(self) -> None:
         """Drop queued data and time frames while preserving control messages."""
         self._latest = {key: frame for key, frame in self._latest.items() if key < _TIME_OUTBOX_KEY}
         self._reliable = deque(frame for frame in self._reliable if frame.key < 0)
-        self.pending_bytes = sum(
-            len(frame.payload) for frame in (*self._reliable, *self._latest.values())
+        self._reliable_bytes = sum(len(frame.payload) for frame in self._reliable)
+        self.pending_bytes = self._reliable_bytes + sum(
+            len(frame.payload) for frame in self._latest.values()
         )
 
     def is_key_busy(self, key: int) -> bool:
@@ -213,27 +259,43 @@ class ConnectionOutbox:
     def complete(self, key: int) -> None:
         """Mark an in-flight frame as sent."""
         self._in_flight.discard(key)
+        if self._reliable or self._latest:
+            self._has_frames.set()
 
-    async def next_frame(self) -> OutboxFrame:
-        """Wait for and remove the next frame to send."""
+    async def next_frame(self, *, skip_busy_keys: bool = False) -> OutboxFrame:
+        """Wait for and remove the next frame to send.
+
+        With ``skip_busy_keys``, frames whose key already has a frame in flight
+        stay queued, so several keys can be sent concurrently while each key
+        keeps its order.
+        """
         while True:
-            frame = self._pop()
+            frame = self._pop(skip_busy_keys=skip_busy_keys)
             if frame is not None:
                 self._in_flight.add(frame.key)
                 return frame
             self._has_frames.clear()
             await self._has_frames.wait()
 
-    def _pop(self) -> OutboxFrame | None:
-        if not self._reliable and not self._latest:
+    def _pop(self, *, skip_busy_keys: bool) -> OutboxFrame | None:
+        busy = self._in_flight if skip_busy_keys else set()
+        reliable_index = next(
+            (index for index, frame in enumerate(self._reliable) if frame.key not in busy),
+            None,
+        )
+        latest_key = next((key for key in self._latest if key not in busy), None)
+        if reliable_index is None and latest_key is None:
             return None
-        take_latest = self._latest and (self._take_latest_next or not self._reliable)
+        take_latest = latest_key is not None and (self._take_latest_next or reliable_index is None)
         self._take_latest_next = not self._take_latest_next
         if take_latest:
-            key = next(iter(self._latest))
-            frame = self._latest.pop(key)
+            assert latest_key is not None
+            frame = self._latest.pop(latest_key)
         else:
-            frame = self._reliable.popleft()
+            assert reliable_index is not None
+            frame = self._reliable[reliable_index]
+            del self._reliable[reliable_index]
+            self._reliable_bytes -= len(frame.payload)
         self.pending_bytes -= len(frame.payload)
         return frame
 
@@ -242,10 +304,12 @@ class ConnectionOutbox:
 class ConnectionState:
     """Mutable state for a connected client."""
 
-    websocket: ServerConnection
+    websocket: BridgeConnection
     subscriptions: dict[int, int] = field(default_factory=dict)
     outbox: ConnectionOutbox = field(default_factory=ConnectionOutbox)
     close_task: asyncio.Task[None] | None = None
+    # In-flight sends of a stream-multiplexed connection, by outbox key.
+    stream_sends: dict[int, asyncio.Task[None]] = field(default_factory=dict)
 
 
 JsonHandler = Callable[[ConnectionState, JsonDict], Awaitable[None] | None]
@@ -290,7 +354,7 @@ class WebSocketBridgeEndpoint:
             raise ValueError("playbackControl requires playback_time_range")
 
         self._channels: dict[int, Channel] = {}
-        self._connections: dict[ServerConnection, ConnectionState] = {}
+        self._connections: dict[BridgeConnection, ConnectionState] = {}
         self._json_handlers: dict[str, list[JsonHandler]] = {}
         self._binary_handlers: dict[int, list[BinaryHandler]] = {}
 
@@ -397,7 +461,7 @@ class WebSocketBridgeEndpoint:
         """Return a snapshot of the active connections."""
         return list(self._connections.values())
 
-    def get_subscriptions_for_channel(self, channel_id: int) -> list[tuple[ServerConnection, int]]:
+    def get_subscriptions_for_channel(self, channel_id: int) -> list[tuple[BridgeConnection, int]]:
         """Get all (websocket, subscription_id) pairs for a specific channel.
 
         This is useful for custom message routing in proxies and other advanced
@@ -409,7 +473,7 @@ class WebSocketBridgeEndpoint:
         Returns:
             List of (websocket, subscription_id) tuples for all subscriptions to this channel
         """
-        results: list[tuple[ServerConnection, int]] = []
+        results: list[tuple[BridgeConnection, int]] = []
         for state in self._connections.values():
             for sub_id, subscribed_channel in state.subscriptions.items():
                 if subscribed_channel == channel_id:
@@ -529,6 +593,12 @@ class WebSocketBridgeEndpoint:
         )
 
     async def _run_sender(self, state: ConnectionState) -> None:
+        if isinstance(state.websocket, StreamMultiplexedConnection):
+            await self._run_multiplexed_sender(state, state.websocket)
+        else:
+            await self._run_serial_sender(state)
+
+    async def _run_serial_sender(self, state: ConnectionState) -> None:
         try:
             while True:
                 frame = await state.outbox.next_frame()
@@ -542,9 +612,42 @@ class WebSocketBridgeEndpoint:
             Logger.exception("Outbox sender failed; closing client connection")
             await state.websocket.close(code=1011, reason="Playback sender failed")
 
+    async def _run_multiplexed_sender(
+        self, state: ConnectionState, connection: StreamMultiplexedConnection
+    ) -> None:
+        try:
+            while True:
+                frame = await state.outbox.next_frame(skip_busy_keys=True)
+                task = asyncio.create_task(self._send_multiplexed(state, connection, frame))
+                state.stream_sends[frame.key] = task
+        finally:
+            sends = list(state.stream_sends.values())
+            for task in sends:
+                task.cancel()
+            await asyncio.gather(*sends, return_exceptions=True)
+
+    async def _send_multiplexed(
+        self, state: ConnectionState, connection: StreamMultiplexedConnection, frame: OutboxFrame
+    ) -> None:
+        try:
+            if frame.key == _CONTROL_OUTBOX_KEY or isinstance(frame.payload, str):
+                await connection.send(frame.payload)
+            else:
+                await connection.send_on_stream(frame.key, frame.payload)
+        except ConnectionClosed:
+            Logger.debug("Client disconnected; dropping multiplexed frame")
+        except (OSError, RuntimeError):
+            Logger.exception("Multiplexed send failed; closing client connection")
+            await state.websocket.close(code=1011, reason="Playback sender failed")
+        finally:
+            # A discarded key's send was already completed, and the key may be reused.
+            if state.stream_sends.get(frame.key) is asyncio.current_task():
+                del state.stream_sends[frame.key]
+                state.outbox.complete(frame.key)
+
     async def send_message_to_subscription(
         self,
-        websocket: ServerConnection,
+        websocket: BridgeConnection,
         subscription_id: int,
         payload: bytes,
         *,
@@ -617,7 +720,7 @@ class WebSocketBridgeEndpoint:
                     )
                 )
 
-    async def handle_connection(self, websocket: ServerConnection) -> None:
+    async def handle_connection(self, websocket: BridgeConnection) -> None:
         """Handle the lifetime of a single client connection."""
         state = ConnectionState(websocket=websocket)
         async with self._state_lock:
@@ -636,7 +739,7 @@ class WebSocketBridgeEndpoint:
                 else:
                     await self._handle_binary_frame(state, raw)
         except ConnectionClosed:
-            Logger.debug("Connection closed for subprotocol %s", websocket.subprotocol)
+            Logger.debug("Client connection closed")
         finally:
             sender.cancel()
             with suppress(asyncio.CancelledError):
@@ -791,9 +894,13 @@ class WebSocketBridgeEndpoint:
         for entry in subscriptions:
             sub_id = entry["id"]
             channel_id = entry["channelId"]
+            if sub_id < 0:
+                # Negative keys are reserved for the endpoint's own outbox traffic.
+                await self._send_error(state, f"Invalid subscription id {sub_id}")
+                continue
             previous_channel_id = state.subscriptions.get(sub_id)
             if previous_channel_id is not None:
-                state.outbox.discard(sub_id)
+                self._discard_subscription_frames(state, sub_id)
                 for handler in self._on_unsubscribe:
                     await _ensure_awaitable(handler(state, sub_id, previous_channel_id))
             state.subscriptions[sub_id] = channel_id
@@ -808,20 +915,32 @@ class WebSocketBridgeEndpoint:
             channel_id = state.subscriptions.pop(sub_id, None)
             if channel_id is None:
                 continue
-            state.outbox.discard(sub_id)
+            self._discard_subscription_frames(state, sub_id)
             for handler in self._on_unsubscribe:
                 await _ensure_awaitable(handler(state, sub_id, channel_id))
 
+    @staticmethod
+    def _discard_subscription_frames(state: ConnectionState, subscription_id: int) -> None:
+        state.outbox.discard(subscription_id)
+        send = state.stream_sends.pop(subscription_id, None)
+        if send is not None:
+            # The frame may not have reached the transport yet; it must not
+            # reach a later subscription that reuses this id.
+            send.cancel()
+            state.outbox.complete(subscription_id)
+        if isinstance(state.websocket, StreamMultiplexedConnection):
+            state.websocket.release_stream(subscription_id)
+
     @overload
-    def get_connection(self, websocket: ServerConnection) -> ConnectionState | None: ...
+    def get_connection(self, websocket: BridgeConnection) -> ConnectionState | None: ...
 
     @overload
     def get_connection(self, websocket: None = ...) -> list[ConnectionState]: ...
 
     def get_connection(
         self,
-        websocket: ServerConnection | None = None,
-    ) -> ConnectionState | None | list[ConnectionState]:
+        websocket: BridgeConnection | None = None,
+    ) -> ConnectionState | list[ConnectionState] | None:
         """Retrieve connection state for a specific websocket or all connections."""
         if websocket is None:
             return self.connections
