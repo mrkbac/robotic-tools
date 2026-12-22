@@ -51,6 +51,7 @@ from aiopquic.quic.events import (
     WebTransportStreamDataReceived,
 )
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import Close
 
 from ._webtransport_certificate import (
     WebTransportCertificate,
@@ -90,11 +91,12 @@ class WebTransportClosed(ConnectionClosed):
     """The WebTransport session ended.
 
     Subclasses ``websockets.exceptions.ConnectionClosed`` so code written
-    against the WebSocket transport handles both transports alike.
+    against the WebSocket transport handles both transports alike: a close
+    code the peer sent is in :attr:`rcvd`.
     """
 
-    def __init__(self, reason: str) -> None:
-        super().__init__(None, None)
+    def __init__(self, reason: str, *, code: int | None = None) -> None:
+        super().__init__(None if code is None else Close(code, reason), None)
         self.close_reason = reason
 
     def __str__(self) -> str:
@@ -180,12 +182,13 @@ class WebTransportSession(StreamMultiplexedConnection):
         self._has_receive_budget = asyncio.Event()
         self._has_receive_budget.set()
         self._key_streams: dict[int, int] = {}
-        self._key_generations: dict[int, int] = {}
+        self._key_owners: dict[int, object] = {}
         self._priorities: dict[int, int] = {}
         self._control_stream_id = control_stream_id
         self._control_ready = asyncio.Event()
         self._control_lock = asyncio.Lock()
         self._closed_reason: str | None = None
+        self._closed_code: int | None = None
         self._closed = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self._released: asyncio.Task[None] | None = None
@@ -226,7 +229,7 @@ class WebTransportSession(StreamMultiplexedConnection):
         """
         while not self._incoming:
             if self._closed_reason is not None:
-                raise WebTransportClosed(self._closed_reason)
+                raise WebTransportClosed(self._closed_reason, code=self._closed_code)
             self._has_incoming.clear()
             await self._has_incoming.wait()
         record = self._incoming.popleft()
@@ -267,10 +270,10 @@ class WebTransportSession(StreamMultiplexedConnection):
         leave unused.
         """
         self._raise_if_closed()
-        generation = self._key_generations.get(key, 0)
+        owner = self._key_owners.setdefault(key, object())
 
         def is_released() -> bool:
-            return self._key_generations.get(key, 0) != generation
+            return self._key_owners.get(key) is not owner
 
         stream_id = self._key_streams.get(key)
         if stream_id is None:
@@ -300,7 +303,7 @@ class WebTransportSession(StreamMultiplexedConnection):
 
     def release_stream(self, key: int) -> None:
         """Abort the stream owned by ``key``, discarding its unsent data."""
-        self._key_generations[key] = self._key_generations.get(key, 0) + 1
+        self._key_owners.pop(key, None)
         stream_id = self._key_streams.pop(key, None)
         if stream_id is None or self.is_closed:
             return
@@ -311,16 +314,17 @@ class WebTransportSession(StreamMultiplexedConnection):
     async def close(self, code: int = 1000, reason: str = "") -> None:
         """Close the session and release its QUIC resources."""
         if not self.is_closed:
-            self._quic.close(0, f"{code} {reason}".strip().encode())
+            self._quic.close(code, reason.encode())
             self.mark_closed(reason or "closed locally")
         assert self._released is not None
         await self._released
 
-    def mark_closed(self, reason: str) -> None:
+    def mark_closed(self, reason: str, *, code: int | None = None) -> None:
         """Record that the session ended and release every waiter."""
         if self._closed_reason is not None:
             return
         self._closed_reason = reason
+        self._closed_code = code
         self._has_incoming.set()
         self._has_receive_budget.set()
         self._control_ready.set()
@@ -350,6 +354,9 @@ class WebTransportSession(StreamMultiplexedConnection):
                     self._control_ready.set()
                 self._start(self._read_stream(stream_id))
             elif isinstance(event, WebTransportSessionClosed):
+                if event.error_code:
+                    reason = bytes(event.reason).decode(errors="replace")
+                    self.mark_closed(reason or "session closed", code=event.error_code)
                 break
         self.mark_closed("session closed")
 
@@ -414,7 +421,7 @@ class WebTransportSession(StreamMultiplexedConnection):
 
     def _raise_if_closed(self) -> None:
         if self._closed_reason is not None:
-            raise WebTransportClosed(self._closed_reason)
+            raise WebTransportClosed(self._closed_reason, code=self._closed_code)
 
 
 SessionHandler = Callable[[WebTransportSession], Awaitable[None]]

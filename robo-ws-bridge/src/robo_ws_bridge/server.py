@@ -894,6 +894,10 @@ class WebSocketBridgeEndpoint:
         for entry in subscriptions:
             sub_id = entry["id"]
             channel_id = entry["channelId"]
+            if sub_id < 0:
+                # Negative keys are reserved for the endpoint's own outbox traffic.
+                await self._send_error(state, f"Invalid subscription id {sub_id}")
+                continue
             previous_channel_id = state.subscriptions.get(sub_id)
             if previous_channel_id is not None:
                 self._discard_subscription_frames(state, sub_id)

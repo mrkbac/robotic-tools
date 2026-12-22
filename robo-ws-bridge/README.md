@@ -145,9 +145,10 @@ uv add 'robo-ws-bridge[webtransport]'
 QUIC runs in [picoquic](https://github.com/private-octopus/picoquic), through
 [aiopquic](https://github.com/gmarzot/aiopquic), on its own thread with BBR
 congestion control, which keeps lossy links usable. aiopquic has wheels for
-Python 3.12+ on Linux (x86_64, aarch64, glibc 2.34+) and macOS arm64; elsewhere the
-extra installs nothing and only WebSocket is available. Sessions are served at the
-path `/`.
+Python 3.12+ on Linux (x86_64, aarch64, glibc 2.34+) and macOS 15+ arm64. On older
+Python versions and other architectures the extra installs nothing; on older glibc or
+macOS it can fail to install. The base `robo-ws-bridge` package always works for
+WebSocket-only use. Sessions are served at the path `/`.
 
 ```python
 from robo_ws_bridge import WebSocketBridgeServer

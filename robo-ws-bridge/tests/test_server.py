@@ -932,6 +932,31 @@ def test_multiplexed_unsubscribe_drops_in_flight_frame_before_id_reuse() -> None
     assert [payload[-4:] for _, payload in frames] == [b"back"]
 
 
+def test_subscribe_rejects_negative_subscription_id() -> None:
+    async def run() -> tuple[dict[int, int], list[str | bytes]]:
+        endpoint = WebSocketBridgeEndpoint()
+        endpoint.register_channel(Channel(1, "/tf", "json", "tf", ""))
+        connection = _FakeMultiplexedConnection(blocked_key=-100)
+        handler = asyncio.create_task(endpoint.handle_connection(connection))
+        connection.incoming.put_nowait(
+            json.dumps(
+                {
+                    "op": "subscribe",
+                    "subscriptions": [{"id": -3, "channelId": 1}, {"id": 4, "channelId": 1}],
+                }
+            )
+        )
+        await _wait_for(lambda: len(endpoint.get_subscriptions_for_channel(1)) == 1)
+        subscriptions = dict(endpoint.connections[0].subscriptions)
+        await connection.close()
+        await handler
+        return subscriptions, connection.control
+
+    subscriptions, control = asyncio.run(run())
+    assert subscriptions == {4: 1}
+    assert any("Invalid subscription id -3" in str(message) for message in control)
+
+
 @pytest.mark.parametrize(
     ("error", "expected_close"),
     [(ConnectionClosed(None, None), []), (OSError("boom"), [(1011, "Playback sender failed")])],

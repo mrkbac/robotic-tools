@@ -415,6 +415,7 @@ class _FakeQuic:
         self.create_gate: asyncio.Event | None = None
         self.resets: list[int] = []
         self.closes = 0
+        self.close_args: list[tuple[int, bytes]] = []
         self.cleared = 0
 
     async def events(self) -> AsyncIterator[QuicEvent]:
@@ -467,7 +468,7 @@ class _FakeQuic:
         self.resets.append(stream_id)
 
     def close(self, error_code: int = 0, reason: bytes = b"") -> None:
-        del error_code, reason
+        self.close_args.append((error_code, reason))
         self.closes += 1
         self.events_queue.put_nowait(WebTransportSessionClosed())
 
@@ -758,3 +759,42 @@ def test_session_drops_records_waiting_for_budget_when_closed(
         return received
 
     assert asyncio.run(run()) == [b"aaaa"]
+
+
+def test_session_reports_peer_close_code() -> None:
+    async def run() -> WebTransportClosed:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.events_queue.put_nowait(
+            WebTransportSessionClosed(error_code=1008, reason=memoryview(b"rejected"))
+        )
+        with pytest.raises(WebTransportClosed) as closed:
+            await asyncio.wait_for(session.recv(), 5)
+        return closed.value
+
+    closed = asyncio.run(run())
+    assert closed.rcvd is not None
+    assert (closed.rcvd.code, closed.rcvd.reason) == (1008, "rejected")
+
+
+def test_session_close_sends_code_and_reason() -> None:
+    async def run() -> list[tuple[int, bytes]]:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        await session.close(1008, "policy")
+        return quic.close_args
+
+    assert asyncio.run(run())[0] == (1008, b"policy")
+
+
+def test_session_release_stream_forgets_released_keys() -> None:
+    async def run() -> int:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        await session.send_on_stream(5, b"frame")
+        for key in (5, 6, 7):
+            session.release_stream(key)
+        await session.close()
+        return len(session._key_owners)
+
+    assert asyncio.run(run()) == 0
