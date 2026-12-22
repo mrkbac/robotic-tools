@@ -1187,10 +1187,10 @@ def _read_message_indexed(
     )
 
 
-def _indexed_channel_ids(summary: Summary) -> set[int]:
+def _indexed_channel_ids(chunk_indexes: Iterable[ChunkIndex]) -> set[int]:
     return {
         channel_id
-        for chunk_index in summary.chunk_indexes
+        for chunk_index in chunk_indexes
         for channel_id in chunk_index.message_index_offsets
     }
 
@@ -1203,14 +1203,16 @@ def _has_definitions(summary: Summary, channel_ids: set[int]) -> bool:
     )
 
 
-def _load_missing_definitions(stream: IO[bytes], summary: Summary) -> Summary:
+def _load_missing_definitions(
+    stream: IO[bytes], summary: Summary, chunk_indexes: list[ChunkIndex]
+) -> Summary:
     """Complete a summary written without repeated channels or schemas.
 
-    Reads the data section only until every indexed channel is defined, which is
+    Reads the data section only until every channel in ``chunk_indexes`` is defined, which is
     normally within the first chunk that uses it. As in a sequential read, a message that
     precedes its channel definition is an error.
     """
-    channel_ids = _indexed_channel_ids(summary) or set(summary.channels)
+    channel_ids = _indexed_channel_ids(chunk_indexes) or set(summary.channels)
     if _has_definitions(summary, channel_ids):
         return summary
 
@@ -1251,7 +1253,14 @@ def _read_message_seeking(
 ) -> _ReaderReturnType:
     summary = get_summary(stream)
     if summary is not None and summary.chunk_indexes:
-        summary = _load_missing_definitions(stream, summary)
+        requested_chunks = [
+            index
+            for index in summary.chunk_indexes
+            if index.message_start_time < end_time_ns and index.message_end_time >= start_time_ns
+        ]
+        if not requested_chunks:
+            return
+        summary = _load_missing_definitions(stream, summary, requested_chunks)
     # No summary or chunk indexes, or no channels to read the chunks with
     if summary is None or not summary.chunk_indexes or not summary.channels:
         # seek to start

@@ -8,6 +8,7 @@ import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pymcap_cli.cmd.bridge._proxy_runtime as runtime
@@ -42,6 +43,7 @@ from pymcap_cli.core.processors.video_compress import ResolvedVideoCompressionBa
 from rich.console import Console
 from robo_ws_bridge import WebSocketBridgeClient, WebSocketBridgeServer
 from robo_ws_bridge.server import Channel as BridgeChannel
+from robo_ws_bridge.server import ConnectionState
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -915,3 +917,84 @@ def test_proxy_follows_topic_when_restarted_upstream_reassigns_channel_ids() -> 
     received, stale_topics = asyncio.run(asyncio.wait_for(run(), 20))
     assert received == [("/lidar_top", b"lidar")]
     assert stale_topics == []
+
+
+class _SlowClosingWorker:
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+
+    async def close(self) -> None:
+        await self.release.wait()
+
+
+def _proxied_channel(
+    bridge: BridgeProxy, upstream_id: int, downstream_id: int, topic: str
+) -> _ChannelState:
+    info: ChannelInfo = {
+        "id": upstream_id,
+        "topic": topic,
+        "encoding": "cdr",
+        "schemaName": "std_msgs/msg/String",
+        "schema": "string data",
+        "schemaEncoding": "ros2msg",
+    }
+    state = _ChannelState(
+        upstream_info=info,
+        downstream_info={**info, "id": downstream_id},
+        downstream_id=downstream_id,
+        worker=None,
+        throttle_hz=0,
+    )
+    bridge._channels[upstream_id] = state
+    bridge._downstream_to_upstream[downstream_id] = upstream_id
+    return state
+
+
+def _bridge_with_subscriber(channel_ids: dict[int, int]) -> BridgeProxy:
+    """Create a proxy whose one client has subscriptions ``{subscription_id: downstream_id}``."""
+    bridge = BridgeProxy(
+        upstream_url="ws://upstream:8765",
+        listen_host="127.0.0.1",
+        listen_port=8766,
+        config=_proxy_config(),
+    )
+    websocket = AsyncMock()
+    state = ConnectionState(websocket=websocket)
+    state.subscriptions.update(channel_ids)
+    bridge.downstream_server._connections[websocket] = state
+    return bridge
+
+
+def test_proxy_unadvertise_keeps_channel_whose_upstream_id_matches_a_downstream_id() -> None:
+    async def run() -> dict[int, tuple[int, int]]:
+        bridge = _bridge_with_subscriber({1: 10000, 2: 10001})
+        withdrawn = _proxied_channel(bridge, 7, 10000, "/cam_front")
+        _proxied_channel(bridge, 10000, 10001, "/cam_back")
+        websocket = next(iter(bridge.downstream_server._connections))
+        await bridge.handle_client_subscribe(websocket, 1, 10000)
+        await bridge.handle_client_subscribe(websocket, 2, 10001)
+        await bridge.handle_upstream_unadvertise(withdrawn.upstream_info)
+        return bridge._upstream_subscriptions
+
+    assert asyncio.run(run()) == {10000: (2, 1)}
+
+
+def test_proxy_reconnect_waits_for_disconnect_teardown() -> None:
+    async def run() -> tuple[bool, dict[int, tuple[int, int]]]:
+        bridge = _bridge_with_subscriber({1: 10000, 2: 5})
+        worker = _SlowClosingWorker()
+        _proxied_channel(bridge, 7, 10000, "/cam_front").worker = worker
+        _proxied_channel(bridge, 5, 5, "/tf")
+        websocket = next(iter(bridge.downstream_server._connections))
+        await bridge.handle_client_subscribe(websocket, 1, 10000)
+        await bridge.handle_client_subscribe(websocket, 2, 5)
+        teardown = asyncio.create_task(bridge.handle_upstream_disconnected())
+        await asyncio.sleep(0)
+        restore = asyncio.create_task(bridge.handle_upstream_reconnected())
+        await asyncio.sleep(0.01)
+        was_restored_early = restore.done()
+        worker.release.set()
+        await asyncio.gather(teardown, restore)
+        return was_restored_early, bridge._upstream_subscriptions
+
+    assert asyncio.run(run()) == (False, {})

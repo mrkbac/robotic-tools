@@ -930,12 +930,15 @@ class WebSocketBridgeEndpoint:
     async def _remove_subscriptions(
         self, state: ConnectionState, message: UnsubscribeMessage
     ) -> None:
-        subscription_ids = message["subscriptionIds"]
-        for sub_id in subscription_ids:
+        # Detach every subscription first: a client may reuse an id while a handler runs.
+        removed: list[tuple[int, int]] = []
+        for sub_id in message["subscriptionIds"]:
             channel_id = state.subscriptions.pop(sub_id, None)
             if channel_id is None:
                 continue
             self._discard_subscription_frames(state, sub_id)
+            removed.append((sub_id, channel_id))
+        for sub_id, channel_id in removed:
             for handler in self._on_unsubscribe:
                 await _ensure_awaitable(handler(state, sub_id, channel_id))
 

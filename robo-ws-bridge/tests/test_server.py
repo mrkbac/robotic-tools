@@ -854,6 +854,25 @@ def test_unadvertise_ends_subscriptions_to_the_channel() -> None:
     assert ended == [(7, 1)]
 
 
+def test_unadvertise_keeps_subscription_that_reuses_an_id_during_a_callback() -> None:
+    async def run() -> dict[int, int]:
+        endpoint = WebSocketBridgeEndpoint(name="test")
+        websocket = AsyncMock()
+        state = ConnectionState(websocket=websocket)
+        state.subscriptions.update({7: 1, 8: 1})
+        endpoint._connections[websocket] = state
+
+        def reuse_id(_state: ConnectionState, subscription_id: int, _channel_id: int) -> None:
+            if subscription_id == 7:
+                state.subscriptions[8] = 2
+
+        endpoint.on_unsubscribe(reuse_id)
+        await endpoint.unadvertise([1])
+        return state.subscriptions
+
+    assert asyncio.run(run()) == {8: 2}
+
+
 def test_outbox_pending_latest_frame_does_not_overflow_reliable_frames() -> None:
     outbox = ConnectionOutbox(hard_limit_bytes=100)
     outbox.offer(2, b"i" * 1000, delivery="latest")

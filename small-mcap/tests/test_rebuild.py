@@ -1111,3 +1111,61 @@ def test_rebuild_indexes_records_that_follow_an_unknown_record() -> None:
     assert [(i.offset, i.length) for i in summary.attachment_indexes] == [
         (attachment_start, attachment_end - attachment_start)
     ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("start_time_ns", "expected"), [(2, [("/lidar_top", 2)]), (3, [])], ids=["one", "none"]
+)
+def test_read_message_does_not_decode_chunks_outside_the_requested_range(
+    start_time_ns: int, expected: list[tuple[str, int]], reverse: bool
+) -> None:
+    out = io.BytesIO()
+    out.write(MAGIC)
+    Header(profile="", library="test").write_record_to(out)
+    lidar = Channel(id=1, schema_id=0, topic="/lidar_top", message_encoding="cdr", metadata={})
+    lidar.write_record_to(out)
+    indexes = []
+    # Channel 2 is only defined in a chunk that cannot be decompressed.
+    for channel_id, compression in ((2, "unsupported"), (1, "")):
+        time = 1 if channel_id == 2 else 2
+        inner = io.BytesIO()
+        Message(
+            channel_id=channel_id, sequence=0, log_time=time, publish_time=time, data=b"x"
+        ).write_record_to(inner)
+        data = inner.getvalue()
+        chunk_start = out.tell()
+        Chunk(
+            message_start_time=time,
+            message_end_time=time,
+            uncompressed_size=len(data),
+            uncompressed_crc=0,
+            compression=compression,
+            data=data,
+        ).write_record_to(out)
+        index_start = out.tell()
+        MessageIndex(channel_id=channel_id, timestamps=[time], offsets=[0]).write_record_to(out)
+        indexes.append(
+            ChunkIndex(
+                message_start_time=time,
+                message_end_time=time,
+                chunk_start_offset=chunk_start,
+                chunk_length=index_start - chunk_start,
+                message_index_offsets={channel_id: index_start},
+                message_index_length=out.tell() - index_start,
+                compression=compression,
+                compressed_size=len(data),
+                uncompressed_size=len(data),
+            )
+        )
+    DataEnd(data_section_crc=0).write_record_to(out)
+    summary_start = out.tell()
+    for index in indexes:
+        index.write_record_to(out)
+    Footer(summary_start=summary_start, summary_offset_start=0, summary_crc=0).write_record_to(out)
+    out.write(MAGIC)
+
+    messages = read_message(
+        io.BytesIO(out.getvalue()), start_time_ns=start_time_ns, reverse=reverse
+    )
+    assert [(channel.topic, message.log_time) for _s, channel, message in messages] == expected
