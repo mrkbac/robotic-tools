@@ -688,11 +688,10 @@ def test_session_release_stream_during_write_cancels_only_that_send() -> None:
         await asyncio.sleep(0.01)
         session.release_stream(5)
         quic.ring_used[3] = 0
-        quic.send_error = ConnectionError("stream reset")
         await asyncio.wait_for(task, 5)
         assert not session.is_closed
+        assert quic.sent == []
 
-        quic.send_error = None
         await session.send("still open")
         assert quic.sent[-1] == (0, encode_control_record("still open"))
         await session.close()
@@ -739,3 +738,23 @@ def test_client_forwards_max_message_size_to_webtransport(
     assert calls == [
         {"url": "https://127.0.0.1:8766/", "certificate_file": None, "max_message_size": 1_048_576}
     ]
+
+
+def test_session_drops_records_waiting_for_budget_when_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("robo_ws_bridge.webtransport._RECEIVE_BUDGET_BYTES", 4)
+
+    async def run() -> list[str | bytes]:
+        quic = _FakeQuic()
+        session = _scripted(quic)
+        quic.events_queue.put_nowait(WebTransportNewStream(stream_id=3))
+        quic.push(3, encode_stream_record(b"aaaa") + encode_stream_record(b"bbbb"))
+        await _wait_for(lambda: session._incoming_bytes == 4)
+        await session.close()
+        received = [await session.recv()]
+        with pytest.raises(WebTransportClosed):
+            await session.recv()
+        return received
+
+    assert asyncio.run(run()) == [b"aaaa"]

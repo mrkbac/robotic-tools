@@ -237,9 +237,11 @@ class WebTransportSession(StreamMultiplexedConnection):
 
     async def _deliver(self, record: str | bytes) -> None:
         """Queue a received record, waiting while the receive budget is spent."""
-        while self._incoming and self._incoming_bytes >= _RECEIVE_BUDGET_BYTES:
-            if self._closed_reason is not None:
-                return
+        while (
+            self._incoming
+            and self._incoming_bytes >= _RECEIVE_BUDGET_BYTES
+            and self._closed_reason is None
+        ):
             self._has_receive_budget.clear()
             await self._has_receive_budget.wait()
         if self._closed_reason is not None:
@@ -394,8 +396,6 @@ class WebTransportSession(StreamMultiplexedConnection):
                     return
                 continue
             except ConnectionError as error:
-                if is_cancelled is not None and is_cancelled():
-                    return
                 self.mark_closed("session closed")
                 raise WebTransportClosed("session closed") from error
             view = view[len(chunk) :]
