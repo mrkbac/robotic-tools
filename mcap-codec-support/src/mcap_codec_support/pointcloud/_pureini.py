@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pointcloud2 import Pointcloud2Msg
+    from pointcloud2 import Pointcloud2Msg, PointFieldMsg
     from pureini import CompressionOption, EncodingInfo, EncodingOptions
 
 _FIELD_TYPE_SIZES = {
@@ -18,6 +18,13 @@ _FIELD_TYPE_SIZES = {
     7: 4,
     8: 8,
 }
+_FLOAT32_DATATYPE = 7
+_PACKED_COLOR_NAMES = frozenset({"rgb", "rgba", "bgr", "bgra", "argb", "abgr"})
+
+
+def _is_packed_color(field: PointFieldMsg) -> bool:
+    """FLOAT32 color fields hold uint32 bits, which quantizing as a number destroys."""
+    return field.count == 1 and field.name.lower() in _PACKED_COLOR_NAMES
 
 
 def pointcloud2_to_encoding_info(
@@ -37,15 +44,18 @@ def pointcloud2_to_encoding_info(
         field_type = FieldType(field.datatype)
         if field.count < 1:
             raise ValueError(f"PointField '{field.name}' count must be positive")
+        field_resolution = (
+            resolution
+            if field.datatype == _FLOAT32_DATATYPE and not _is_packed_color(field)
+            else None
+        )
         fields.extend(
             (
                 PointField(
                     name=field.name if index == 0 else f"{field.name}_{index}",
                     offset=field.offset + index * field_size,
                     type=field_type,
-                    resolution=resolution
-                    if resolution is not None and field.datatype == 7
-                    else None,
+                    resolution=field_resolution,
                 )
             )
             for index in range(field.count)

@@ -76,6 +76,7 @@ from pymcap_cli.cmd.bridge._webtransport import (
     WebTransportOptions,
     create_webtransport_listener,
     create_webtransport_options,
+    create_webtransport_url,
 )
 from pymcap_cli.log_setup import ERR
 
@@ -199,9 +200,13 @@ class BridgeProxy:
                 logger.warning("Serving WebSocket only: cannot start WebTransport: %s", exc)
                 self.webtransport_listener = None
             else:
-                for url in _network_urls(listener.port, scheme="https"):
-                    logger.info("Downstream WebTransport URL: %s/", url)
-                logger.info("WebTransport certificate sha256: %s", listener.certificate.sha256)
+                if logger.isEnabledFor(logging.INFO):
+                    for origin in _network_urls(listener.port, scheme="https"):
+                        url = create_webtransport_url(origin, listener.certificate)
+                        # The log handler would wrap this long URL and break copying it.
+                        console.print(
+                            f"Downstream WebTransport URL: {url}", soft_wrap=True, highlight=False
+                        )
         await self._shutdown_event.wait()
 
     async def stop(self) -> None:

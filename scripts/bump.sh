@@ -199,7 +199,7 @@ sync_internal_dependency_floor() {
     local requirement_name="$4"
     local dependency_version
 
-    if ! package_was_bumped "$dependency" || ! package_was_bumped "$dependent"; then
+    if ! package_was_bumped "$dependent"; then
         return
     fi
 
@@ -229,6 +229,11 @@ sync_internal_dependency_floor \
     "pymcap-cli" \
     "video" \
     "mcap-codec-support[video]"
+sync_internal_dependency_floor \
+    "robo-ws-bridge" \
+    "pymcap-cli" \
+    "bridge" \
+    "robo-ws-bridge"
 
 echo
 echo "Done: ${#bumped_pkgs[@]} bumped, $skipped skipped"
