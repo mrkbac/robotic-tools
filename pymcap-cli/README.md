@@ -1220,8 +1220,16 @@ Without `--webtransport-cert/--webtransport-key`, a self-signed certificate is
 kept in the user cache directory and reused across restarts, so clients can keep
 pinning the same SHA-256 (browsers pass it as `serverCertificateHashes`). It is
 renewed when fewer than 3 of its 13 days remain, since browsers accept pinned
-certificates for at most 14 days. The hash is printed at startup. The message
-format is the one documented in `robo-ws-bridge`'s README; Foxglove itself
+certificates for at most 14 days.
+
+The startup output includes a URL to paste straight into the
+[Digitalis web app](https://digitalis.marko.im/), with that hash as its fragment: `https://localhost:8766/#sha256=<64 hex digits>`. With your own certificate, the
+fragment is added only if it is self-signed, ECDSA P-256 and valid for at most 14 days.
+For any other certificate, such as one from a CA, the URL has no hash and the browser
+must already trust the certificate. Replace the printed host with a name that certificate
+covers.
+
+The message format is the one documented in `robo-ws-bridge`'s README; Foxglove itself
 connects over WebSocket only.
 
 ### Shell Autocompletion

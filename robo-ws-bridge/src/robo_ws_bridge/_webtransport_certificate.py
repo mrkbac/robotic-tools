@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 Logger = logging.getLogger(__name__)
 
 # Browsers accept serverCertificateHashes only for certificates valid <= 14 days.
+_MAX_PINNED_VALIDITY = datetime.timedelta(days=14)
 _SELF_SIGNED_VALIDITY = datetime.timedelta(days=13)
 _MIN_REMAINING_VALIDITY = datetime.timedelta(days=3)
 _CERTIFICATE_PEM_BEGIN = b"-----BEGIN CERTIFICATE-----"
@@ -45,6 +46,24 @@ class WebTransportCertificate:
     def not_valid_after(self) -> datetime.datetime:
         """When the certificate expires (UTC)."""
         return x509.load_pem_x509_certificate(self.certificate_pem).not_valid_after_utc
+
+    @property
+    def needs_browser_pin(self) -> bool:
+        """Whether browsers should be given :attr:`sha256` to accept the certificate.
+
+        True for a self-signed certificate that browsers let clients pin: ECDSA
+        P-256 and valid for at most 14 days. Any other certificate has to be
+        trusted by the client's system instead.
+        """
+        certificate = x509.load_pem_x509_certificate(self.certificate_pem)
+        public_key = certificate.public_key()
+        return (
+            certificate.issuer == certificate.subject
+            and isinstance(public_key, ec.EllipticCurvePublicKey)
+            and isinstance(public_key.curve, ec.SECP256R1)
+            and certificate.not_valid_after_utc - certificate.not_valid_before_utc
+            <= _MAX_PINNED_VALIDITY
+        )
 
 
 def create_self_signed_certificate(
