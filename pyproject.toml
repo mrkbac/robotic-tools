@@ -24,7 +24,6 @@ dev = [
 
 [tool.uv.workspace]
 members = [
-    "digitalis",
     "mcap-codec-support",
     "mcap-ros2-support-fast",
     "pointcloud2",
@@ -111,7 +110,6 @@ omit = [
 exclude_type_checking_imports = true
 include_external_packages = true
 root_packages = [
-    "digitalis",
     "mcap_codec_support",
     "mcap_ros2_support_fast",
     "pointcloud2",
@@ -126,7 +124,6 @@ root_packages = [
 name = "Workspace boundaries"
 type = "independence"
 modules = [
-    "digitalis",
     "mcap_codec_support",
     "mcap_ros2_support_fast",
     "pointcloud2",
@@ -170,23 +167,12 @@ ignore_imports = [
     "pymcap_cli.** -> ros_parser.ros2_msg",
     "pymcap_cli.** -> robo_ws_bridge",
     "pymcap_cli.** -> robo_ws_bridge.**",
-    "digitalis.reader.mcap.source -> small_mcap",
-    "digitalis.reader.websocket.source -> small_mcap",
-    "digitalis.reader.mcap.source -> mcap_ros2_support_fast.decoder",
-    "digitalis.reader.websocket.source -> mcap_ros2_support_fast.decoder",
-    "digitalis.transforms -> ros_parser.message_path",
-    "digitalis.ui.panels.plot -> ros_parser.message_path",
-    "digitalis.ui.panels.raw -> ros_parser.message_path",
-    "digitalis.ui.panels.pointcloud -> pointcloud2",
-    "digitalis.reader.websocket -> robo_ws_bridge.ws_types",
-    "digitalis.reader.websocket.source -> robo_ws_bridge",
-    "digitalis.reader.websocket.source -> robo_ws_bridge.ws_types",
 ]
 
 [[tool.importlinter.contracts]]
 name = "WebTransport dependencies stay in the robo_ws_bridge webtransport modules"
 type = "forbidden"
-source_modules = ["robo_ws_bridge", "pymcap_cli", "digitalis"]
+source_modules = ["robo_ws_bridge", "pymcap_cli"]
 forbidden_modules = ["aiopquic", "cryptography"]
 allow_indirect_imports = true
 ignore_imports = [
@@ -287,7 +273,6 @@ name = "NumPy imports are owned by numeric feature packages"
 type = "protected"
 protected_modules = ["numpy"]
 allowed_importers = [
-    "digitalis",
     "mcap_codec_support",
     "mcap_ros2_support_fast._dynamic_encoder",
     "pointcloud2",
@@ -298,7 +283,6 @@ name = "Media dependency imports are owned by media adapters"
 type = "protected"
 protected_modules = ["av", "DracoPy", "PIL"]
 allowed_importers = [
-    "digitalis.ui.panels.image",
     "mcap_codec_support.pointcloud",
     "mcap_codec_support.video",
     "pymcap_cli.exporters.image_exporter",
@@ -328,7 +312,6 @@ name = "Bridge imports are owned by bridge features"
 type = "protected"
 protected_modules = ["robo_ws_bridge"]
 allowed_importers = [
-    "digitalis.reader.websocket",
     "pymcap_cli.cmd.bridge",
 ]
 
@@ -355,16 +338,6 @@ modules = [
 # pulls every subpackage via ros_parser/__init__.py re-exports. Break that chain.
 ignore_imports = [
     "ros_parser._lark_standalone_runtime -> ros_parser",
-]
-
-[[tool.importlinter.contracts]]
-name = "digitalis layers"
-type = "layers"
-containers = ["digitalis"]
-layers = [
-    "screens",
-    "ui",
-    "reader",
 ]
 
 [tool.ruff]

@@ -15,8 +15,7 @@ for package in \
     ros-parser \
     pointcloud2 \
     pureini \
-    robo-ws-bridge \
-    digitalis
+    robo-ws-bridge
 do
     echo "Testing $package..."
     uv run --frozen --all-groups --all-extras --all-packages \
