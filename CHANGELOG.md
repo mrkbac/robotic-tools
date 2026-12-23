@@ -4,6 +4,22 @@ User-facing notes for releases.
 
 ---
 
+## Unreleased
+
+### pymcap-cli
+
+- `bridge proxy` prints a WebTransport URL that can be pasted straight into the
+  Digitalis web app. It carries the certificate's SHA-256 as `#sha256=...` when
+  browsers need it, which includes the default self-signed certificate. The
+  separate hash line is gone.
+
+### robo-ws-bridge
+
+- Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
+  should be given the certificate's hash to accept it.
+
+---
+
 ## pymcap-cli 0.34.0
 
 - Standardized worker configuration with documented `PYMCAP_` environment

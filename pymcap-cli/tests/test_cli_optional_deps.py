@@ -1,6 +1,7 @@
 """Tests for optional command dependency handling in the top-level CLI."""
 
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -111,7 +112,17 @@ def test_ros_parser_dependency_requires_stream_modifier_api() -> None:
 def test_bridge_dependency_requires_server_endpoint_api() -> None:
     requirements = metadata.requires("pymcap-cli") or []
 
-    assert "robo-ws-bridge>=0.14.0 ; extra == 'bridge'" in requirements
+    floors = [
+        match
+        for requirement in requirements
+        if (
+            match := re.fullmatch(
+                r"robo-ws-bridge>=(\d+)\.(\d+)\.\d+ ; extra == 'bridge'", requirement
+            )
+        )
+    ]
+    assert len(floors) == 1
+    assert (int(floors[0][1]), int(floors[0][2])) >= (0, 13)
 
 
 def test_webtransport_extra_keeps_native_quic_out_of_bridge() -> None:

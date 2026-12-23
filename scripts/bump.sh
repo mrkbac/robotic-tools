@@ -229,6 +229,11 @@ sync_internal_dependency_floor \
     "pymcap-cli" \
     "video" \
     "mcap-codec-support[video]"
+sync_internal_dependency_floor \
+    "robo-ws-bridge" \
+    "pymcap-cli" \
+    "bridge" \
+    "robo-ws-bridge"
 
 echo
 echo "Done: ${#bumped_pkgs[@]} bumped, $skipped skipped"

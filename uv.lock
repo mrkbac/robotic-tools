@@ -3964,7 +3964,7 @@ wheels = [
 
 [[package]]
 name = "robo-ws-bridge"
-version = "0.14.0"
+version = "0.13.0"
 source = { editable = "robo-ws-bridge" }
 dependencies = [
     { name = "typing-extensions" },
