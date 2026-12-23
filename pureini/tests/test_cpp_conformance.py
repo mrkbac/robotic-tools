@@ -88,8 +88,8 @@ _CPP_V2_FIXTURE = (
 )
 
 # Generated with the CloudINI C++ 1.5.1 reference, commit
-# 02984ecc5b5b6ffcef84e569dd02c98c949b5b71: one fixture per geometry predictor, two of them with a mask
-# of invalid points, and the SHA-256 of the points that the reference decodes.
+# 02984ecc5b5b6ffcef84e569dd02c98c949b5b71: one fixture per geometry predictor, two of them with a
+# mask of invalid points, and the SHA-256 of the points that the reference decodes.
 _CPP_V6_FIXTURES = {
     "previous": (
         (
