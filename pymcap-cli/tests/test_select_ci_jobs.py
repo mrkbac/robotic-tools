@@ -19,7 +19,7 @@ WORKSPACE = {
     "pureini": "",
     "robo-ws-bridge": "",
     "mcap-ros2-support-fast": (
-        'dependencies = ["ros-parser>=0.8"]\n[dependency-groups]\ndev = ["small-mcap"]\n'
+        'dependencies = ["ros-parser>=0.8"]\n[dependency-groups]\ndev = ["Small_MCAP"]\n'
     ),
     "mcap-codec-support": '[project.optional-dependencies]\npointcloud = ["pureini>=0.10.0"]\n',
     "pymcap-cli": (

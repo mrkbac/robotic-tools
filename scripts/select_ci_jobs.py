@@ -77,8 +77,11 @@ def read_dependents(root: Path) -> dict[str, set[str]]:
             if not isinstance(requirement, str):
                 continue
             match = re.match(r"[A-Za-z0-9._-]+", requirement)
-            if match and match[0] in dependents and match[0] != member:
-                dependents[match[0]].add(member)
+            if match is None:
+                continue
+            name = re.sub(r"[-_.]+", "-", match[0]).lower()
+            if name in dependents and name != member:
+                dependents[name].add(member)
     return dependents
 
 
