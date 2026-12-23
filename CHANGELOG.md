@@ -8,6 +8,11 @@ User-facing notes for releases.
 
 ### pymcap-cli
 
+- `bridge proxy` prints a WebTransport URL that can be pasted straight into the
+  Digitalis web app. It carries the certificate's SHA-256 as `#sha256=...` when
+  browsers need it, which includes the default self-signed certificate. The
+  separate hash line is gone. With a CA-issued certificate, replace the printed
+  host with a name that the certificate covers.
 - `recover-inplace` always rebuilds from the recording's data. It could truncate a
   readable chunked recording to nothing.
 - `compress` and `decompress` with `--no-clobber` no longer delete the existing
@@ -62,6 +67,8 @@ User-facing notes for releases.
 
 ### robo-ws-bridge
 
+- Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
+  should be given the certificate's hash to accept it.
 - A new client no longer makes the server advertise all channels to every client
   again, which made them subscribe twice and receive duplicate messages.
 - The client reconnects after the server closes the connection cleanly, and restores
