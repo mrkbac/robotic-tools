@@ -370,6 +370,21 @@ def test_bump_updates_bridge_dependency_floor(tmp_path: Path) -> None:
     assert not _git_status(repo)
 
 
+def test_bump_updates_dependency_floor_for_prepared_bridge_release(tmp_path: Path) -> None:
+    repo, fake_bin = _create_internal_dependency_repo(tmp_path)
+    bridge_pyproject = repo / "robo-ws-bridge" / "pyproject.toml"
+    bridge_pyproject.write_text(bridge_pyproject.read_text().replace("0.13.0", "0.14.0"))
+    _git(repo, "commit", "-am", "prepare bridge release")
+
+    result = _run_bump(repo, fake_bin, answer="y\n")
+
+    assert result.returncode == 0, result.stderr
+    assert 'version = "0.14.0"' in bridge_pyproject.read_text()
+    cli_pyproject = tomllib.loads((repo / "pymcap-cli" / "pyproject.toml").read_text())
+    assert cli_pyproject["project"]["optional-dependencies"]["bridge"] == ["robo-ws-bridge>=0.14.0"]
+    assert not _git_status(repo)
+
+
 def _git_status(repo: Path) -> str:
     result = subprocess.run(
         ["git", "status", "--short"],

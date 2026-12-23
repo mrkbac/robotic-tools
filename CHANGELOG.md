@@ -11,7 +11,8 @@ User-facing notes for releases.
 - `bridge proxy` prints a WebTransport URL that can be pasted straight into the
   Digitalis web app. It carries the certificate's SHA-256 as `#sha256=...` when
   browsers need it, which includes the default self-signed certificate. The
-  separate hash line is gone.
+  separate hash line is gone. With a CA-issued certificate, replace the printed
+  host with a name that the certificate covers.
 
 ### robo-ws-bridge
 

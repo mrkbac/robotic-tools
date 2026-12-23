@@ -199,7 +199,7 @@ sync_internal_dependency_floor() {
     local requirement_name="$4"
     local dependency_version
 
-    if ! package_was_bumped "$dependency" || ! package_was_bumped "$dependent"; then
+    if ! package_was_bumped "$dependent"; then
         return
     fi
 
