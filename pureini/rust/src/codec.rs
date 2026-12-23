@@ -1,4 +1,8 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
+use zstd::zstd_safe::{CCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
 
 use crate::field_codec::{
     FieldDecoder, FieldEncoder, build_decoders, build_encoders, decode_multi_points,
@@ -9,16 +13,21 @@ use crate::types::{
     CompressionOption, EncodingInfo, EncodingOptions, FieldType, POINTS_PER_CHUNK, PointField,
 };
 use crate::v6::V6Decoder;
+use crate::v6_encoder::V6Encoder;
 use crate::varint::{
     append as append_varint, decode_at as decode_varint_at, encode as encode_varint64,
 };
+use crate::varint_block::{MAX_BLOCK_VARINT, append_varints};
 
-/// Newest version the encoder writes, and its default.
+/// The version that the encoder writes by default.
 pub const ENCODING_VERSION: u8 = 5;
-/// Newest version the decoder reads.
-const MAX_DECODING_VERSION: u8 = 6;
+const MAX_ENCODING_VERSION: u8 = 6;
+/// Room for the header of a block that ends early.
+const ZSTD_BLOCK_OVERHEAD: usize = 64;
 const MAGIC_HEADER: &[u8; 10] = b"CLOUDINI_V";
+const DELTA_BLOCK_POINTS: usize = 256;
 const ADAPTIVE_MODE_PROBE_POINTS: usize = 4096;
+const MIN_TRIAL_COMPRESSION_BYTES: usize = 64;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -192,9 +201,9 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
         return Err("CloudINI version is not two ASCII digits".to_string());
     }
     let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
-    if !(2..=MAX_DECODING_VERSION).contains(&version) {
+    if !(2..=MAX_ENCODING_VERSION).contains(&version) {
         return Err(format!(
-            "Unsupported encoding version. Current is: {MAX_DECODING_VERSION}, got: {version}"
+            "Unsupported encoding version. Current is: {MAX_ENCODING_VERSION}, got: {version}"
         ));
     }
 
@@ -243,7 +252,7 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
 }
 
 pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<Vec<u8>> {
-    validate_info(info, ENCODING_VERSION)?;
+    validate_info(info)?;
     if !cloud_data.len().is_multiple_of(info.point_step as usize) {
         return Err("Input cloud_data size is not a multiple of point_step".to_string());
     }
@@ -266,7 +275,9 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
     validate_integer_varint_deltas(info, cloud_data, point_step)?;
     let mut compressor = ChunkCompressor::new(info.compression_opt)?;
 
-    if !uses_v5_codec(info) {
+    let mut v6_encoder = V6Encoder::from_info(info);
+
+    if v6_encoder.is_none() && !uses_v5_codec(info) {
         let mut encoders = build_encoders(&info.fields, info.encoding_opt, info.version);
         let chunk_limit = if info.version >= 3 {
             POINTS_PER_CHUNK
@@ -337,18 +348,29 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
                             )
                         })
                         .collect::<Vec<_>>();
-                    field.committed_mode = Some(select_mode(&values, field.size));
+                    let mode = select_mode(&values, field.size);
+                    field.committed_mode = Some(if v6_encoder.is_some() {
+                        select_compressed_mode(mode, &values, field.size, &mut compressor)?
+                    } else {
+                        mode
+                    });
                 }
             }
         }
-        if !regular_encoders.is_empty() {
+        let mut section_starts = Vec::new();
+        if let Some(encoder) = &mut v6_encoder {
+            encoder.encode(chunk_data, point_step, &mut stage, &mut section_starts);
+        } else if !regular_encoders.is_empty() {
             append_regular_chunk(&mut regular_encoders, chunk_data, point_step, &mut stage);
         }
         for field in &adaptive_fields {
+            if v6_encoder.is_some() {
+                section_starts.push(stage.len());
+            }
             append_streaming_adaptive_section(field, chunk_data, point_step, &mut stage)?;
         }
 
-        let chunk = compressor.compress(&stage)?;
+        let chunk = compressor.compress_sections(&stage, &section_starts)?;
         let chunk_len = u32::try_from(chunk.len())
             .map_err(|_| "Compressed CloudINI chunk exceeds 4 GiB".to_string())?;
         output.extend_from_slice(&chunk_len.to_le_bytes());
@@ -444,7 +466,7 @@ pub(crate) fn encode_direct_lossless_xyz_into(
     cloud_data: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
-    validate_info(info, ENCODING_VERSION)?;
+    validate_info(info)?;
     let expected_length =
         direct_lossless_xyz_output_length(info, header.len(), cloud_data.len())
             .ok_or_else(|| "Direct lossless XYZ encoding is not applicable".to_string())?;
@@ -482,7 +504,7 @@ pub(crate) fn decode_payload_into(
     payload: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
-    validate_info(info, MAX_DECODING_VERSION)?;
+    validate_info(info)?;
     let total_points = info.width as usize * info.height as usize;
     let point_step = info.point_step as usize;
     if output.len() != total_points.saturating_mul(point_step) {
@@ -681,7 +703,7 @@ fn append_regular_fields(encoders: &mut [FieldEncoder], point: &[u8], output: &m
     }
 }
 
-fn append_regular_chunk(
+pub(crate) fn append_regular_chunk(
     encoders: &mut [FieldEncoder],
     cloud_data: &[u8],
     point_step: usize,
@@ -748,10 +770,28 @@ fn append_streaming_adaptive_kind<const KIND: u8>(
             if KIND == 6 && point_step == 4 && field.offset == 0 {
                 encode_dense_u32_points(cloud_data, output, &mut previous);
             } else {
-                for point in cloud_data.chunks_exact(point_step) {
-                    let value = read_integer_kind::<KIND>(point, field.offset);
-                    append_varint(value.wrapping_sub(previous), output);
-                    previous = value;
+                let mut deltas = [0; DELTA_BLOCK_POINTS];
+                for points in cloud_data.chunks(point_step * DELTA_BLOCK_POINTS) {
+                    let start = previous;
+                    let deltas = &mut deltas[..points.len() / point_step];
+                    let mut magnitude = 0;
+                    for (point, narrow_delta) in points.chunks_exact(point_step).zip(&mut *deltas) {
+                        let value = read_integer_kind::<KIND>(point, field.offset);
+                        let delta = value.wrapping_sub(previous);
+                        magnitude |= delta.unsigned_abs();
+                        *narrow_delta = delta as i32;
+                        previous = value;
+                    }
+                    if magnitude < MAX_BLOCK_VARINT {
+                        append_varints(deltas, None, output);
+                        continue;
+                    }
+                    previous = start;
+                    for point in points.chunks_exact(point_step) {
+                        let value = read_integer_kind::<KIND>(point, field.offset);
+                        append_varint(value.wrapping_sub(previous), output);
+                        previous = value;
+                    }
                 }
             }
         }
@@ -846,6 +886,31 @@ fn select_mode(values: &[i64], value_size: usize) -> AdaptiveMode {
         }
     }
     best_mode
+}
+
+/// `mode`, the smallest one before compression, or `DeltaVarint` if that compresses better. A palette has
+/// every distinct value raw, while the deltas of a column that repeats per row repeat too.
+fn select_compressed_mode(
+    mode: AdaptiveMode,
+    values: &[i64],
+    value_size: usize,
+    compressor: &mut ChunkCompressor,
+) -> Result<AdaptiveMode> {
+    if mode == AdaptiveMode::DeltaVarint || compressor.option == CompressionOption::None {
+        return Ok(mode);
+    }
+    let mut section = Vec::new();
+    append_adaptive_section(mode, values, value_size, &mut section)?;
+    if section.len() <= MIN_TRIAL_COMPRESSION_BYTES {
+        return Ok(mode);
+    }
+    let size = compressor.compress(&section)?.len();
+    section.clear();
+    append_adaptive_section(AdaptiveMode::DeltaVarint, values, value_size, &mut section)?;
+    if compressor.compress(&section)?.len() < size {
+        return Ok(AdaptiveMode::DeltaVarint);
+    }
+    Ok(mode)
 }
 
 fn append_adaptive_section(
@@ -1362,8 +1427,34 @@ fn delta_rle_size(values: &[i64]) -> usize {
     size
 }
 
+/// A multiplicative hash, much faster than the default one for the integers of a field.
+#[derive(Default)]
+struct IntegerHasher(u64);
+
+impl Hasher for IntegerHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // Folds the well mixed high bits into the low ones, which pick the bucket.
+        let product = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = product ^ (product >> 32);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 fn make_palette(values: &[i64]) -> (Vec<i64>, Vec<u32>) {
-    let mut lookup = HashMap::new();
+    let mut lookup = HashMap::<i64, u32, BuildHasherDefault<IntegerHasher>>::default();
     let mut palette = Vec::new();
     let mut indexes = Vec::with_capacity(values.len());
     for value in values {
@@ -1409,7 +1500,7 @@ fn varint_size(value: i64) -> usize {
     encode_varint64(value, &mut buffer)
 }
 
-fn append_uvarint(mut value: u64, output: &mut Vec<u8>) {
+pub(crate) fn append_uvarint(mut value: u64, output: &mut Vec<u8>) {
     while value > 0x7f {
         output.push((value as u8 & 0x7f) | 0x80);
         value >>= 7;
@@ -1457,19 +1548,17 @@ fn append_bitpacked_indexes(indexes: &[u32], bits: u8, output: &mut Vec<u8>) {
         return;
     }
     let mut scratch = 0_u64;
-    let mut held = 0_u8;
+    let mut held = 0;
     for index in indexes {
         scratch |= u64::from(*index) << held;
-        held += bits;
-        while held >= 8 {
-            output.push(scratch as u8);
-            scratch >>= 8;
-            held -= 8;
+        held += usize::from(bits);
+        if held >= 32 {
+            output.extend_from_slice(&(scratch as u32).to_le_bytes());
+            scratch >>= 32;
+            held -= 32;
         }
     }
-    if held > 0 {
-        output.push(scratch as u8);
-    }
+    output.extend_from_slice(&scratch.to_le_bytes()[..held.div_ceil(8)]);
 }
 
 fn read_integer(bytes: &[u8], field_type: FieldType) -> i64 {
@@ -1532,6 +1621,65 @@ impl ChunkCompressor {
             }
         }
     }
+
+    /// Like `compress`, but keeps the parts of `data` apart that begin at `section_starts`.
+    fn compress_sections<'a>(
+        &'a mut self,
+        data: &'a [u8],
+        section_starts: &[usize],
+    ) -> Result<&'a [u8]> {
+        if self.option != CompressionOption::Zstd || section_starts.is_empty() {
+            return self.compress(data);
+        }
+        self.buffer.clear();
+        self.buffer.reserve(
+            zstd::zstd_safe::compress_bound(data.len())
+                + section_starts.len() * ZSTD_BLOCK_OVERHEAD,
+        );
+        let context = self
+            .zstd
+            .as_mut()
+            .expect("ZSTD compressor is initialized for ZSTD compression")
+            .context_mut();
+        compress_zstd_sections(context, data, section_starts, &mut self.buffer)
+            .map_err(|error| format!("ZSTD compression failed: {error}"))?;
+        Ok(&self.buffer)
+    }
+}
+
+/// One ZSTD frame with a new block at each of `section_starts`: a block has its own symbol statistics.
+fn compress_zstd_sections(
+    context: &mut CCtx,
+    data: &[u8],
+    section_starts: &[usize],
+    output: &mut Vec<u8>,
+) -> std::result::Result<(), &'static str> {
+    context
+        .reset(ResetDirective::SessionOnly)
+        .map_err(get_error_name)?;
+    context
+        .set_pledged_src_size(Some(data.len() as u64))
+        .map_err(get_error_name)?;
+    let mut output = OutBuffer::around(output);
+    let mut start = 0;
+    let ends = section_starts.iter().filter(|end| **end < data.len());
+    for (end, directive) in ends
+        .map(|end| (*end, ZSTD_EndDirective::ZSTD_e_flush))
+        .chain([(data.len(), ZSTD_EndDirective::ZSTD_e_end)])
+    {
+        let mut input = InBuffer::around(&data[start..end]);
+        start = end;
+        while context
+            .compress_stream2(&mut output, &mut input, directive)
+            .map_err(get_error_name)?
+            != 0
+        {
+            if output.pos() == output.capacity() {
+                return Err("output buffer is full");
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ChunkDecompressor {
@@ -1607,13 +1755,13 @@ fn stage_buffer_bound(info: &EncodingInfo, point_count: usize) -> usize {
     point_count * (max_per_point + 64) + info.fields.len() * 64 + 1024
 }
 
-fn validate_info(info: &EncodingInfo, max_version: u8) -> Result<()> {
+fn validate_info(info: &EncodingInfo) -> Result<()> {
     if info.point_step == 0 {
         return Err("point_step cannot be 0".to_string());
     }
-    if !(2..=max_version).contains(&info.version) {
+    if !(2..=MAX_ENCODING_VERSION).contains(&info.version) {
         return Err(format!(
-            "Unsupported encoding version. Current is: {max_version}, got: {}",
+            "Unsupported encoding version. Current is: {MAX_ENCODING_VERSION}, got: {}",
             info.version
         ));
     }
