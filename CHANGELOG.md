@@ -30,7 +30,17 @@ heading for each package they affect.
 - Deprecated the MCAP web inspector in favor of
   [Digitalis](https://digitalis.marko.im/). `info` no longer prints an inspector
   link by default, and `info --link` still works but logs a deprecation warning.
+- `roscompress` and the live bridge keep packed point colors in lossy Cloudini
+  output. See `mcap-codec-support` below for affected files.
 - The `bridge` extra now requires `robo-ws-bridge` 0.13.0 or newer.
+
+### mcap-codec-support
+
+- Lossy Cloudini compression keeps packed point colors. `FLOAT32` fields named
+  `rgb`, `rgba`, `bgr`, `bgra`, `argb`, or `abgr` hold color bits but were rounded
+  like coordinates, which turned ordinary colors black. Files written in lossy mode
+  by `mcap-codec-support` 0.2.0 to 0.19.0 (`pymcap-cli` 0.1.5 to 0.36.0) lost these
+  colors permanently. `UINT32` colors, lossless mode, and Draco were not affected.
 
 ### digitalis
 
