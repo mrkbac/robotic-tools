@@ -4,6 +4,16 @@ User-facing notes for releases.
 
 ---
 
+## Unreleased
+
+### pureini
+
+- Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
+  Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
+  (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
+
+---
+
 ## pymcap-cli 0.34.0
 
 - Standardized worker configuration with documented `PYMCAP_` environment
