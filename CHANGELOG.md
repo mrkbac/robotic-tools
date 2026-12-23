@@ -4,6 +4,115 @@ User-facing notes for releases.
 
 ---
 
+## Unreleased
+
+Changes on `main` that are not in a release yet. Add new entries here, under a
+heading for each package they affect.
+
+### pymcap-cli
+
+- `bridge proxy` can also serve its downstream bridge over WebTransport (HTTP/3
+  over QUIC), on the WebSocket port number over UDP. Each subscription has its
+  own stream and small frames go first, so on a weak link images slow down
+  instead of stalling every other topic. It is on by default once the new
+  `webtransport` extra is installed, which needs Python 3.12 or newer on Linux
+  (x86_64 or aarch64, glibc 2.34+) or macOS arm64. Without the extra, or when
+  the UDP port cannot be opened, the proxy serves WebSocket only.
+- Added `--no-webtransport`, `--webtransport-port`, `--webtransport-cert`, and
+  `--webtransport-key` to `bridge proxy`. Without a certificate it keeps a
+  self-signed one in the user cache directory and prints its SHA-256, so
+  browsers can pin the same hash across restarts.
+- `bridge serve` now also serves a `catalog.json` for Digitalis on the next port
+  (`--port` + 1), with ranged MCAP downloads, and prints a ready-to-open
+  Digitalis link. Topics, GPS tracks, and camera previews are indexed in the
+  background and cached. Previews need the `image` extra. The catalog and its
+  downloads have no authentication, like the bridge itself.
+- Deprecated the MCAP web inspector in favor of
+  [Digitalis](https://digitalis.marko.im/). `info` no longer prints an inspector
+  link by default, and `info --link` still works but logs a deprecation warning.
+- The `bridge` extra now requires `robo-ws-bridge` 0.13.0 or newer.
+
+---
+
+## robo-ws-bridge 0.13.0
+
+- Added the `webtransport` extra, which serves the Foxglove protocol over
+  WebTransport through `WebTransportBridgeServer`. It shares channels and
+  messages with a `WebSocketBridgeServer`, and gives each subscription its own
+  QUIC stream so a large or lost frame delays only that subscription. The extra
+  needs Python 3.12 or newer on Linux (x86_64 or aarch64, glibc 2.34+) or macOS
+  arm64; the base package still installs everywhere.
+- `WebSocketBridgeClient` connects over WebTransport for `https://` URLs, and
+  `certificate_file` trusts a server's self-signed certificate.
+- Queued frames that a newer one can replace no longer count toward the limit
+  that disconnects slow clients, so large pending frames cannot trigger a reset
+  on their own.
+- The server rejects negative subscription IDs with an error status.
+
+---
+
+## pymcap-cli 0.36.0, mcap-codec-support 0.19.0, small-mcap 0.17.0, robo-ws-bridge 0.12.0, pointcloud2 0.7.0, digitalis 0.14.0
+
+Headline: `roscompress` can be called from Python and returns its statistics and
+dropped frames.
+
+### pymcap-cli 0.36.0
+
+- Added `compress()` in `pymcap_cli.cmd.roscompress_cmd`, which runs the
+  single-file `roscompress` pipeline from Python. It returns processing
+  statistics and every dropped image, raises `RoscompressError` on failure,
+  never prompts, and rejects existing output unless `force=True`.
+- `roscompress` reports a failure when processing had errors, even without
+  `--delete-source`. The output is kept for inspection.
+- `roscompress` leaves an existing output untouched when it fails before writing,
+  and refuses an output that is a hard link to the input or to any split of an
+  input bag.
+- `file://` inputs with percent-encoded characters, Windows drive letters, or UNC
+  hosts now open correctly, and `file://` bag directories expand to their splits.
+
+### digitalis 0.14.0
+
+- Fixed a crash in the diagnostics panel on Python 3.10 and 3.11 when it checked
+  a message's status level.
+- Removed the unused `lark` dependency.
+
+### mcap-codec-support 0.19.0, small-mcap 0.17.0, robo-ws-bridge 0.12.0, pointcloud2 0.7.0
+
+- Type annotation and internal cleanups only; no change in behavior.
+
+---
+
+## pymcap-cli 0.35.0, mcap-codec-support 0.18.0
+
+Headline: video compression drops corrupt JPEGs without shifting the timestamps of
+the frames around them, and works without a system FFmpeg.
+
+### pymcap-cli 0.35.0
+
+- `roscompress` skips malformed or incomplete JPEG images and logs each one with
+  its topic, timestamps, frame ID, payload hash, and reason. The remaining frames
+  keep their own timestamps.
+- `roscompress` now fails and removes the partial output when an encoder loses
+  frames or cannot flush, instead of writing a shorter video.
+- The live bridge reports a failing video encoder or transform once per topic
+  instead of on every frame.
+- Fixed a failure when several processes cached the same ROS message package at
+  once.
+- The `video` and `pointcloud` extras now require `mcap-codec-support` 0.18.0 or
+  newer.
+
+### mcap-codec-support 0.18.0
+
+- The `video` extra includes `portable-ffmpeg`, which downloads and caches FFmpeg
+  on first use when `ffmpeg` or `ffprobe` is not on `PATH`.
+- JPEG inputs are decoded independently with strict checks, and malformed ones
+  raise the new `CorruptImageError`. The FFmpeg and GStreamer backends now need
+  PyAV, included in the `video` extra, to validate JPEGs.
+- Encoder flush failures and timeouts raise `VideoEncoderError` instead of
+  silently losing frames.
+
+---
+
 ## pymcap-cli 0.34.0
 
 - Standardized worker configuration with documented `PYMCAP_` environment
