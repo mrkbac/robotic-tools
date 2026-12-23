@@ -32,6 +32,12 @@ heading for each package they affect.
   link by default, and `info --link` still works but logs a deprecation warning.
 - The `bridge` extra now requires `robo-ws-bridge` 0.13.0 or newer.
 
+### digitalis
+
+- Removed the deprecated `digitalis` terminal app from this repository. 0.14.0 is
+  its last release and stays available on PyPI. Use the
+  [Digitalis web app](https://digitalis.marko.im/) instead.
+
 ---
 
 ## robo-ws-bridge 0.13.0
