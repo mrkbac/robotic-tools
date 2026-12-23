@@ -10,6 +10,11 @@ on:
       - synchronize
       - ready_for_review
 
+# Only runs for outdated pull request pushes are cancelled, never a run on main.
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
