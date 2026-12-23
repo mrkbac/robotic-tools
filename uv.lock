@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -1733,7 +1733,7 @@ requires-dist = [
     { name = "mcap-ros2-support-fast", marker = "extra == 'ros2'", editable = "mcap-ros2-support-fast" },
     { name = "mcap-ros2-support-fast", marker = "extra == 'video'", editable = "mcap-ros2-support-fast" },
     { name = "numpy", marker = "extra == 'draco'", specifier = ">=1.24.0" },
-    { name = "nvidia-nvjpeg", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'video'", specifier = "==13.0.0.40" },
+    { name = "nvidia-nvjpeg", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'video'", specifier = "==13.3.3.94" },
     { name = "pillow", marker = "extra == 'video'", specifier = ">=10.0" },
     { name = "pointcloud2", marker = "extra == 'draco'", editable = "pointcloud2" },
     { name = "portable-ffmpeg", marker = "extra == 'video'", specifier = ">=0.3.0" },
@@ -2054,10 +2054,10 @@ wheels = [
 
 [[package]]
 name = "nvidia-nvjpeg"
-version = "13.0.0.40"
+version = "13.3.3.94"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/4c/7c147e09d0953271be0d7d950e3c87f7342205b3d1f17f50a3fea9e6637a/nvidia_nvjpeg-13.0.0.40-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:a90f1ddff72416ffb53eb501a2a9356045c1d639c1fe6e58a14e3d5fd01a8397", size = 3654390, upload-time = "2025-08-04T10:25:26.895Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/56/85801dc1ac29b61a577d92a696ee0d3d59d0c5dea6908204401db2b04722/nvidia_nvjpeg-13.3.3.94-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:06980b676d244d1fb9746d484fd0551e1f444b5d33ed7b28b40cf8dbb6cdefe6", size = 4789988, upload-time = "2026-12-07T17:12:30.85Z" },
 ]
 
 [[package]]
