@@ -111,7 +111,7 @@ def test_ros_parser_dependency_requires_stream_modifier_api() -> None:
 def test_bridge_dependency_requires_server_endpoint_api() -> None:
     requirements = metadata.requires("pymcap-cli") or []
 
-    assert "robo-ws-bridge>=0.13.0 ; extra == 'bridge'" in requirements
+    assert "robo-ws-bridge>=0.14.0 ; extra == 'bridge'" in requirements
 
 
 def test_webtransport_extra_keeps_native_quic_out_of_bridge() -> None:

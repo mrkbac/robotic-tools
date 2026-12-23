@@ -239,7 +239,7 @@ WebTransportCertOption = Annotated[
         help=(
             "PEM certificate for WebTransport. Default: a self-signed certificate "
             "kept in the user cache and renewed before browsers' 14-day limit; the "
-            "printed URL carries its SHA-256, ready to paste into Digitalis."
+            "printed URL carries its SHA-256, ready to paste into the Digitalis web app."
         ),
     ),
 ]
