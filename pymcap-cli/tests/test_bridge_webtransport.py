@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import logging
 import socket
+import ssl
 import sys
 from pathlib import Path
 
@@ -14,16 +17,20 @@ pytest.importorskip("aiopquic")
 import websockets
 from platformdirs import user_cache_path
 from pymcap_cli.cmd._roscompress import RoscompressConfig
+from pymcap_cli.cmd.bridge import proxy as proxy_module
 from pymcap_cli.cmd.bridge._proxy_transforms import ProxyConfig
 from pymcap_cli.cmd.bridge._webtransport import (
     WebTransportOptions,
     create_webtransport_listener,
     create_webtransport_options,
+    create_webtransport_url,
 )
 from pymcap_cli.cmd.bridge.proxy import BridgeProxy
+from rich.console import Console
 from robo_ws_bridge import WebSocketBridgeServer
 from robo_ws_bridge.server import Channel
 from robo_ws_bridge.webtransport import (
+    WebTransportCertificate,
     WebTransportSession,
     connect_webtransport,
     create_self_signed_certificate,
@@ -148,7 +155,32 @@ def test_create_webtransport_listener_serves_websocket_only_without_dependencies
     assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in caplog.text
 
 
-def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> None:
+def test_create_webtransport_url_pins_self_signed_certificate() -> None:
+    certificate = create_self_signed_certificate()
+    der = ssl.PEM_cert_to_DER_cert(certificate.certificate_pem.decode())
+
+    assert create_webtransport_url("https://localhost:8766", certificate) == (
+        f"https://localhost:8766/#sha256={hashlib.sha256(der).hexdigest()}"
+    )
+
+
+def test_create_webtransport_url_omits_hash_browsers_would_reject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(WebTransportCertificate, "needs_browser_pin", False)
+
+    assert create_webtransport_url("https://localhost:8766", create_self_signed_certificate()) == (
+        "https://localhost:8766/"
+    )
+
+
+def test_bridge_proxy_serves_downstream_over_webtransport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+
     async def run() -> list[str]:
         upstream = WebSocketBridgeServer(host="127.0.0.1", port=_free_port())
         upstream.register_channel(Channel(1, "/CAM_FRONT/image_rect_compressed", "raw", "img", ""))
@@ -184,6 +216,8 @@ def test_bridge_proxy_serves_downstream_over_webtransport(tmp_path: Path) -> Non
                 messages = [json.loads(await session.recv()) for _ in range(2)]
             finally:
                 await session.close()
+            pinned_url = f"https://localhost:{listener.port}/#sha256={listener.certificate.sha256}"
+            assert pinned_url in output.getvalue().split()
             return [messages[0]["op"], messages[1]["channels"][0]["topic"]]
         finally:
             await bridge.stop()

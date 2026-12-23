@@ -23,7 +23,7 @@ from aiopquic.quic.events import (
 )
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from robo_ws_bridge import WebSocketBridgeClient, WebSocketBridgeEndpoint
 from robo_ws_bridge._webtransport_certificate import certificate_server_name
@@ -31,6 +31,7 @@ from robo_ws_bridge.server import Channel
 from robo_ws_bridge.webtransport import (
     RecordReader,
     WebTransportBridgeServer,
+    WebTransportCertificate,
     WebTransportClosed,
     WebTransportListener,
     WebTransportSession,
@@ -111,6 +112,43 @@ def test_create_self_signed_certificate_is_browser_pinnable() -> None:
     names = parsed.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert names.get_values_for_type(x509.DNSName) == ["robot.local"]
     assert names.get_values_for_type(x509.IPAddress) == [ipaddress.ip_address("10.0.0.7")]
+
+
+@pytest.mark.parametrize(
+    ("days", "is_self_signed", "key", "expected"),
+    [
+        (14, True, ec.generate_private_key(ec.SECP256R1()), True),
+        (15, True, ec.generate_private_key(ec.SECP256R1()), False),
+        (6, False, ec.generate_private_key(ec.SECP256R1()), False),
+        (14, True, ec.generate_private_key(ec.SECP384R1()), False),
+        (14, True, rsa.generate_private_key(public_exponent=65537, key_size=2048), False),
+    ],
+    ids=["short-lived", "long-lived", "ca-issued", "p384", "rsa"],
+)
+def test_certificate_needs_browser_pin(
+    days: int,
+    is_self_signed: bool,
+    key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey,
+    expected: bool,
+) -> None:
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "robot.local")])
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Example CA")])
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    parsed = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject if is_self_signed else issuer)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(start)
+        .not_valid_after(start + datetime.timedelta(days=days))
+        .sign(key, hashes.SHA256())
+    )
+    certificate = WebTransportCertificate(
+        certificate_pem=parsed.public_bytes(serialization.Encoding.PEM), private_key_pem=b""
+    )
+
+    assert certificate.needs_browser_pin is expected
 
 
 def test_load_certificate_round_trips_pem(tmp_path: Path) -> None:
