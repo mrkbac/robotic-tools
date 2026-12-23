@@ -3,7 +3,7 @@
 ## Context
 
 - `uv` workspace of Python libraries and CLIs for robotics data: MCAP, ROS messages, point clouds, video.
-- Workspace packages: `digitalis/`, `pymcap-cli/`, `small-mcap/`, `mcap-ros2-support-fast/`, `ros-parser/`, `pointcloud2/`, `pureini/`, `robo-ws-bridge/`.
+- Workspace packages: `pymcap-cli/`, `small-mcap/`, `mcap-ros2-support-fast/`, `ros-parser/`, `pointcloud2/`, `pureini/`, `robo-ws-bridge/`.
 - `mcap-web-inspector/` is the Bun-based web UI (deprecated in favor of Digitalis; maintenance only).
 - Pure Python only: no ROS runtime, hardware, or real-time assumptions.
 
