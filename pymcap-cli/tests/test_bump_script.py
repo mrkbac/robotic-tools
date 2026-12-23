@@ -59,11 +59,13 @@ def _create_internal_dependency_repo(tmp_path: Path) -> tuple[Path, Path]:
         "[tool.uv.workspace]\nmembers = [\n"
         '    "pureini",\n'
         '    "mcap-codec-support",\n'
+        '    "robo-ws-bridge",\n'
         '    "pymcap-cli",\n'
         "]\n"
         "\n[tool.uv.sources]\n"
         "pureini = { workspace = true }\n"
         "mcap-codec-support = { workspace = true }\n"
+        "robo-ws-bridge = { workspace = true }\n"
     )
     packages = {
         "pureini": (
@@ -74,11 +76,13 @@ def _create_internal_dependency_repo(tmp_path: Path) -> tuple[Path, Path]:
             "0.14.0",
             '\n[project.optional-dependencies]\npointcloud = ["pureini>=0.8.0"]\nvideo = []\n',
         ),
+        "robo-ws-bridge": ("0.13.0", ""),
         "pymcap-cli": (
             "0.26.0",
             "\n[project.optional-dependencies]\n"
             'pointcloud = ["mcap-codec-support[pointcloud]>=0.14.0"]\n'
-            'video = ["mcap-codec-support[video]"]\n',
+            'video = ["mcap-codec-support[video]"]\n'
+            'bridge = ["robo-ws-bridge>=0.13.0"]\n',
         ),
     }
     for package_name, (version, extra_metadata) in packages.items():
@@ -352,6 +356,32 @@ def test_bump_updates_video_codec_dependency_floor(tmp_path: Path) -> None:
     assert cli_pyproject["project"]["optional-dependencies"]["video"] == [
         "mcap-codec-support[video]>=0.15.0"
     ]
+    assert not _git_status(repo)
+
+
+def test_bump_updates_bridge_dependency_floor(tmp_path: Path) -> None:
+    repo, fake_bin = _create_internal_dependency_repo(tmp_path)
+
+    result = _run_bump(repo, fake_bin, answer="y\n")
+
+    assert result.returncode == 0, result.stderr
+    cli_pyproject = tomllib.loads((repo / "pymcap-cli" / "pyproject.toml").read_text())
+    assert cli_pyproject["project"]["optional-dependencies"]["bridge"] == ["robo-ws-bridge>=0.14.0"]
+    assert not _git_status(repo)
+
+
+def test_bump_updates_dependency_floor_for_prepared_bridge_release(tmp_path: Path) -> None:
+    repo, fake_bin = _create_internal_dependency_repo(tmp_path)
+    bridge_pyproject = repo / "robo-ws-bridge" / "pyproject.toml"
+    bridge_pyproject.write_text(bridge_pyproject.read_text().replace("0.13.0", "0.14.0"))
+    _git(repo, "commit", "-am", "prepare bridge release")
+
+    result = _run_bump(repo, fake_bin, answer="y\n")
+
+    assert result.returncode == 0, result.stderr
+    assert 'version = "0.14.0"' in bridge_pyproject.read_text()
+    cli_pyproject = tomllib.loads((repo / "pymcap-cli" / "pyproject.toml").read_text())
+    assert cli_pyproject["project"]["optional-dependencies"]["bridge"] == ["robo-ws-bridge>=0.14.0"]
     assert not _git_status(repo)
 
 

@@ -12,7 +12,11 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from robo_ws_bridge.webtransport import WebTransportListener, WebTransportSession
+    from robo_ws_bridge.webtransport import (
+        WebTransportCertificate,
+        WebTransportListener,
+        WebTransportSession,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +65,12 @@ def create_webtransport_options(
         keyfile=keyfile,
         certificate_dir=user_cache_path("pymcap-cli") if certfile is None else None,
     )
+
+
+def create_webtransport_url(origin: str, certificate: WebTransportCertificate) -> str:
+    """URL to paste into Digitalis, with the certificate hash when browsers need it."""
+    fragment = f"#sha256={certificate.sha256}" if certificate.needs_browser_pin else ""
+    return f"{origin}/{fragment}"
 
 
 def create_webtransport_listener(

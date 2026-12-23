@@ -6,11 +6,24 @@ User-facing notes for releases.
 
 ## Unreleased
 
+### pymcap-cli
+
+- `bridge proxy` prints a WebTransport URL that can be pasted straight into the
+  Digitalis web app. It carries the certificate's SHA-256 as `#sha256=...` when
+  browsers need it, which includes the default self-signed certificate. The
+  separate hash line is gone. With a CA-issued certificate, replace the printed
+  host with a name that the certificate covers.
+
 ### pureini
 
 - Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
   Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
   (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
+
+### robo-ws-bridge
+
+- Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
+  should be given the certificate's hash to accept it.
 
 ---
 

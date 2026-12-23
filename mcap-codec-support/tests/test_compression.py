@@ -8,6 +8,7 @@ from importlib import metadata
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from mcap_codec_support.pointcloud.compression import (
     CloudiniPointCloudCompressor,
     PointCloudCompressionResult,
@@ -137,6 +138,48 @@ def test_cloudini_compressor_preserves_array_fields():
     decoded, _ = PointcloudDecoder().decode(result.data)
 
     assert decoded == data
+
+
+@pytest.mark.parametrize("name", ["rgb", "rgba", "BGR", "bgra", "argb", "abgr"])
+@pytest.mark.parametrize("compression", ["none", "lz4", "zstd"])
+def test_cloudini_compressor_lossy_preserves_packed_colors(name: str, compression: str):
+    # Alpha 0xFF makes the float a NaN, whose payload bits still carry the color.
+    colors = [0x00380D08, 0x009168E6, 0xFF7B7083, 0xFFFFFFFF, 0x3F800001, 0x00000000]
+    data = b"".join(struct.pack("<fI", index * 0.5, color) for index, color in enumerate(colors))
+    cloud = SimpleNamespace(
+        fields=[PointField("x", 0, PointField.FLOAT32), PointField(name, 4, PointField.FLOAT32)],
+        width=len(colors),
+        height=1,
+        point_step=8,
+        row_step=len(data),
+        is_bigendian=False,
+        is_dense=True,
+        data=data,
+    )
+
+    result = CloudiniPointCloudCompressor(compression=compression).compress_result(cloud)
+    decoded, _ = PointcloudDecoder().decode(result.data)
+
+    assert [color for _, color in struct.iter_unpack("<fI", decoded)] == colors
+
+
+def test_cloudini_compressor_lossy_quantizes_color_component_arrays():
+    data = struct.pack("<fff", 0.1234, 0.5, 0.9876)
+    cloud = SimpleNamespace(
+        fields=[PointField("rgb", 0, PointField.FLOAT32, count=3)],
+        width=1,
+        height=1,
+        point_step=12,
+        row_step=12,
+        is_bigendian=False,
+        is_dense=True,
+        data=data,
+    )
+
+    result = CloudiniPointCloudCompressor(resolution=0.01).compress_result(cloud)
+    decoded, _ = PointcloudDecoder().decode(result.data)
+
+    assert struct.unpack("<fff", decoded) == pytest.approx((0.12, 0.5, 0.99))
 
 
 def test_cloudini_compressor_removes_organized_row_padding():
