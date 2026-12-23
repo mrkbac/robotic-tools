@@ -37,7 +37,7 @@ ros2 = ["mcap-ros2-support-fast"]
 video = [
     "av>=12.0.0",
     "mcap-ros2-support-fast",
-    "nvidia-nvjpeg==13.0.0.40 ; platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "nvidia-nvjpeg==13.3.3.94 ; platform_machine == 'aarch64' and sys_platform == 'linux'",
     "pillow>=10.0",
     "portable-ffmpeg>=0.3.0",
 ]
