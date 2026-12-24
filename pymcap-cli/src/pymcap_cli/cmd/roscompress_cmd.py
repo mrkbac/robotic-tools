@@ -201,9 +201,16 @@ class RoscompressOptions:
 
 
 def _create_batch_recipe(options: RoscompressOptions) -> str:
-    # Archives from pymcap-cli 0.37 and older have no Cloudini version. Leaving out the
-    # default keeps the outputs they list recognized.
-    return repr(options).replace(", cloudini_version=5", "")
+    # Archives from pymcap-cli 0.37 and older have no Cloudini version. Recording it only
+    # when it is not the default keeps the outputs they list recognized.
+    recipe = repr(options)
+    versions = (
+        options.defaults.cloudini_version,
+        *(config.cloudini_version for config in options.pointcloud_topic_settings.values()),
+    )
+    if any(version != 5 for version in versions):
+        recipe += f" cloudini_versions={versions}"
+    return recipe
 
 
 @dataclass(frozen=True, slots=True)

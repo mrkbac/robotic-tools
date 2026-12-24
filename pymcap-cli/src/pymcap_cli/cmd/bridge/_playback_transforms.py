@@ -321,6 +321,11 @@ def resolve_playback_transform_config(
             pointcloud_sort_field=pointcloud_sort_field,
         )
         _validate_common(config.jpeg_quality)
+        if cloudini_version is not None:
+            if not config.pointcloud:
+                raise ValueError("--cloudini-version requires --pointcloud enabled")
+            if config.pc_format != "cloudini":
+                raise ValueError("--cloudini-version requires --pc-format cloudini")
         if not 0 <= config.draco_compression_level <= 10:
             raise ValueError("--draco-compression-level must be in [0, 10]")
         if config.scale is not None and config.scale <= 0:

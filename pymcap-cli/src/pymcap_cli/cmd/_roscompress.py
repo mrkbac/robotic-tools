@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from pymcap_cli.cmd._pointcloud_cleanup import resolve_pointcloud_cleanup
@@ -48,11 +48,12 @@ class RoscompressConfig:
     pc_schema: PointCloudSchema = "auto"
     pc_encoding: PointCloudEncoding = "lossy"
     pc_compression: PointCloudCompression = "zstd"
-    cloudini_version: CloudiniVersion = 5
     draco_compression_level: int = 7
     pointcloud_drop_invalid: bool | None = None
     pointcloud_sort_field: str | None = None
     ffmpeg_args: tuple[str, ...] = ()
+    # Not in the repr, which roscompress --batch records: see _create_batch_recipe.
+    cloudini_version: CloudiniVersion = field(default=5, repr=False)
 
     def with_pointcloud_profile(self, profile: PointcloudTopicProfile) -> RoscompressConfig:
         if profile.mode == "default":

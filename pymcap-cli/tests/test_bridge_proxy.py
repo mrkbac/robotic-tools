@@ -261,7 +261,7 @@ def test_pointcloud_rule_drops_invalid_points_before_compression(
     )
     config = replace(
         _proxy_config(),
-        transform=replace(_proxy_config().transform, pointcloud=True),
+        transform=replace(_proxy_config().transform, pointcloud=True, cloudini_version=6),
     )
     transformer = create_transformer(
         config.transform,
@@ -313,6 +313,7 @@ def test_pointcloud_rule_drops_invalid_points_before_compression(
 
     assert result is not None
     assert result.payload["width"] == 2
+    assert bytes(result.payload["compressed_data"]).startswith(b"CLOUDINI_V06")
 
 
 def test_transform_worker_uses_transformer_worker_count(monkeypatch: pytest.MonkeyPatch) -> None:

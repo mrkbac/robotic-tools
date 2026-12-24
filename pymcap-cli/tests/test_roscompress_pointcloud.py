@@ -345,16 +345,17 @@ def test_roscompress_warns_when_a_pointcloud_profile_matches_nothing(
 
 
 def test_batch_recipe_matches_released_versions_until_v6_is_selected():
-    def recipe_digest(config: RoscompressConfig) -> str:
+    def recipe_digest(defaults: RoscompressConfig, topic: RoscompressConfig) -> str:
         options = RoscompressOptions(
-            defaults=config, pointcloud_topic_settings={"/lidar/points": config}
+            defaults=defaults, pointcloud_topic_settings={"/lidar/points": topic}
         )
         return hashlib.sha256(_create_batch_recipe(options).encode()).hexdigest()
 
     # Digest of repr(options) in pymcap-cli 0.37.0, which had no cloudini_version.
     released = "63ad7fc59d06731a519711607bc9712eab87a29296df88303a8a1710145af606"
-    assert recipe_digest(RoscompressConfig()) == released
-    assert recipe_digest(RoscompressConfig(cloudini_version=6)) != released
+    v5, v6 = RoscompressConfig(), RoscompressConfig(cloudini_version=6)
+    assert recipe_digest(v5, v5) == released
+    assert len({released, recipe_digest(v6, v6), recipe_digest(v5, v6), recipe_digest(v6, v5)}) == 4
 
 
 def _cloudini_versions(path: Path) -> dict[str, set[int]]:

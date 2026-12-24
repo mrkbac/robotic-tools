@@ -9,7 +9,7 @@ import struct
 import time
 from contextlib import contextmanager
 from threading import Event, Timer
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 import small_mcap.mcap_file as mcap_file_module
@@ -848,6 +848,14 @@ def test_transform_config_uses_standalone_defaults_and_rejects_wrong_mode() -> N
     assert compress == RoscompressConfig()
     v6 = resolve_playback_transform_config(preset="fast", **(common | {"cloudini_version": 6}))
     assert v6 == RoscompressConfig(cloudini_version=6)
+    for incompatible, match in (
+        ({"pc_format": "draco"}, "requires --pc-format cloudini"),
+        ({"pointcloud": False}, "requires --pointcloud enabled"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            resolve_playback_transform_config(
+                preset="compress", **(common | {"cloudini_version": 6} | incompatible)
+            )
     decompress = resolve_playback_transform_config(preset="decompress", **common)
     assert decompress == RosdecompressConfig()
 
@@ -1432,12 +1440,16 @@ def test_video_session_restart_starts_a_self_contained_segment(
     assert len(decoded) == len(inputs)
 
 
-def test_jit_pointcloud_compress_then_decompress_preserves_message(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cloudini_version", [5, 6])
+def test_jit_pointcloud_compress_then_decompress_preserves_message(
+    tmp_path: Path, cloudini_version: Literal[5, 6]
+) -> None:
     path = tmp_path / "pointcloud.mcap"
     _write_pointcloud_mcap(path)
     prepared = prepare_playback([str(path)], MessageFilterOptions.from_args())
     compress_plan = create_playback_transform_plan(
-        RoscompressConfig(image_format="none"), prepared.channels
+        RoscompressConfig(image_format="none", cloudini_version=cloudini_version),
+        prepared.channels,
     )
     assert compress_plan is not None
     compressed_sink = _TransformedCollectingSink()
@@ -1454,6 +1466,8 @@ def test_jit_pointcloud_compress_then_decompress_preserves_message(tmp_path: Pat
 
     assert len(compressed_sink.messages) == 1
     assert "CompressedPointCloud" in compressed_sink.channels[0].schema_name
+    magic = f"CLOUDINI_V{cloudini_version:02}".encode()
+    assert magic in bytes(compressed_sink.messages[0][2])
     decompress_plan = create_playback_transform_plan(
         RosdecompressConfig(video=False), compressed_sink.channels
     )
