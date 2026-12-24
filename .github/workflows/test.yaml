@@ -267,17 +267,21 @@ jobs:
         if: matrix.platform.target == 'linux-x86_64'
         shell: bash
         run: |
+          uv build --package small-mcap --wheel --out-dir dist/integration
           uv build --package mcap-codec-support --wheel --out-dir dist/integration
           uv build --package pymcap-cli --wheel --out-dir dist/integration
           pureini_wheel=$(find dist/pureini -name 'pureini-*.whl' -print -quit)
+          small_mcap_wheel=$(find dist/integration -name 'small_mcap-*.whl' -print -quit)
           codec_wheel=$(find dist/integration -name 'mcap_codec_support-*.whl' -print -quit)
           cli_wheel=$(find dist/integration -name 'pymcap_cli-*.whl' -print -quit)
           test -n "$pureini_wheel"
+          test -n "$small_mcap_wheel"
           test -n "$codec_wheel"
           test -n "$cli_wheel"
           uv run --isolated --no-project \
             --python 3.14 \
             --with "$pureini_wheel" \
+            --with "$small_mcap_wheel" \
             --with "${codec_wheel}[pointcloud]" \
             --with "${cli_wheel}[pointcloud]" \
             --with numpy \
