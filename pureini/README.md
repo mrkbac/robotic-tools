@@ -4,8 +4,9 @@ CloudINI-compatible point-cloud compression for Python, implemented as a
 Rust/PyO3 extension.
 
 - Reads CloudINI V2 to V6 payloads.
-- Writes the V5 format by default, with V2-V4 output available through
-  `EncodingInfo.version`.
+- Writes the V5 format by default, with V2-V4 and V6 output available through
+  `EncodingInfo.version`. V6 files are smaller, but need a reader that knows V6:
+  a pureini after 0.10, or the C++ library from 1.4 on.
 - Supports no second-stage compression, LZ4, and Zstandard.
 - Has no Python runtime dependencies and does not require NumPy, Numba, or
   LLVM.

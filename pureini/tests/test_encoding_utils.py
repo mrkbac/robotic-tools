@@ -166,14 +166,15 @@ class TestVarintRoundtrip:
             with pytest.raises(RuntimeError, match="cannot represent"):
                 encoder.encode(raw)
 
-    def test_lossy_adaptive_delta_rejects_int64_minimum_at_chunk_start(self):
+    @pytest.mark.parametrize("version", [5, 6])
+    def test_lossy_adaptive_delta_rejects_int64_minimum_at_chunk_start(self, version: int):
         n = 32769
         info = pureini.EncodingInfo(
             fields=[pureini.PointField("t", 0, pureini.FieldType.INT64)],
             width=n,
             height=1,
             point_step=8,
-            version=5,
+            version=version,
             encoding_opt=pureini.EncodingOptions.LOSSY,
             compression_opt=pureini.CompressionOption.NONE,
         )
@@ -181,6 +182,29 @@ class TestVarintRoundtrip:
         raw = struct.pack(f"<{n}q", *range(32768), -(1 << 63))
         with pytest.raises(RuntimeError, match="cannot represent"):
             pureini.PointcloudEncoder(info).encode(raw)
+
+    def test_v6_keeps_palette_when_delta_cannot_represent_int64_minimum(self):
+        # The deltas compress better than the palette here, but the first one is -2**63.
+        order = [0, 7, 2, 15, 6, 1, 9, 4, 12, 3, 11, 5, 14, 8, 13, 10]
+        values = [-(1 << 63) + step for step in order] * 256
+        info = pureini.EncodingInfo(
+            fields=[
+                *(
+                    pureini.PointField(name, 4 * axis, pureini.FieldType.FLOAT32, 0.001)
+                    for axis, name in enumerate("xyz")
+                ),
+                pureini.PointField("t", 12, pureini.FieldType.INT64),
+            ],
+            width=len(values),
+            height=1,
+            point_step=20,
+            version=6,
+            encoding_opt=pureini.EncodingOptions.LOSSY,
+            compression_opt=pureini.CompressionOption.ZSTD,
+        )
+        raw = b"".join(struct.pack("<3fq", 0.0, 0.0, 0.0, value) for value in values)
+        decoded, _ = pureini.PointcloudDecoder().decode(pureini.PointcloudEncoder(info).encode(raw))
+        assert decoded == raw
 
     def test_single_byte_values(self):
         # Small values should encode to few bytes

@@ -6,7 +6,15 @@ import math
 import struct
 
 import pytest
-from pureini import PointcloudDecoder, PointcloudEncoder
+from pureini import (
+    CompressionOption,
+    EncodingInfo,
+    EncodingOptions,
+    FieldType,
+    PointcloudDecoder,
+    PointcloudEncoder,
+    PointField,
+)
 
 _CPP_ZSTD_FIXTURES = {
     3: (
@@ -312,6 +320,90 @@ def test_decode_cpp_reference_v6_fixture(fixture: str, digest: str):
     assert info.version == 6
     assert len(decoded) == info.width * info.point_step
     assert hashlib.sha256(decoded).hexdigest() == digest
+
+
+@pytest.mark.parametrize("fixture", [f for f, _ in _CPP_V6_FIXTURES.values()], ids=_CPP_V6_FIXTURES)
+def test_encode_matches_cpp_reference_v6_fixture(fixture: str):
+    reference = base64.b64decode(fixture)
+    # Decoded points quantize to the values that they were decoded from.
+    source, info = PointcloudDecoder().decode(reference)
+
+    assert PointcloudEncoder(info).encode(source) == reference
+
+
+def _v6_info(
+    *fields: PointField,
+    width: int,
+    height: int = 1,
+    compression: CompressionOption = CompressionOption.NONE,
+) -> EncodingInfo:
+    xyz = [PointField(name, index * 4, FieldType.FLOAT32, 0.5) for index, name in enumerate("xyz")]
+    return EncodingInfo(
+        fields=[*xyz, *fields],
+        width=width,
+        height=height,
+        point_step=12 + sum(4 for _ in fields),
+        encoding_opt=EncodingOptions.LOSSY,
+        compression_opt=compression,
+        version=6,
+    )
+
+
+def test_encode_v6_organized_cloud_predicts_from_the_row_above():
+    width, height = 16, 8
+    row = [(1 + index * 37 % 50, index * 11 % 23, index * 29 % 31) for index in range(width)]
+    source = b"".join(struct.pack("<3f", *point) for point in row * height)
+
+    encoded = PointcloudEncoder(_v6_info(width=width, height=height)).encode(source)
+
+    chunk = encoded[encoded.index(b"\0") + 5 :]
+    assert tuple(chunk[:4]) == (1, _LAG, width, 0)
+    assert PointcloudDecoder().decode(encoded)[0] == source
+
+
+@pytest.mark.parametrize("compression", list(CompressionOption))
+@pytest.mark.parametrize("value", [1.0, 5e6, 1e30, math.inf, math.nan])
+def test_encode_v6_round_trips_every_float_range(compression: CompressionOption, value: float):
+    width = 300
+    intensity = PointField("intensity", 12, FieldType.FLOAT32, 0.5)
+    points = [(index * 0.5, value, -index, value) for index in range(width)]
+    source = b"".join(struct.pack("<4f", *point) for point in points)
+    info = _v6_info(intensity, width=width, compression=compression)
+
+    decoded, _ = PointcloudDecoder().decode(PointcloudEncoder(info).encode(source))
+
+    # All values are multiples of the resolution.
+    assert list(struct.unpack(f"<{4 * width}f", decoded)) == pytest.approx(
+        struct.unpack(f"<{4 * width}f", source), rel=0, abs=0, nan_ok=True
+    )
+
+
+def test_encode_v6_without_lossy_xyz_uses_v5_layout():
+    fields = [PointField("ring", 0, FieldType.UINT16, None)]
+    source = struct.pack("<100H", *range(100))
+
+    def encode(version: int) -> bytes:
+        info = EncodingInfo(
+            fields=fields,
+            width=100,
+            height=1,
+            point_step=2,
+            encoding_opt=EncodingOptions.LOSSY,
+            compression_opt=CompressionOption.NONE,
+            version=version,
+        )
+        return PointcloudEncoder(info).encode(source)
+
+    v5, v6 = encode(5), encode(6)
+
+    assert v6[v6.index(b"\0") :] == v5[v5.index(b"\0") :]
+    assert PointcloudDecoder().decode(v6)[0] == source
+
+
+def test_encode_v6_empty_cloud():
+    encoded = PointcloudEncoder(_v6_info(width=0)).encode(b"")
+
+    assert PointcloudDecoder().decode(encoded)[0] == b""
 
 
 _PREVIOUS, _LAG, _MEDIAN, _SECOND_ORDER = range(4)
