@@ -414,7 +414,12 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
                 field.committed_mode,
                 Some(AdaptiveMode::DeltaVarint | AdaptiveMode::DeltaRle)
             ) && matches!(field.field_type, FieldType::Int64 | FieldType::Uint64)
-                && has_unrepresentable_delta(chunk_data, point_step, field.offset, field.field_type)
+                && chunk_has_unrepresentable_delta(
+                    chunk_data,
+                    point_step,
+                    field.offset,
+                    field.field_type,
+                )
             {
                 return Err(unrepresentable_delta_error(&field.name));
             }
@@ -951,7 +956,10 @@ fn select_compressed_mode(
     value_size: usize,
     compressor: &mut ChunkCompressor,
 ) -> Result<AdaptiveMode> {
-    if mode == AdaptiveMode::DeltaVarint || compressor.option == CompressionOption::None {
+    if mode == AdaptiveMode::DeltaVarint
+        || compressor.option == CompressionOption::None
+        || has_unrepresentable_delta(values.iter().copied())
+    {
         return Ok(mode);
     }
     let mut section = Vec::new();
@@ -1872,25 +1880,31 @@ fn validate_integer_varint_deltas(
             continue;
         }
         let offset = field.offset as usize;
-        if cloud_data
-            .chunks(chunk_size)
-            .any(|chunk| has_unrepresentable_delta(chunk, point_step, offset, field.field_type))
-        {
+        if cloud_data.chunks(chunk_size).any(|chunk| {
+            chunk_has_unrepresentable_delta(chunk, point_step, offset, field.field_type)
+        }) {
             return Err(unrepresentable_delta_error(&field.name));
         }
     }
     Ok(())
 }
 
-fn has_unrepresentable_delta(
+fn chunk_has_unrepresentable_delta(
     chunk_data: &[u8],
     point_step: usize,
     offset: usize,
     field_type: FieldType,
 ) -> bool {
+    has_unrepresentable_delta(
+        chunk_data
+            .chunks_exact(point_step)
+            .map(|point| read_integer(&point[offset..offset + 8], field_type)),
+    )
+}
+
+fn has_unrepresentable_delta(values: impl IntoIterator<Item = i64>) -> bool {
     let mut previous = 0_i64;
-    chunk_data.chunks_exact(point_step).any(|point| {
-        let value = read_integer(&point[offset..offset + 8], field_type);
+    values.into_iter().any(|value| {
         let delta = value.wrapping_sub(previous);
         previous = value;
         delta == i64::MIN
