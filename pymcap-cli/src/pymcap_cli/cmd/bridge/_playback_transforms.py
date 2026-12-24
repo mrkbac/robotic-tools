@@ -26,6 +26,7 @@ from pymcap_cli.cmd._roscompress import (
 )
 from pymcap_cli.cmd._roscompress_topic_options import (
     BackendName,
+    CloudiniVersion,
     PointCloudCompression,
     PointCloudEncoding,
     PointCloudFormat,
@@ -155,6 +156,14 @@ OptionalPointCloudCompressionOption = Annotated[
     PointCloudCompression | None,
     Parameter(name=["--pc-compression"], group=POINTCLOUD_GROUP, help="Preset default: zstd."),
 ]
+OptionalCloudiniVersionOption = Annotated[
+    CloudiniVersion | None,
+    Parameter(
+        name=["--cloudini-version"],
+        group=POINTCLOUD_GROUP,
+        help="Cloudini format version; 6 makes lossy clouds smaller. Preset default: 5.",
+    ),
+]
 OptionalDracoCompressionLevelOption = Annotated[
     int | None,
     Parameter(
@@ -245,6 +254,7 @@ def resolve_playback_transform_config(
     pc_schema: PointCloudSchema | None,
     pc_encoding: PointCloudEncoding | None,
     pc_compression: PointCloudCompression | None,
+    cloudini_version: CloudiniVersion | None,
     draco_compression_level: int | None,
     pointcloud_drop_invalid: bool | None,
     pointcloud_sort_field: str | None,
@@ -261,6 +271,7 @@ def resolve_playback_transform_config(
         "--pc-schema": pc_schema,
         "--pc-encoding": pc_encoding,
         "--pc-compression": pc_compression,
+        "--cloudini-version": cloudini_version,
         "--draco-compression-level": draco_compression_level,
         "--pointcloud-drop-invalid": pointcloud_drop_invalid,
         "--pointcloud-sort-field": pointcloud_sort_field,
@@ -302,6 +313,7 @@ def resolve_playback_transform_config(
             pc_schema=pc_schema or "auto",
             pc_encoding=pc_encoding or "lossy",
             pc_compression=pc_compression or "zstd",
+            cloudini_version=cloudini_version or 5,
             draco_compression_level=(
                 7 if draco_compression_level is None else draco_compression_level
             ),
@@ -309,6 +321,11 @@ def resolve_playback_transform_config(
             pointcloud_sort_field=pointcloud_sort_field,
         )
         _validate_common(config.jpeg_quality)
+        if cloudini_version is not None:
+            if not config.pointcloud:
+                raise ValueError("--cloudini-version requires --pointcloud enabled")
+            if config.pc_format != "cloudini":
+                raise ValueError("--cloudini-version requires --pc-format cloudini")
         if not 0 <= config.draco_compression_level <= 10:
             raise ValueError("--draco-compression-level must be in [0, 10]")
         if config.scale is not None and config.scale <= 0:

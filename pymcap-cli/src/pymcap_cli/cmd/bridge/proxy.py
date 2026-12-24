@@ -26,6 +26,7 @@ from pymcap_cli.cmd._cli_options import (
     POINTCLOUD_GROUP,
     BackendOption,
     BridgeTarget,
+    CloudiniVersionOption,
     CodecOption,
     DracoCompressionLevelOption,
     EncoderOption,
@@ -577,6 +578,10 @@ def proxy(
         PointCloudCompressionOption,
         Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
     ] = "zstd",
+    cloudini_version: Annotated[
+        CloudiniVersionOption,
+        Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
+    ] = 5,
     resolution: Annotated[
         ResolutionOption, Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT])
     ] = 0.01,
@@ -661,6 +666,7 @@ def proxy(
             pc_schema=pc_schema,
             pc_encoding=pc_encoding,
             pc_compression=pc_compression,
+            cloudini_version=cloudini_version,
             resolution=resolution,
             draco_compression_level=draco_compression_level,
             pointcloud_drop_invalid=pointcloud_drop_invalid,

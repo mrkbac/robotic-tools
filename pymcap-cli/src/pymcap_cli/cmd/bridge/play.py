@@ -31,6 +31,7 @@ from pymcap_cli.cmd.bridge._playback import (
     run_playback,
 )
 from pymcap_cli.cmd.bridge._playback_transforms import (
+    OptionalCloudiniVersionOption,
     OptionalDracoCompressionLevelOption,
     OptionalEncoderOption,
     OptionalImageFormatOption,
@@ -223,6 +224,7 @@ def play(
     pc_schema: OptionalPointCloudSchemaOption = None,
     pc_encoding: OptionalPointCloudEncodingOption = None,
     pc_compression: OptionalPointCloudCompressionOption = None,
+    cloudini_version: OptionalCloudiniVersionOption = None,
     draco_compression_level: OptionalDracoCompressionLevelOption = None,
     pointcloud_drop_invalid: OptionalPointCloudDropInvalidOption = None,
     pointcloud_sort_field: OptionalPointCloudSortFieldOption = None,
@@ -275,6 +277,7 @@ def play(
             pc_schema=pc_schema,
             pc_encoding=pc_encoding,
             pc_compression=pc_compression,
+            cloudini_version=cloudini_version,
             draco_compression_level=draco_compression_level,
             pointcloud_drop_invalid=pointcloud_drop_invalid,
             pointcloud_sort_field=pointcloud_sort_field,

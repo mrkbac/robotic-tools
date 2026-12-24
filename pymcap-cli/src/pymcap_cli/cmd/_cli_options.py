@@ -121,6 +121,8 @@ IMAGE_POINTCLOUD_MODE_CONSTRAINT = constraint_group(
     requires_value("--pc-schema", "--pointcloud", True, hint="--pointcloud enabled"),
     requires_value("--pc-encoding", "--pointcloud", True, hint="--pointcloud enabled"),
     requires_value("--pc-compression", "--pointcloud", True, hint="--pointcloud enabled"),
+    requires_value("--cloudini-version", "--pointcloud", True, hint="--pointcloud enabled"),
+    requires_value("--cloudini-version", "--pc-format", "cloudini", hint="--pc-format cloudini"),
     requires_value("--draco-compression-level", "--pointcloud", True, hint="--pointcloud enabled"),
     requires_value("--draco-compression-level", "--pc-format", "draco", hint="--pc-format draco"),
 )
@@ -740,6 +742,18 @@ PointCloudCompressionOption = Annotated[
     Literal["zstd", "lz4", "none"],
     Parameter(name=["--pc-compression"], group=POINTCLOUD_GROUP),
 ]
+CloudiniVersionOption = Annotated[
+    Literal[5, 6],
+    Parameter(
+        name=["--cloudini-version"],
+        group=POINTCLOUD_GROUP,
+        help=(
+            "Cloudini format version to write. 6 makes lossy clouds smaller, but older "
+            "readers reject it: it needs pymcap-cli 0.37, pureini 0.11, or the C++ "
+            "Cloudini library 1.4 or newer."
+        ),
+    ),
+]
 DracoCompressionLevelOption = Annotated[
     int,
     Parameter(
@@ -780,7 +794,8 @@ PointCloudTopicOptionsOption = Annotated[
             "topic name selects just that topic. Use mode=keep by itself to copy "
             "matching topics unchanged, or mode=default to reset a prior profile. "
             "Keys: mode, resolution, pc-format, "
-            "pc-schema, pc-encoding, pc-compression, draco-compression-level."
+            "pc-schema, pc-encoding, pc-compression, cloudini-version, "
+            "draco-compression-level."
         ),
     ),
 ]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from pymcap_cli.cmd._pointcloud_cleanup import resolve_pointcloud_cleanup
@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from pymcap_cli.cmd._pointcloud_cleanup import PointcloudCleanupConfig
     from pymcap_cli.cmd._roscompress_topic_options import (
         BackendName,
+        CloudiniVersion,
         PointCloudCompression,
         PointCloudEncoding,
         PointCloudFormat,
@@ -51,6 +52,8 @@ class RoscompressConfig:
     pointcloud_drop_invalid: bool | None = None
     pointcloud_sort_field: str | None = None
     ffmpeg_args: tuple[str, ...] = ()
+    # Not in the repr, which roscompress --batch records: see _create_batch_recipe.
+    cloudini_version: CloudiniVersion = field(default=5, repr=False)
 
     def with_pointcloud_profile(self, profile: PointcloudTopicProfile) -> RoscompressConfig:
         if profile.mode == "default":
@@ -64,6 +67,7 @@ class RoscompressConfig:
             pc_schema=_inherit(self.pc_schema, profile.pc_schema),
             pc_encoding=_inherit(self.pc_encoding, profile.pc_encoding),
             pc_compression=_inherit(self.pc_compression, profile.pc_compression),
+            cloudini_version=_inherit(self.cloudini_version, profile.cloudini_version),
             draco_compression_level=_inherit(
                 self.draco_compression_level,
                 profile.draco_compression_level,
@@ -188,6 +192,7 @@ def create_pointcloud_compress_processor(
         pc_schema=config.pc_schema,
         pc_encoding=config.pc_encoding,
         pc_compression=config.pc_compression,
+        cloudini_version=config.cloudini_version,
         resolution=config.resolution,
         draco_compression_level=config.draco_compression_level,
         drop_invalid=cleanup.drop_invalid if use_fused_cleanup else False,

@@ -28,6 +28,7 @@ from pymcap_cli.cmd._cli_options import (
     BatchCompatibleOutputPathOption,
     BatchModeOption,
     BatchOutputDirectoryOption,
+    CloudiniVersionOption,
     CodecOption,
     CompressionWorkersOption,
     ContinueOnErrorOption,
@@ -199,6 +200,19 @@ class RoscompressOptions:
     video_decode_workers: int | None = None
 
 
+def _create_batch_recipe(options: RoscompressOptions) -> str:
+    # Archives from pymcap-cli 0.37 and older have no Cloudini version. Recording it only
+    # when it is not the default keeps the outputs they list recognized.
+    recipe = repr(options)
+    versions = (
+        options.defaults.cloudini_version,
+        *(config.cloudini_version for config in options.pointcloud_topic_settings.values()),
+    )
+    if any(version != 5 for version in versions):
+        recipe += f" cloudini_versions={versions}"
+    return recipe
+
+
 @dataclass(frozen=True, slots=True)
 class RoscompressResult:
     """Processing statistics and all images intentionally rejected before encoding."""
@@ -339,6 +353,10 @@ def roscompress(
         PointCloudCompressionOption,
         Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
     ] = "zstd",
+    cloudini_version: Annotated[
+        CloudiniVersionOption,
+        Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
+    ] = 5,
     draco_compression_level: Annotated[
         DracoCompressionLevelOption,
         Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
@@ -412,6 +430,9 @@ def roscompress(
         Cloudini point cloud encoding mode (lossy, lossless, none). Default: lossy.
     pc_compression
         Cloudini point cloud second-stage compression (zstd, lz4, none). Default: zstd.
+    cloudini_version
+        Cloudini format version to write (5 or 6). 6 makes lossy clouds smaller, but
+        older readers reject it. Default: 5.
     draco_compression_level
         Draco compression level (0-10). Default: 7.
     image_format
@@ -488,6 +509,7 @@ def roscompress(
             pc_schema=pc_schema,
             pc_encoding=pc_encoding,
             pc_compression=pc_compression,
+            cloudini_version=cloudini_version,
             draco_compression_level=draco_compression_level,
             pointcloud_drop_invalid=pointcloud_drop_invalid,
             pointcloud_sort_field=pointcloud_sort_field,
@@ -533,7 +555,7 @@ def roscompress(
                 input_dir,
                 output_dir,
                 run_one,
-                recipe=repr(options),
+                recipe=_create_batch_recipe(options),
                 continue_on_error=continue_on_error,
                 force=force,
                 preserved_topic_patterns=() if has_time_filter else options.topics,
@@ -744,13 +766,14 @@ def compress(
                 continue
             logger.info(
                 "Point cloud topics matching %s: %s (schema=%s, resolution=%g, encoding=%s, "
-                "compression=%s, draco-level=%d)",
+                "compression=%s, cloudini-version=%d, draco-level=%d)",
                 pattern,
                 settings.pc_format,
                 settings.pc_schema,
                 settings.resolution,
                 settings.pc_encoding,
                 settings.pc_compression,
+                settings.cloudini_version,
                 settings.draco_compression_level,
             )
     else:

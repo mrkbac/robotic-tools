@@ -7,7 +7,7 @@ point clouds, and telemetry, plus a topic to drop.
 from __future__ import annotations
 
 import io
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pymcap_cli.core.processors.pointcloud_compress as pointcloud_compress
@@ -154,6 +154,7 @@ def test_process_compress_video_and_pointcloud_with_drop(
         drop_invalid: bool,
         sort_field: str | None,
         workers: int,
+        cloudini_version: Literal[5, 6],
     ) -> pointcloud_compress.PointcloudCompressProcessor:
         worker_counts.append(workers)
         return real_processor(
@@ -161,6 +162,7 @@ def test_process_compress_video_and_pointcloud_with_drop(
             drop_invalid=drop_invalid,
             sort_field=sort_field,
             workers=workers,
+            cloudini_version=cloudini_version,
         )
 
     monkeypatch.setattr(

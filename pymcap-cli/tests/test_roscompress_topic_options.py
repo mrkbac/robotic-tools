@@ -37,7 +37,7 @@ def test_pointcloud_topic_options_override_selected_values_and_inherit_defaults(
     resolved = _resolve_pointcloud_topic_options(
         _pointcloud_profiles(
             "/sensors/lidar_top/points:resolution=0.02,pc-compression=lz4",
-            "/sensors/lidar_top/points:pc-encoding=lossless",
+            "/sensors/lidar_top/points:pc-encoding=lossless,cloudini-version=6",
         ),
         defaults,
     )
@@ -47,6 +47,7 @@ def test_pointcloud_topic_options_override_selected_values_and_inherit_defaults(
             defaults,
             pc_encoding="lossless",
             pc_compression="lz4",
+            cloudini_version=6,
             resolution=0.02,
         )
     }
@@ -190,6 +191,11 @@ def test_ffmpeg_args_reject_unbalanced_shell_quoting() -> None:
             "unknown point-cloud topic option 'unknown'",
         ),
         ("pointcloud", "/sensors/lidar_top/points:resolution=0", "must be positive"),
+        (
+            "pointcloud",
+            "/sensors/lidar_top/points:cloudini-version=4",
+            "cloudini-version must be one of: 5, 6",
+        ),
         ("video", "/camera/front/image:quality=52", "between 0 and 51"),
         ("video", "/camera/front/image:scale=0", "must be positive"),
         ("video", "quality=24", "PATTERN:key=value"),

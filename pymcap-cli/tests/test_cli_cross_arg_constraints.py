@@ -54,6 +54,10 @@ from pymcap_cli.cli import app
             ["roscompress", "x.mcap", "o.mcap", "--no-pointcloud", "--resolution", "0.05"],
             "--resolution requires --pointcloud enabled",
         ),
+        (
+            ["roscompress", "x.mcap", "o.mcap", "--pc-format", "draco", "--cloudini-version", "6"],
+            "--cloudini-version requires --pc-format cloudini",
+        ),
         (["roscompress", "x.mcap", "o.mcap", "--jpeg-quality", "200"], "Must be <= 100"),
         (
             ["rosdecompress", "x.mcap", "o.mcap", "--no-video", "--jpeg-quality", "50"],

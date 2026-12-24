@@ -19,6 +19,7 @@ from pymcap_cli.cmd._cli_options import (
     AlwaysDecodeChunkOption,
     AttachmentsModeOption,
     ChunkSizeOption,
+    CloudiniVersionOption,
     CompressionLevelOption,
     CompressionOption,
     CompressionWorkersOption,
@@ -353,6 +354,7 @@ def process(
             help="Cloudini lossy point-cloud resolution (m).",
         ),
     ] = 0.01,
+    cloudini_version: CloudiniVersionOption = 5,
     pointcloud_drop_invalid: PointCloudDropInvalidOption = None,
     pointcloud_sort_field: PointCloudSortFieldOption = None,
     # ----- Rechunking -----
@@ -800,6 +802,7 @@ def process(
                 extras.append(
                     PointcloudCompressProcessor(
                         resolution=pc_resolution,
+                        cloudini_version=cloudini_version,
                         drop_invalid=pointcloud_cleanup.drop_invalid,
                         sort_field=pointcloud_cleanup.sort_field,
                         workers=pointcloud_worker_count(),

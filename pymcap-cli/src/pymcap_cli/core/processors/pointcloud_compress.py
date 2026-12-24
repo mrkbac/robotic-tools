@@ -49,6 +49,7 @@ def _make_compressor(
     draco_compression_level: int,
     drop_invalid: bool,
     sort_field: str | None,
+    cloudini_version: int,
 ) -> PointCloudCompressorProtocol:
     """Build the point-cloud compressor. Mirrors roscompress's factory.
 
@@ -69,6 +70,7 @@ def _make_compressor(
         resolution=resolution,
         drop_invalid=drop_invalid,
         sort_field=sort_field,
+        version=cloudini_version,
     )
 
 
@@ -86,6 +88,7 @@ class PointcloudCompressProcessor(MessageTransformProcessor):
         draco_compression_level: int = 7,
         drop_invalid: bool = False,
         sort_field: str | None = None,
+        cloudini_version: Literal[5, 6] = 5,
         workers: int = 0,
         topics: TopicSelection = ALL_TOPICS,
     ) -> None:
@@ -99,6 +102,7 @@ class PointcloudCompressProcessor(MessageTransformProcessor):
             draco_compression_level,
             drop_invalid,
             sort_field,
+            cloudini_version,
         )
         # The native compressor is not thread-safe, so with workers > 0 each
         # worker thread keeps its own (via thread-local). Build one eagerly on

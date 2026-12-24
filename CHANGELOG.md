@@ -4,6 +4,22 @@ User-facing notes for releases.
 
 ---
 
+## Unreleased
+
+### pymcap-cli
+
+- Added `--cloudini-version` to `roscompress`, `process`, `bridge proxy`,
+  `bridge play`, and `bridge serve`, and `cloudini-version` to
+  `--pointcloud-topic-options`. `6` writes the newer Cloudini format, which made
+  lossy clouds 8 to 38% smaller with zstd on our lidar test clouds, while
+  encoding took up to 20% longer. Lossless clouds do not get smaller. The default
+  stays `5`, because readers older than pymcap-cli 0.37, pureini 0.11, or the C++
+  Cloudini library 1.4 reject V6.
+
+### mcap-codec-support
+
+- `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.
+
 ## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 
 Headline: the live bridge can run over WebTransport, lossy point-cloud compression
