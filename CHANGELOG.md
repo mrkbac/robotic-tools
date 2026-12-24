@@ -58,7 +58,7 @@ User-facing notes for releases.
 - Binary headers decode for point clouds whose width has a low byte of 10, such as 10
   or 266 points.
 - Encoding accepts 64-bit integer fields whose difference is only out of range across
-  a chunk boundary.
+  a chunk boundary, and extreme values in lossy streams that store raw integers.
 
 ### pointcloud2
 

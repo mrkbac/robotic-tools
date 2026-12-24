@@ -1209,8 +1209,8 @@ def _load_missing_definitions(
     """Complete a summary written without repeated channels or schemas.
 
     Reads the data section only until every channel in ``chunk_indexes`` is defined, which is
-    normally within the first chunk that uses it. As in a sequential read, a message that
-    precedes its channel definition is an error.
+    normally within the first chunk that uses it. A message whose channel is defined neither
+    in the summary nor before it in the data section is an error, as in a sequential read.
     """
     channel_ids = _indexed_channel_ids(chunk_indexes) or set(summary.channels)
     if _has_definitions(summary, channel_ids):

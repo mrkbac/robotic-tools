@@ -35,6 +35,7 @@ enum AdaptiveMode {
 
 #[derive(Clone)]
 struct AdaptiveField {
+    name: String,
     offset: usize,
     field_type: FieldType,
     size: usize,
@@ -304,10 +305,10 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
     }
 
     let mut output = header.to_vec();
-    validate_integer_varint_deltas(info, cloud_data, point_step)?;
     let mut compressor = ChunkCompressor::new(info.compression_opt)?;
 
     if !uses_v5_codec(info) {
+        validate_integer_varint_deltas(info, cloud_data, point_step)?;
         let mut encoders = build_encoders(&info.fields, info.encoding_opt, info.version);
         let chunk_limit = if info.version >= 3 {
             POINTS_PER_CHUNK
@@ -386,6 +387,14 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
             append_regular_chunk(&mut regular_encoders, chunk_data, point_step, &mut stage);
         }
         for field in &adaptive_fields {
+            if matches!(
+                field.committed_mode,
+                Some(AdaptiveMode::DeltaVarint | AdaptiveMode::DeltaRle)
+            ) && matches!(field.field_type, FieldType::Int64 | FieldType::Uint64)
+                && has_unrepresentable_delta(chunk_data, point_step, field.offset, field.field_type)
+            {
+                return Err(unrepresentable_delta_error(&field.name));
+            }
             append_streaming_adaptive_section(field, chunk_data, point_step, &mut stage)?;
         }
 
@@ -673,6 +682,7 @@ fn adaptive_fields(info: &EncodingInfo) -> Vec<AdaptiveField> {
         .iter()
         .filter(|field| is_adaptive_integer(field.field_type))
         .map(|field| AdaptiveField {
+            name: field.name.clone(),
             offset: field.offset as usize,
             field_type: field.field_type,
             size: field.field_type.size_of(),
@@ -1687,30 +1697,43 @@ fn validate_integer_varint_deltas(
     if info.encoding_opt == EncodingOptions::None {
         return Ok(());
     }
-    let resets_per_chunk = info.version >= 3;
+    let chunk_size = if info.version >= 3 {
+        POINTS_PER_CHUNK * point_step
+    } else {
+        cloud_data.len().max(1)
+    };
     for field in &info.fields {
         if !matches!(field.field_type, FieldType::Int64 | FieldType::Uint64) {
             continue;
         }
-        let mut previous = 0_i64;
-        for (index, point) in cloud_data.chunks_exact(point_step).enumerate() {
-            if resets_per_chunk && index.is_multiple_of(POINTS_PER_CHUNK) {
-                previous = 0;
-            }
-            let value = read_integer(
-                &point[field.offset as usize..field.offset as usize + 8],
-                field.field_type,
-            );
-            if value.wrapping_sub(previous) == i64::MIN {
-                return Err(format!(
-                    "Field '{}' contains an integer delta that CloudINI varint cannot represent",
-                    field.name
-                ));
-            }
-            previous = value;
+        let offset = field.offset as usize;
+        if cloud_data
+            .chunks(chunk_size)
+            .any(|chunk| has_unrepresentable_delta(chunk, point_step, offset, field.field_type))
+        {
+            return Err(unrepresentable_delta_error(&field.name));
         }
     }
     Ok(())
+}
+
+fn has_unrepresentable_delta(
+    chunk_data: &[u8],
+    point_step: usize,
+    offset: usize,
+    field_type: FieldType,
+) -> bool {
+    let mut previous = 0_i64;
+    chunk_data.chunks_exact(point_step).any(|point| {
+        let value = read_integer(&point[offset..offset + 8], field_type);
+        let delta = value.wrapping_sub(previous);
+        previous = value;
+        delta == i64::MIN
+    })
+}
+
+fn unrepresentable_delta_error(field_name: &str) -> String {
+    format!("Field '{field_name}' contains an integer delta that CloudINI varint cannot represent")
 }
 
 fn split_yaml_entry(line: &str) -> Result<(&str, &str)> {

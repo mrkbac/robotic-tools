@@ -144,6 +144,44 @@ class TestVarintRoundtrip:
         with pytest.raises(RuntimeError, match="cannot represent"):
             pureini.PointcloudEncoder(info).encode(raw_invalid)
 
+    @pytest.mark.parametrize("version", [3, 5])
+    def test_lossy_int64_minimum_at_chunk_start(self, version: int):
+        n = 32769
+        info = pureini.EncodingInfo(
+            fields=[pureini.PointField("t", 0, pureini.FieldType.INT64)],
+            width=n,
+            height=1,
+            point_step=8,
+            version=version,
+            encoding_opt=pureini.EncodingOptions.LOSSY,
+            compression_opt=pureini.CompressionOption.NONE,
+        )
+        raw = struct.pack(f"<{n}q", *([1, 2] * 16384 + [-(1 << 63)]))
+        encoder = pureini.PointcloudEncoder(info)
+        if version == 5:
+            # Alternating values select the palette, which stores raw integers.
+            decoded, _ = pureini.PointcloudDecoder().decode(encoder.encode(raw))
+            assert decoded == raw
+        else:
+            with pytest.raises(RuntimeError, match="cannot represent"):
+                encoder.encode(raw)
+
+    def test_lossy_adaptive_delta_rejects_int64_minimum_at_chunk_start(self):
+        n = 32769
+        info = pureini.EncodingInfo(
+            fields=[pureini.PointField("t", 0, pureini.FieldType.INT64)],
+            width=n,
+            height=1,
+            point_step=8,
+            version=5,
+            encoding_opt=pureini.EncodingOptions.LOSSY,
+            compression_opt=pureini.CompressionOption.NONE,
+        )
+        # A steady ramp selects a delta mode, whose first value is its own delta.
+        raw = struct.pack(f"<{n}q", *range(32768), -(1 << 63))
+        with pytest.raises(RuntimeError, match="cannot represent"):
+            pureini.PointcloudEncoder(info).encode(raw)
+
     def test_single_byte_values(self):
         # Small values should encode to few bytes
         encoded = self._encode(0)
