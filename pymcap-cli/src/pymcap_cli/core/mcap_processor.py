@@ -7,7 +7,7 @@ import stat
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from itertools import product
@@ -850,6 +850,7 @@ class McapProcessor:
         # Cache filtering decisions per (stream_id, channel_id) for per-input filtering
         # Key: (stream_id, channel_id), Value: True if included
         self.channel_filter_cache: dict[tuple[int, int], bool] = {}
+        self.input_channel_filter_cache: dict[tuple[int, int], bool] = {}
 
         # Cache the per-message context by (stream_id, input_channel_id). Its
         # fields (the stream's InputContext + the channel id) are constant for
@@ -1332,9 +1333,18 @@ class McapProcessor:
         # is recomputed per stream — not shared by output id — because each input
         # can carry its own filter chain; sharing one stream's decision would
         # drop another stream's messages that its own filters would keep.
-        if (stream_id, channel.id) not in self.channel_filter_cache:
+        #
+        # Processors may rewrite the channel in place, so a deduplicated channel is
+        # presented to later streams as they recorded it. Otherwise a topic filter
+        # would be matched against a name an earlier stream had already rewritten.
+        if (stream_id, channel.id) not in self.input_channel_filter_cache:
             processors = self._get_processors(stream_id)
             should_include = True
+            candidate = (
+                remapped_channel
+                if is_new
+                else replace(remapped_channel, topic=channel.topic, metadata=dict(channel.metadata))
+            )
             schema = self.schemas.get(remapped_channel.schema_id)
             context = ChannelContext(
                 input=self._get_input_context(stream_id),
@@ -1342,17 +1352,22 @@ class McapProcessor:
             )
             if processors:
                 skip = any(
-                    p.on_channel(context, remapped_channel, schema) & Action.SKIP
-                    for p in processors
+                    p.on_channel(context, candidate, schema) & Action.SKIP for p in processors
                 )
                 should_include = not skip
+            if should_include and remapped_channel.id not in self.channels:
+                # Every earlier stream excluded it, so this stream defines the output.
+                remapped_channel.topic = candidate.topic
+                remapped_channel.metadata = candidate.metadata
             for router in self.options.output_options.routers:
                 router.on_channel(context, remapped_channel, schema)
-            self.channel_filter_cache[(stream_id, channel.id)] = should_include
+            self.input_channel_filter_cache[(stream_id, channel.id)] = should_include
             self.channel_filter_cache[(stream_id, remapped_channel.id)] = should_include
 
-            if is_new and not should_include:
-                del self.channels[remapped_channel.id]
+            if should_include:
+                self.channels[remapped_channel.id] = remapped_channel
+            elif is_new:
+                self.channels.pop(remapped_channel.id, None)
 
     def _register_extra_channel(
         self, stream_id: int, channel: Channel, source_channel_id: int | None = None
@@ -1441,7 +1456,8 @@ class McapProcessor:
     def _message_header_decision(
         self, header: MessageHeader, stream_id: int
     ) -> MessageHeaderDecision:
-        if not self._is_channel_included(stream_id, header.channel_id):
+        # Headers carry input channel ids; an undefined channel is never included.
+        if not self.input_channel_filter_cache.get((stream_id, header.channel_id), False):
             return MessageHeaderDecision.SKIP
 
         context = self._message_context(stream_id, header.channel_id)
@@ -1515,7 +1531,9 @@ class McapProcessor:
         return bool(
             channel_ids
             and all(
-                not self._is_channel_included(stream_id, channel_id) for channel_id in channel_ids
+                # Unknown channels may be defined inside the chunk, so they are not skippable.
+                not self.input_channel_filter_cache.get((stream_id, channel_id), True)
+                for channel_id in channel_ids
             )
         )
 
@@ -1970,8 +1988,8 @@ class McapProcessor:
             if decision == ChunkDecision.DECODE_VERIFY:
                 decode_verify_requested = True
 
-        # Force decode if chunk grouping is active (must reorganize messages)
-        if output_opts.has_chunk_grouping:
+        # Force decode if unchunked output or chunk grouping is active
+        if not output_opts.use_chunking or output_opts.has_chunk_grouping:
             return ChunkDecision.DECODE
 
         if not indexes:
@@ -1995,9 +2013,9 @@ class McapProcessor:
             if self.remapper.was_channel_remapped(stream_id, ch_id):
                 return ChunkDecision.DECODE
             cache_key = (stream_id, ch_id)
-            if cache_key not in self.channel_filter_cache:
+            if cache_key not in self.input_channel_filter_cache:
                 return ChunkDecision.DECODE
-            if self.channel_filter_cache[cache_key]:
+            if self.input_channel_filter_cache[cache_key]:
                 has_include = True
             else:
                 has_exclude = True

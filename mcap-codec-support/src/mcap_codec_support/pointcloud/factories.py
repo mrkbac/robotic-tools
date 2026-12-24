@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from mcap_codec_support._messages import Header, Time
 from mcap_codec_support.pointcloud._messages import PointCloud2, PointField
+from mcap_codec_support.pointcloud._pureini import _FIELD_TYPE_SIZES
 from mcap_codec_support.pointcloud.schemas import (
     COMPRESSED_POINTCLOUD2_SCHEMA,
     FOXGLOVE_COMPRESSED_POINTCLOUD_SCHEMA,
@@ -123,18 +124,39 @@ def _fields_from_cloudini_info(info: Any) -> list[PointField]:
     ]
 
 
+def _fields_from_cloudini_ros(fields: list[PointFieldMsg], info: Any) -> list[PointField]:
+    """Prefer the message's fields, which keep the array grouping CloudINI flattens."""
+    # Counts come from the recording; check the total before expanding them.
+    if sum(field.count for field in fields) != len(info.fields):
+        return _fields_from_cloudini_info(info)
+    flattened = [
+        (
+            field.name if index == 0 else f"{field.name}_{index}",
+            field.offset + index * _FIELD_TYPE_SIZES.get(field.datatype, 0),
+            field.datatype,
+        )
+        for field in fields
+        for index in range(field.count)
+    ]
+    if flattened == [(field.name, field.offset, int(field.type)) for field in info.fields]:
+        return _fields_from_msg(fields)
+    return _fields_from_cloudini_info(info)
+
+
 def _pointcloud2_from_cloudini_ros(
     msg: _RosCompressedPointcloud2Msg, pc_decoder: PointcloudDecoder
 ) -> PointCloud2:
-    raw_bytes, _info = pc_decoder.decode(_as_bytes(msg.compressed_data))
+    raw_bytes, info = pc_decoder.decode(_as_bytes(msg.compressed_data))
+    point_step = info.point_step
+    width = info.width
     return PointCloud2(
         header=_header_from_ros_msg(msg),
-        height=int(msg.height),
-        width=int(msg.width),
-        fields=_fields_from_msg(msg.fields),
-        is_bigendian=bool(msg.is_bigendian),
-        point_step=int(msg.point_step),
-        row_step=int(msg.row_step),
+        height=info.height,
+        width=width,
+        fields=_fields_from_cloudini_ros(msg.fields, info),
+        is_bigendian=False,
+        point_step=point_step,
+        row_step=point_step * width,
         data=raw_bytes,
         is_dense=bool(msg.is_dense),
     )

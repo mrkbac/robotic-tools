@@ -444,3 +444,8 @@ def test_message_definition_lookup_and_field_path_errors() -> None:
         None,
         {"Pair": definition},
     ) == (pair_type, None)
+
+
+def test_message_path_string_preserves_escaped_backslash_before_escape_char() -> None:
+    parsed = parse_message_path(r'/lidar_top{name == "foo\\nbar\\t\\r"}')
+    assert parsed.segments[0].expression.value == r"foo\nbar\t\r"

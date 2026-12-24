@@ -8,7 +8,7 @@ import threading
 import zlib
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from operator import attrgetter, itemgetter
 from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, cast, overload
@@ -1187,6 +1187,67 @@ def _read_message_indexed(
     )
 
 
+def _indexed_channel_ids(chunk_indexes: Iterable[ChunkIndex]) -> set[int]:
+    return {
+        channel_id
+        for chunk_index in chunk_indexes
+        for channel_id in chunk_index.message_index_offsets
+    }
+
+
+def _has_definitions(summary: Summary, channel_ids: set[int]) -> bool:
+    return all(
+        (channel := summary.channels.get(channel_id)) is not None
+        and (channel.schema_id == 0 or channel.schema_id in summary.schemas)
+        for channel_id in channel_ids
+    )
+
+
+def _has_all_channels(summary: Summary) -> bool:
+    if summary.statistics is None:
+        return bool(summary.channels)
+    return len(summary.channels) >= summary.statistics.channel_count
+
+
+def _load_missing_definitions(
+    stream: IO[bytes], summary: Summary, chunk_indexes: list[ChunkIndex], *, validate_crc: bool
+) -> Summary:
+    """Complete a summary written without repeated channels or schemas.
+
+    Reads the data section only until every channel in ``chunk_indexes`` is defined, which is
+    normally within the first chunk that uses it. A message whose channel is defined neither
+    in the summary nor before it in the data section is an error, as in a sequential read.
+    """
+    channel_ids = _indexed_channel_ids(chunk_indexes) or set(summary.channels)
+    if _has_definitions(summary, channel_ids):
+        return summary
+
+    completed = replace(summary, schemas=dict(summary.schemas), channels=dict(summary.channels))
+    stream.seek(0, io.SEEK_SET)
+    for record in stream_reader(stream, emit_chunks=True, lazy_chunks=True):
+        contents: Iterable[McapRecord | LazyChunk]
+        if isinstance(record, LazyChunk):
+            contents = breakup_chunk(record.to_chunk(stream), validate_crc=validate_crc)
+        elif isinstance(record, DataEnd):
+            break
+        else:
+            contents = (record,)
+        for item in contents:
+            if isinstance(item, Schema):
+                completed.schemas.setdefault(item.id, item)
+            elif isinstance(item, Channel):
+                if item.id in completed.channels:
+                    continue
+                if item.schema_id != 0 and item.schema_id not in completed.schemas:
+                    raise SchemaNotFoundError(item.schema_id, topic=item.topic)
+                completed.channels[item.id] = item
+            elif isinstance(item, Message) and item.channel_id not in completed.channels:
+                raise ChannelNotFoundError(item.channel_id)
+        if _has_definitions(completed, channel_ids):
+            break
+    return completed
+
+
 def _read_message_seeking(
     stream: IO[bytes],
     should_include: _ShouldIncludeType,
@@ -1197,8 +1258,26 @@ def _read_message_seeking(
     num_workers: int,
 ) -> _ReaderReturnType:
     summary = get_summary(stream)
-    # No summary or chunk indexes exists
-    if summary is None or not summary.chunk_indexes:
+    if summary is not None and summary.chunk_indexes:
+        requested_chunks = [
+            index
+            for index in summary.chunk_indexes
+            if index.message_start_time < end_time_ns and index.message_end_time >= start_time_ns
+        ]
+        if not requested_chunks:
+            return
+        if not _has_all_channels(summary) and any(
+            not index.message_index_offsets for index in requested_chunks
+        ):
+            # Nothing tells which channels a chunk without message indexes uses, so
+            # their definitions can only be collected by reading in file order.
+            summary = None
+        else:
+            summary = _load_missing_definitions(
+                stream, summary, requested_chunks, validate_crc=validate_crc
+            )
+    # No usable summary or chunk indexes, or no channels to read the chunks with
+    if summary is None or not summary.chunk_indexes or not summary.channels:
         # seek to start
         stream.seek(0, io.SEEK_SET)
         # Unchunked, seekable, no CRC: skip filtered message bodies with seek()

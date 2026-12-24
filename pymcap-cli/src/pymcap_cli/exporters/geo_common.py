@@ -157,6 +157,8 @@ def _extract_geopoint(decoded: Any) -> Iterator[tuple[float, float, float | None
     alt = _get(decoded, "altitude")
     try:
         alt_val: float | None = float(alt) if alt is not None else None
+        if alt_val is not None and not math.isfinite(alt_val):
+            alt_val = None
     except (TypeError, ValueError):
         alt_val = None
     yield lat, lon, alt_val, {}
@@ -209,7 +211,7 @@ def extract_samples(schema_name: str, decoded: Any, log_time_ns: int) -> Iterato
     if extractor is None:
         return
     for lat, lon, alt, props in extractor(decoded):
-        if math.isnan(lat) or math.isnan(lon):
+        if not math.isfinite(lat) or not math.isfinite(lon):
             continue
         yield Sample(log_time_ns=log_time_ns, lat=lat, lon=lon, alt=alt, properties=props)
 

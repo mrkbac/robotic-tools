@@ -27,8 +27,8 @@ _ESCAPE_MAP = {
 
 # Schema separator pattern (3 or more = characters on their own line)
 _SCHEMA_SEPARATOR_PATTERN = re.compile(r"^={3,}$", flags=re.MULTILINE)
-# MSG header pattern (e.g., "MSG: package/msg/Name")
-_MSG_HEADER_PATTERN = re.compile(r"^MSG:\s+(\S+)$", flags=re.MULTILINE)
+# MSG header pattern (e.g., "MSG: package/msg/Name"), optionally preceded by comment lines
+_MSG_HEADER_PATTERN = re.compile(r"(?:#.*\n\s*)*MSG:\s+(\S+)$", flags=re.MULTILINE)
 
 _INTEGER_RANGES: dict[str, tuple[int, int]] = {
     "char": (0, 2**8 - 1),
@@ -179,15 +179,17 @@ def for_each_msgdef_in_schema(
     schema_text = "\n".join([s for s in schema_text.splitlines() if s.strip()])
 
     # Split schema_text by separator lines containing at least 3 = characters
-    for cur_section in _SCHEMA_SEPARATOR_PATTERN.split(schema_text):
+    for index, cur_section in enumerate(_SCHEMA_SEPARATOR_PATTERN.split(schema_text)):
         section_text = cur_section.strip()
+        if index > 0 and not section_text:
+            continue
 
         # Check for a "MSG: pkg_name/msg_name" line
         match = _MSG_HEADER_PATTERN.match(section_text)
         if match:
             cur_schema_name = match.group(1)
             # Remove this line from the message definition
-            section_text = _MSG_HEADER_PATTERN.sub("", section_text).strip()
+            section_text = section_text[match.end() :].strip()
 
         # Parse the package and message names from the schema name
         # e.g., "geometry_msgs/msg/Point" -> package="geometry_msgs", msg="Point"

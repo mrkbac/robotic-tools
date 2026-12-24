@@ -65,7 +65,9 @@ def _channel_is_transient_local(channel: Channel) -> bool:
         if not isinstance(entry, dict):
             continue
         durability = entry.get("durability")
-        if isinstance(durability, str) and durability.lower() == _TRANSIENT_LOCAL:
+        if (isinstance(durability, str) and durability.lower() == _TRANSIENT_LOCAL) or (
+            type(durability) is int and durability == 1
+        ):
             return True
     return False
 

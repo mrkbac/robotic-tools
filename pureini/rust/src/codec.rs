@@ -48,6 +48,7 @@ enum AdaptiveMode {
 
 #[derive(Clone)]
 struct AdaptiveField {
+    name: String,
     offset: usize,
     field_type: FieldType,
     size: usize,
@@ -86,6 +87,7 @@ pub fn encoding_info_to_yaml(info: &EncodingInfo) -> String {
 pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
     let mut info = EncodingInfo::default();
     let mut current_field: Option<PointField> = None;
+    let mut has_known_key = false;
     for line in yaml.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -105,6 +107,7 @@ pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
                 current_field.as_mut().unwrap(),
                 split_yaml_entry(field_line)?,
             )?;
+            has_known_key = true;
             continue;
         }
 
@@ -118,25 +121,45 @@ pub fn encoding_info_from_yaml(yaml: &str) -> Result<EncodingInfo> {
         match key {
             "version" => {
                 info.version = parse_yaml_number(value, key)?;
+                has_known_key = true;
             }
-            "width" => info.width = parse_yaml_number(value, key)?,
-            "height" => info.height = parse_yaml_number(value, key)?,
-            "point_step" => info.point_step = parse_yaml_number(value, key)?,
+            "width" => {
+                info.width = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
+            "height" => {
+                info.height = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
+            "point_step" => {
+                info.point_step = parse_yaml_number(value, key)?;
+                has_known_key = true;
+            }
             "encoding_opt" => {
                 info.encoding_opt = EncodingOptions::from_str(value)
                     .ok_or_else(|| format!("Invalid encoding_opt '{value}'"))?;
+                has_known_key = true;
             }
             "compression_opt" => {
                 info.compression_opt = CompressionOption::from_str(value)
                     .ok_or_else(|| format!("Invalid compression_opt '{value}'"))?;
+                has_known_key = true;
             }
-            "encoding_config" => info.encoding_config = value.to_string(),
-            "fields" => {}
+            "encoding_config" => {
+                info.encoding_config = value.to_string();
+                has_known_key = true;
+            }
+            "fields" => {
+                has_known_key = true;
+            }
             _ => {}
         }
     }
     if let Some(field) = current_field {
         info.fields.push(field);
+    }
+    if !has_known_key {
+        return Err("Malformed CloudINI YAML header: no recognized header fields".to_string());
     }
     Ok(info)
 }
@@ -185,42 +208,11 @@ pub fn encode_header(info: &EncodingInfo, encoding: HeaderEncoding) -> Result<Ve
     }
 }
 
-pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
-    if data.len() < MAGIC_HEADER.len() + 2 {
-        return Err("Input too small to contain CloudINI header".to_string());
-    }
-    if &data[..MAGIC_HEADER.len()] != MAGIC_HEADER {
-        return Err(format!(
-            "Invalid magic header. Expected 'CLOUDINI_V', got: '{}'",
-            String::from_utf8_lossy(&data[..MAGIC_HEADER.len()])
-        ));
-    }
-
-    let version_digits = &data[MAGIC_HEADER.len()..MAGIC_HEADER.len() + 2];
-    if !version_digits.iter().all(u8::is_ascii_digit) {
-        return Err("CloudINI version is not two ASCII digits".to_string());
-    }
-    let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
-    if !(2..=MAX_ENCODING_VERSION).contains(&version) {
-        return Err(format!(
-            "Unsupported encoding version. Current is: {MAX_ENCODING_VERSION}, got: {version}"
-        ));
-    }
-
-    let mut position = MAGIC_HEADER.len() + 2;
-    if data.get(position) == Some(&b'\n') && data.get(position + 1) != Some(&b'{') {
-        position += 1;
-        let terminator = data[position..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .ok_or_else(|| "Malformed YAML header: missing null terminator".to_string())?;
-        let yaml = std::str::from_utf8(&data[position..position + terminator])
-            .map_err(|error| format!("Malformed YAML header: {error}"))?;
-        let mut info = encoding_info_from_yaml(yaml)?;
-        info.version = version;
-        return Ok((info, position + terminator + 1));
-    }
-
+fn decode_binary_header(
+    data: &[u8],
+    mut position: usize,
+    version: u8,
+) -> Result<(EncodingInfo, usize)> {
     let mut info = EncodingInfo {
         version,
         ..EncodingInfo::default()
@@ -251,6 +243,60 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
     Ok((info, position))
 }
 
+pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
+    if data.len() < MAGIC_HEADER.len() + 2 {
+        return Err("Input too small to contain CloudINI header".to_string());
+    }
+    if &data[..MAGIC_HEADER.len()] != MAGIC_HEADER {
+        return Err(format!(
+            "Invalid magic header. Expected 'CLOUDINI_V', got: '{}'",
+            String::from_utf8_lossy(&data[..MAGIC_HEADER.len()])
+        ));
+    }
+
+    let version_digits = &data[MAGIC_HEADER.len()..MAGIC_HEADER.len() + 2];
+    if !version_digits.iter().all(u8::is_ascii_digit) {
+        return Err("CloudINI version is not two ASCII digits".to_string());
+    }
+    let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
+    if !(2..=MAX_ENCODING_VERSION).contains(&version) {
+        return Err(format!(
+            "Unsupported encoding version. Current is: {MAX_ENCODING_VERSION}, got: {version}"
+        ));
+    }
+
+    let position = MAGIC_HEADER.len() + 2;
+    if data.get(position) == Some(&b'\n') && data.get(position + 1) != Some(&b'{') {
+        let yaml_start = position + 1;
+        let looks_like_yaml = data
+            .get(yaml_start)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'#');
+        if let Some(terminator) = data[yaml_start..].iter().position(|byte| *byte == 0)
+            && terminator > 0
+            && let Ok(yaml) = std::str::from_utf8(&data[yaml_start..yaml_start + terminator])
+        {
+            match encoding_info_from_yaml(yaml) {
+                Ok(mut info) => {
+                    info.version = version;
+                    return Ok((info, yaml_start + terminator + 1));
+                }
+                Err(yaml_err) if looks_like_yaml => {
+                    if let Ok(binary) = decode_binary_header(data, position, version) {
+                        return Ok(binary);
+                    }
+                    return Err(yaml_err);
+                }
+                Err(_) => {}
+            }
+        } else if looks_like_yaml {
+            return decode_binary_header(data, position, version)
+                .map_err(|_| "Malformed YAML header: missing null terminator".to_string());
+        }
+    }
+
+    decode_binary_header(data, position, version)
+}
+
 pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<Vec<u8>> {
     validate_info(info)?;
     if !cloud_data.len().is_multiple_of(info.point_step as usize) {
@@ -272,12 +318,12 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
     }
 
     let mut output = header.to_vec();
-    validate_integer_varint_deltas(info, cloud_data, point_step)?;
     let mut compressor = ChunkCompressor::new(info.compression_opt)?;
 
     let mut v6_encoder = V6Encoder::from_info(info);
 
     if v6_encoder.is_none() && !uses_v5_codec(info) {
+        validate_integer_varint_deltas(info, cloud_data, point_step)?;
         let mut encoders = build_encoders(&info.fields, info.encoding_opt, info.version);
         let chunk_limit = if info.version >= 3 {
             POINTS_PER_CHUNK
@@ -364,6 +410,14 @@ pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<V
             append_regular_chunk(&mut regular_encoders, chunk_data, point_step, &mut stage);
         }
         for field in &adaptive_fields {
+            if matches!(
+                field.committed_mode,
+                Some(AdaptiveMode::DeltaVarint | AdaptiveMode::DeltaRle)
+            ) && matches!(field.field_type, FieldType::Int64 | FieldType::Uint64)
+                && has_unrepresentable_delta(chunk_data, point_step, field.offset, field.field_type)
+            {
+                return Err(unrepresentable_delta_error(&field.name));
+            }
             if v6_encoder.is_some() {
                 section_starts.push(stage.len());
             }
@@ -667,6 +721,7 @@ fn adaptive_fields(info: &EncodingInfo) -> Vec<AdaptiveField> {
         .iter()
         .filter(|field| is_adaptive_integer(field.field_type))
         .map(|field| AdaptiveField {
+            name: field.name.clone(),
             offset: field.offset as usize,
             field_type: field.field_type,
             size: field.field_type.size_of(),
@@ -1807,26 +1862,43 @@ fn validate_integer_varint_deltas(
     if info.encoding_opt == EncodingOptions::None {
         return Ok(());
     }
+    let chunk_size = if info.version >= 3 {
+        POINTS_PER_CHUNK * point_step
+    } else {
+        cloud_data.len().max(1)
+    };
     for field in &info.fields {
         if !matches!(field.field_type, FieldType::Int64 | FieldType::Uint64) {
             continue;
         }
-        let mut previous = 0_i64;
-        for point in cloud_data.chunks_exact(point_step) {
-            let value = read_integer(
-                &point[field.offset as usize..field.offset as usize + 8],
-                field.field_type,
-            );
-            if value.wrapping_sub(previous) == i64::MIN {
-                return Err(format!(
-                    "Field '{}' contains an integer delta that CloudINI varint cannot represent",
-                    field.name
-                ));
-            }
-            previous = value;
+        let offset = field.offset as usize;
+        if cloud_data
+            .chunks(chunk_size)
+            .any(|chunk| has_unrepresentable_delta(chunk, point_step, offset, field.field_type))
+        {
+            return Err(unrepresentable_delta_error(&field.name));
         }
     }
     Ok(())
+}
+
+fn has_unrepresentable_delta(
+    chunk_data: &[u8],
+    point_step: usize,
+    offset: usize,
+    field_type: FieldType,
+) -> bool {
+    let mut previous = 0_i64;
+    chunk_data.chunks_exact(point_step).any(|point| {
+        let value = read_integer(&point[offset..offset + 8], field_type);
+        let delta = value.wrapping_sub(previous);
+        previous = value;
+        delta == i64::MIN
+    })
+}
+
+fn unrepresentable_delta_error(field_name: &str) -> String {
+    format!("Field '{field_name}' contains an integer delta that CloudINI varint cannot represent")
 }
 
 fn split_yaml_entry(line: &str) -> Result<(&str, &str)> {

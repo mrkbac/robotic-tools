@@ -491,12 +491,31 @@ class WebSocketBridgeEndpoint:
         await self._broadcast_json(message)
 
     async def unadvertise(self, channel_ids: Iterable[int]) -> None:
-        """Broadcast unadvertise message to clients for the given channel ids."""
+        """Broadcast unadvertise to clients and end their subscriptions to the channels."""
+        removed_ids = list(channel_ids)
         message: UnadvertiseMessage = {
             "op": JsonOpCodes.UNADVERTISE.value,
-            "channelIds": list(channel_ids),
+            "channelIds": removed_ids,
         }
         await self._broadcast_json(message)
+        # Detach from every connection before the first handler runs: a client may
+        # subscribe to a new channel with the same id while a handler is waiting.
+        ended = [
+            (
+                state,
+                self._detach_subscriptions(
+                    state,
+                    [
+                        sub_id
+                        for sub_id, channel_id in state.subscriptions.items()
+                        if channel_id in removed_ids
+                    ],
+                ),
+            )
+            for state in self._connections.values()
+        ]
+        for state, detached in ended:
+            await self._notify_unsubscribed(state, detached)
 
     async def publish_message(
         self,
@@ -707,18 +726,22 @@ class WebSocketBridgeEndpoint:
         await self._broadcast_json(self._server_info())
         return self._session_id
 
+    def _queue_json_frame(self, state: ConnectionState, frame: str) -> None:
+        """Queue a pre-serialized reliable JSON control frame for one connection."""
+        result = state.outbox.offer(_CONTROL_OUTBOX_KEY, frame, delivery="reliable")
+        if result == "overflow" and state.close_task is None:
+            state.close_task = asyncio.create_task(
+                state.websocket.close(
+                    code=1013,
+                    reason="Control queue overflow",
+                )
+            )
+
     async def _broadcast_json(self, message: JsonMessage) -> None:
         """Queue a reliable JSON control message for every connection."""
         frame = json.dumps(message)
         for state in list(self._connections.values()):
-            result = state.outbox.offer(_CONTROL_OUTBOX_KEY, frame, delivery="reliable")
-            if result == "overflow" and state.close_task is None:
-                state.close_task = asyncio.create_task(
-                    state.websocket.close(
-                        code=1013,
-                        reason="Control queue overflow",
-                    )
-                )
+            self._queue_json_frame(state, frame)
 
     async def handle_connection(self, websocket: BridgeConnection) -> None:
         """Handle the lifetime of a single client connection."""
@@ -728,7 +751,12 @@ class WebSocketBridgeEndpoint:
         sender = asyncio.create_task(self._run_sender(state))
         try:
             await self._send_server_info(state)
-            await self.advertise_all()
+            if self._channels:
+                advertise_msg: AdvertiseMessage = {
+                    "op": JsonOpCodes.ADVERTISE.value,
+                    "channels": [channel.as_channel_info() for channel in self._channels.values()],
+                }
+                self._queue_json_frame(state, json.dumps(advertise_msg))
             if self._playback_state is not None:
                 self._queue_playback_state(state, self._playback_state)
             for handler in self._on_connect:
@@ -910,12 +938,26 @@ class WebSocketBridgeEndpoint:
     async def _remove_subscriptions(
         self, state: ConnectionState, message: UnsubscribeMessage
     ) -> None:
-        subscription_ids = message["subscriptionIds"]
+        await self._notify_unsubscribed(
+            state, self._detach_subscriptions(state, message["subscriptionIds"])
+        )
+
+    def _detach_subscriptions(
+        self, state: ConnectionState, subscription_ids: Iterable[int]
+    ) -> dict[int, int]:
+        """Remove subscriptions and return the channel id of each one that existed."""
+        detached: dict[int, int] = {}
         for sub_id in subscription_ids:
             channel_id = state.subscriptions.pop(sub_id, None)
             if channel_id is None:
                 continue
             self._discard_subscription_frames(state, sub_id)
+            detached[sub_id] = channel_id
+        return detached
+
+    async def _notify_unsubscribed(self, state: ConnectionState, detached: dict[int, int]) -> None:
+        # Handlers get detached records: a client may reuse an id while one is running.
+        for sub_id, channel_id in detached.items():
             for handler in self._on_unsubscribe:
                 await _ensure_awaitable(handler(state, sub_id, channel_id))
 

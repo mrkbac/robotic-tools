@@ -8,6 +8,7 @@ from pathlib import Path
 
 import small_mcap
 from pymcap_cli.cmd import recover_cmd
+from pymcap_cli.cmd.recover_inplace_cmd import recover_inplace
 
 
 def _message_stream(path: Path) -> list[tuple[str, int, int, bytes]]:
@@ -46,3 +47,12 @@ def test_recover_unrecoverable_input_returns_one(tmp_path: Path):
     corrupt.write_bytes(b"\x89MCAP0\r\n" + b"\x00" * 8)  # magic only, no recoverable records
     output = tmp_path / "out.mcap"
     assert recover_cmd.recover(file=str(corrupt), output=output, force=True) == 1
+
+
+def test_recover_inplace_preserves_valid_chunked_mcap(simple_mcap: Path, tmp_path: Path) -> None:
+    copy_path = tmp_path / "valid.mcap"
+    copy_path.write_bytes(simple_mcap.read_bytes())
+    expected = _message_stream(copy_path)
+
+    assert recover_inplace(str(copy_path), force=True) == 0
+    assert _message_stream(copy_path) == expected
