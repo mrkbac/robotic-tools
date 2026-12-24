@@ -1,6 +1,6 @@
 [project]
 name = "pymcap-cli"
-version = "0.36.0"
+version = "0.37.0"
 description = "High-performance Python CLI for MCAP file processing with advanced recovery, filtering, and optimization capabilities"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,7 +36,7 @@ classifiers = [
 ]
 dependencies = [
     "rich>=14.1.0",
-    "small-mcap[compression]>=0.17.0",
+    "small-mcap[compression]>=0.18.0",
     "mcap-ros2-support-fast",
     "cyclopts>=4.22.3",
     "ros-parser>=0.8.0",
@@ -48,7 +48,9 @@ dependencies = [
 [project.optional-dependencies]
 all = ["pymcap-cli[video,pointcloud,plot,image,draco,bridge,xxhash]"]
 lite = ["pymcap-cli[image,draco,bridge,xxhash]"]
-bridge = ["robo-ws-bridge>=0.13.0"]
+bridge = [
+    "robo-ws-bridge>=0.14.0",
+]
 bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]
 bridge-proxy = ["pymcap-cli[bridge-codecs]"]
 draco = ["mcap-codec-support[draco]"]
@@ -59,10 +61,10 @@ plot = [
 ]
 webtransport = ["pymcap-cli[bridge]", "robo-ws-bridge[webtransport]"]
 pointcloud = [
-    "mcap-codec-support[pointcloud]>=0.19.0",
+    "mcap-codec-support[pointcloud]>=0.20.0",
 ]
 video = [
-    "mcap-codec-support[video]>=0.19.0",
+    "mcap-codec-support[video]>=0.20.0",
 ]
 xxhash = ["xxhash>=3.0.0"]
 
@@ -94,5 +96,5 @@ mcap-ros2-support-fast = { workspace = true }
 ros-parser = { workspace = true }
 pureini = { workspace = true }
 pointcloud2 = { workspace = true }
-robo-ws-bridge = { workspace = true }
 mcap-codec-support = { workspace = true }
+robo-ws-bridge = { workspace = true }

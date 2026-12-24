@@ -4,12 +4,13 @@ User-facing notes for releases.
 
 ---
 
-## Unreleased
+## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 
-Changes on `main` that are not in a release yet. Add new entries here, under a
-heading for each package they affect.
+Headline: the live bridge can run over WebTransport, lossy point-cloud compression
+keeps packed colors, and many bugs in reading, merging, and recovering recordings
+are fixed.
 
-### pymcap-cli
+### pymcap-cli 0.37.0
 
 - `bridge proxy` can also serve its downstream bridge over WebTransport (HTTP/3
   over QUIC), on the WebSocket port number over UDP. Each subscription has its
@@ -50,9 +51,11 @@ heading for each package they affect.
   points without a finite position and leave out non-finite altitudes.
 - `bridge proxy` resumes a topic that its source withdraws and advertises again, and
   follows topics by name when a restarted source assigns new channel IDs.
-- The `bridge` extra now requires `robo-ws-bridge` 0.14.0 or newer.
+- `pymcap-cli` now requires `small-mcap` 0.18.0 or newer, its `bridge` extra
+  `robo-ws-bridge` 0.14.0, and its `video` and `pointcloud` extras
+  `mcap-codec-support` 0.20.0.
 
-### mcap-codec-support
+### mcap-codec-support 0.20.0
 
 - Lossy Cloudini compression keeps packed point colors. `FLOAT32` fields named
   `rgb`, `rgba`, `bgr`, `bgra`, `argb`, or `abgr` hold color bits but were rounded
@@ -63,7 +66,7 @@ heading for each package they affect.
   compressed data instead of the surrounding message.
 - The FFmpeg decoder accepts raw VP9 and AV1 packets and codec names in any case.
 
-### mcap-ros2-support-fast
+### mcap-ros2-support-fast 0.9.0
 
 - Fields after an empty list of messages now follow the standard CDR padding. Reading
   such data from ROS 2 could silently return wrong values. This affects an empty list
@@ -73,7 +76,7 @@ heading for each package they affect.
 - One `DecoderFactory` can decode several recordings that use the same schema ID for
   different schemas.
 
-### small-mcap
+### small-mcap 0.18.0
 
 - `read_message` reads recordings whose summary leaves out channels or schemas,
   including in reverse.
@@ -82,7 +85,7 @@ heading for each package they affect.
 - Copying chunks unchanged preserves records with trailing padding or non-ASCII
   compression names.
 
-### robo-ws-bridge
+### robo-ws-bridge 0.14.0
 
 - Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
   should be given the certificate's hash to accept it.
@@ -93,19 +96,19 @@ heading for each package they affect.
 - `unadvertise` ends the subscriptions to the withdrawn channels and calls the
   `on_unsubscribe` handlers.
 
-### ros-parser
+### ros-parser 0.10.0
 
 - An escaped backslash in a message path string is no longer combined with the
   character after it, so `\\n` stays a backslash and an `n`.
 - Message definitions with an empty last section or with comments before a `MSG:`
   header parse correctly.
 
-### pointcloud2
+### pointcloud2 0.8.0
 
 - `read_points` with both `uvs` and `skip_nans=True` selects points by their position
   in the original cloud.
 
-### pureini
+### pureini 0.11.0
 
 - Binary headers decode for point clouds whose width has a low byte of 10, such as 10
   or 266 points.
