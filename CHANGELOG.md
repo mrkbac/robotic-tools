@@ -4,15 +4,39 @@ User-facing notes for releases.
 
 ---
 
-## Unreleased
+## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 
-### pymcap-cli
+Headline: the live bridge can run over WebTransport, lossy point-cloud compression
+keeps packed colors, CloudINI V6 clouds can be read and written, and many bugs
+in reading, merging, and recovering recordings are fixed.
 
+### pymcap-cli 0.37.0
+
+- `bridge proxy` can also serve its downstream bridge over WebTransport (HTTP/3
+  over QUIC), on the WebSocket port number over UDP. Each subscription has its
+  own stream and small frames go first, so on a weak link images slow down
+  instead of stalling every other topic. It is on by default once the new
+  `webtransport` extra is installed, which needs Python 3.12 or newer on Linux
+  (x86_64 or aarch64, glibc 2.34+) or macOS arm64. Without the extra, or when
+  the UDP port cannot be opened, the proxy serves WebSocket only.
+- Added `--no-webtransport`, `--webtransport-port`, `--webtransport-cert`, and
+  `--webtransport-key` to `bridge proxy`. Without a certificate it keeps a
+  self-signed one in the user cache directory and reuses it across restarts.
 - `bridge proxy` prints a WebTransport URL that can be pasted straight into the
   Digitalis web app. It carries the certificate's SHA-256 as `#sha256=...` when
-  browsers need it, which includes the default self-signed certificate. The
-  separate hash line is gone. With a CA-issued certificate, replace the printed
-  host with a name that the certificate covers.
+  browsers need it, which includes the default self-signed certificate. With a
+  CA-issued certificate, replace the printed host with a name that the certificate
+  covers.
+- `bridge serve` now also serves a `catalog.json` for Digitalis on the next port
+  (`--port` + 1), with ranged MCAP downloads, and prints a ready-to-open
+  Digitalis link. Topics, GPS tracks, and camera previews are indexed in the
+  background and cached. Previews need the `image` extra. The catalog and its
+  downloads have no authentication, like the bridge itself.
+- Deprecated the MCAP web inspector in favor of
+  [Digitalis](https://digitalis.marko.im/). `info` no longer prints an inspector
+  link by default, and `info --link` still works but logs a deprecation warning.
+- `roscompress` and the live bridge keep packed point colors in lossy Cloudini
+  output. See `mcap-codec-support` below for affected files.
 - `recover-inplace` always rebuilds from the recording's data. It could truncate a
   readable chunked recording to nothing.
 - `compress` and `decompress` with `--no-clobber` no longer delete the existing
@@ -27,17 +51,22 @@ User-facing notes for releases.
   points without a finite position and leave out non-finite altitudes.
 - `bridge proxy` resumes a topic that its source withdraws and advertises again, and
   follows topics by name when a restarted source assigns new channel IDs.
+- `pymcap-cli` now requires `small-mcap` 0.18.0 or newer, its `bridge` extra
+  `robo-ws-bridge` 0.14.0, and its `video` and `pointcloud` extras
+  `mcap-codec-support` 0.20.0.
 
-### small-mcap
+### mcap-codec-support 0.20.0
 
-- `read_message` reads recordings whose summary leaves out channels or schemas,
-  including in reverse.
-- Rebuilding a summary finds channels and schemas that are defined only inside
-  chunks, and indexes attachments and metadata from the data section.
-- Copying chunks unchanged preserves records with trailing padding or non-ASCII
-  compression names.
+- Lossy Cloudini compression keeps packed point colors. `FLOAT32` fields named
+  `rgb`, `rgba`, `bgr`, `bgra`, `argb`, or `abgr` hold color bits but were rounded
+  like coordinates, which turned ordinary colors black. Files written in lossy mode
+  by `mcap-codec-support` 0.2.0 to 0.19.0 (`pymcap-cli` 0.1.5 to 0.36.0) lost these
+  colors permanently. `UINT32` colors, lossless mode, and Draco were not affected.
+- Decompressed CloudINI point clouds take their size, layout, and byte order from the
+  compressed data instead of the surrounding message.
+- The FFmpeg decoder accepts raw VP9 and AV1 packets and codec names in any case.
 
-### mcap-ros2-support-fast
+### mcap-ros2-support-fast 0.9.0
 
 - Fields after an empty list of messages now follow the standard CDR padding. Reading
   such data from ROS 2 could silently return wrong values. This affects an empty list
@@ -47,13 +76,39 @@ User-facing notes for releases.
 - One `DecoderFactory` can decode several recordings that use the same schema ID for
   different schemas.
 
-### mcap-codec-support
+### small-mcap 0.18.0
 
-- Decompressed CloudINI point clouds take their size, layout, and byte order from the
-  compressed data instead of the surrounding message.
-- The FFmpeg decoder accepts raw VP9 and AV1 packets and codec names in any case.
+- `read_message` reads recordings whose summary leaves out channels or schemas,
+  including in reverse.
+- Rebuilding a summary finds channels and schemas that are defined only inside
+  chunks, and indexes attachments and metadata from the data section.
+- Copying chunks unchanged preserves records with trailing padding or non-ASCII
+  compression names.
 
-### pureini
+### robo-ws-bridge 0.14.0
+
+- Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
+  should be given the certificate's hash to accept it.
+- A new client no longer makes the server advertise all channels to every client
+  again, which made them subscribe twice and receive duplicate messages.
+- The client reconnects after the server closes the connection cleanly, and restores
+  its subscriptions with the new channel IDs.
+- `unadvertise` ends the subscriptions to the withdrawn channels and calls the
+  `on_unsubscribe` handlers.
+
+### ros-parser 0.10.0
+
+- An escaped backslash in a message path string is no longer combined with the
+  character after it, so `\\n` stays a backslash and an `n`.
+- Message definitions with an empty last section or with comments before a `MSG:`
+  header parse correctly.
+
+### pointcloud2 0.8.0
+
+- `read_points` with both `uvs` and `skip_nans=True` selects points by their position
+  in the original cloud.
+
+### pureini 0.11.0
 
 - Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
   Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
@@ -68,28 +123,90 @@ User-facing notes for releases.
 - Encoding accepts 64-bit integer fields whose difference is only out of range across
   a chunk boundary, and extreme values in lossy streams that store raw integers.
 
-### pointcloud2
+### digitalis
 
-- `read_points` with both `uvs` and `skip_nans=True` selects points by their position
-  in the original cloud.
+- Removed the deprecated `digitalis` terminal app from this repository. 0.14.0 is
+  its last release and stays available on PyPI. Use the
+  [Digitalis web app](https://digitalis.marko.im/) instead.
 
-### robo-ws-bridge
+---
 
-- Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
-  should be given the certificate's hash to accept it.
-- A new client no longer makes the server advertise all channels to every client
-  again, which made them subscribe twice and receive duplicate messages.
-- The client reconnects after the server closes the connection cleanly, and restores
-  its subscriptions with the new channel IDs.
-- `unadvertise` ends the subscriptions to the withdrawn channels and calls the
-  `on_unsubscribe` handlers.
+## robo-ws-bridge 0.13.0
 
-### ros-parser
+- Added the `webtransport` extra, which serves the Foxglove protocol over
+  WebTransport through `WebTransportBridgeServer`. It shares channels and
+  messages with a `WebSocketBridgeServer`, and gives each subscription its own
+  QUIC stream so a large or lost frame delays only that subscription. The extra
+  needs Python 3.12 or newer on Linux (x86_64 or aarch64, glibc 2.34+) or macOS
+  arm64; the base package still installs everywhere.
+- `WebSocketBridgeClient` connects over WebTransport for `https://` URLs, and
+  `certificate_file` trusts a server's self-signed certificate.
+- Queued frames that a newer one can replace no longer count toward the limit
+  that disconnects slow clients, so large pending frames cannot trigger a reset
+  on their own.
+- The server rejects negative subscription IDs with an error status.
 
-- An escaped backslash in a message path string is no longer combined with the
-  character after it, so `\\n` stays a backslash and an `n`.
-- Message definitions with an empty last section or with comments before a `MSG:`
-  header parse correctly.
+---
+
+## pymcap-cli 0.36.0, mcap-codec-support 0.19.0, small-mcap 0.17.0, robo-ws-bridge 0.12.0, pointcloud2 0.7.0, digitalis 0.14.0
+
+Headline: `roscompress` can be called from Python and returns its statistics and
+dropped frames.
+
+### pymcap-cli 0.36.0
+
+- Added `compress()` in `pymcap_cli.cmd.roscompress_cmd`, which runs the
+  single-file `roscompress` pipeline from Python. It returns processing
+  statistics and every dropped image, raises `RoscompressError` on failure,
+  never prompts, and rejects existing output unless `force=True`.
+- `roscompress` reports a failure when processing had errors, even without
+  `--delete-source`. The output is kept for inspection.
+- `roscompress` leaves an existing output untouched when it fails before writing,
+  and refuses an output that is a hard link to the input or to any split of an
+  input bag.
+- `file://` inputs with percent-encoded characters, Windows drive letters, or UNC
+  hosts now open correctly, and `file://` bag directories expand to their splits.
+
+### digitalis 0.14.0
+
+- Fixed a crash in the diagnostics panel on Python 3.10 and 3.11 when it checked
+  a message's status level.
+- Removed the unused `lark` dependency.
+
+### mcap-codec-support 0.19.0, small-mcap 0.17.0, robo-ws-bridge 0.12.0, pointcloud2 0.7.0
+
+- Type annotation and internal cleanups only; no change in behavior.
+
+---
+
+## pymcap-cli 0.35.0, mcap-codec-support 0.18.0
+
+Headline: video compression drops corrupt JPEGs without shifting the timestamps of
+the frames around them, and works without a system FFmpeg.
+
+### pymcap-cli 0.35.0
+
+- `roscompress` skips malformed or incomplete JPEG images and logs each one with
+  its topic, timestamps, frame ID, payload hash, and reason. The remaining frames
+  keep their own timestamps.
+- `roscompress` now fails and removes the partial output when an encoder loses
+  frames or cannot flush, instead of writing a shorter video.
+- The live bridge reports a failing video encoder or transform once per topic
+  instead of on every frame.
+- Fixed a failure when several processes cached the same ROS message package at
+  once.
+- The `video` and `pointcloud` extras now require `mcap-codec-support` 0.18.0 or
+  newer.
+
+### mcap-codec-support 0.18.0
+
+- The `video` extra includes `portable-ffmpeg`, which downloads and caches FFmpeg
+  on first use when `ffmpeg` or `ffprobe` is not on `PATH`.
+- JPEG inputs are decoded independently with strict checks, and malformed ones
+  raise the new `CorruptImageError`. The FFmpeg and GStreamer backends now need
+  PyAV, included in the `video` extra, to validate JPEGs.
+- Encoder flush failures and timeouts raise `VideoEncoderError` instead of
+  silently losing frames.
 
 ---
 
