@@ -8,20 +8,20 @@ use crate::types::{EncodingInfo, EncodingOptions, FieldType, PointField};
 use crate::varint::decode_at as decode_varint_at;
 use crate::varint_block::{decode_stream, decode_streams, is_supported};
 
-const GEOMETRY_FIELDS: usize = 3;
+pub(crate) const GEOMETRY_FIELDS: usize = 3;
 const MAX_RESOLUTION: f32 = 1e18;
 
-const MODE_RAW: u8 = 0;
-const MODE_PREDICTED: u8 = 1;
+pub(crate) const MODE_RAW: u8 = 0;
+pub(crate) const MODE_PREDICTED: u8 = 1;
 
-const PREVIOUS: u8 = 0;
-const LAG: u8 = 1;
-const MEDIAN: u8 = 2;
-const SECOND_ORDER: u8 = 3;
+pub(crate) const PREVIOUS: u8 = 0;
+pub(crate) const LAG: u8 = 1;
+pub(crate) const MEDIAN: u8 = 2;
+pub(crate) const SECOND_ORDER: u8 = 3;
 
-const MASK_NONE: u8 = 0;
-const MASK_NAN: u8 = 1;
-const MASK_ZERO: u8 = 2;
+pub(crate) const MASK_NONE: u8 = 0;
+pub(crate) const MASK_NAN: u8 = 1;
+pub(crate) const MASK_ZERO: u8 = 2;
 
 pub(crate) fn uses_v6_codec(info: &EncodingInfo) -> bool {
     info.version >= 6
@@ -30,7 +30,7 @@ pub(crate) fn uses_v6_codec(info: &EncodingInfo) -> bool {
         && info.fields[..GEOMETRY_FIELDS].iter().all(is_float_column)
 }
 
-fn is_float_column(field: &PointField) -> bool {
+pub(crate) fn is_float_column(field: &PointField) -> bool {
     field.field_type == FieldType::Float32
         && field
             .resolution
@@ -432,7 +432,7 @@ fn read_bits(bits: &[u8]) -> u64 {
 
 /// LOCO-I median edge detector. The wrapping arithmetic only matters for corrupted streams.
 #[inline(always)]
-fn median_prediction(left: i64, up: i64, up_left: i64) -> i64 {
+pub(crate) fn median_prediction(left: i64, up: i64, up_left: i64) -> i64 {
     let high = left.max(up);
     let low = left.min(up);
     if up_left >= high {

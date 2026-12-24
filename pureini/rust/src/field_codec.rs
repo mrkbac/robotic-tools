@@ -1789,7 +1789,11 @@ pub fn build_decoders(
     decoders
 }
 
-fn encoder_for_field(field: &PointField, encoding: EncodingOptions, version: u8) -> FieldEncoder {
+pub(crate) fn encoder_for_field(
+    field: &PointField,
+    encoding: EncodingOptions,
+    version: u8,
+) -> FieldEncoder {
     let offset = field.offset as usize;
     match field.field_type {
         FieldType::Float32 => match (encoding, field.resolution) {

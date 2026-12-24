@@ -1,10 +1,10 @@
-//! Bulk decoding of varint streams into columns of `i32`, up to four varints per byte shuffle.
+//! Bulk coding of varint streams from and into columns of `i32`, up to four varints per byte shuffle.
 //!
 //! The position of a varint is known only once the previous ones are parsed. Decoding several streams
 //! in one loop lets the processor overlap those dependency chains, so a single stream is first cut into
 //! parts at varint boundaries, which are cheap to find.
 //!
-//! Every function returns `None` for what it does not handle: varints of more than four bytes, zero codes
+//! Every decoding function returns `None` for what it does not handle: varints of more than four bytes, zero codes
 //! (the NaN marker of float streams) and truncated streams. The caller then decodes value by value, which
 //! also reports the errors.
 
@@ -12,6 +12,9 @@
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+/// Below this magnitude a value has a varint of at most four bytes.
+pub(crate) const MAX_BLOCK_VARINT: u64 = 1 << 27;
 
 const PARTS: usize = 4;
 const MIN_PART_VALUES: usize = 16;
@@ -305,6 +308,240 @@ fn find_varint_starts<const N: usize>(stream: &[u8], indexes: [usize; N]) -> Opt
     None
 }
 
+/// Runs `operation` compiled for the instructions of `is_supported`, if the processor has them. This only
+/// works for code that is inlined into the closure.
+#[inline(always)]
+pub(crate) fn vectorized<R>(operation: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "ssse3,sse4.1")]
+        fn run<R>(operation: impl FnOnce() -> R) -> R {
+            operation()
+        }
+        if is_supported() {
+            // The features that this needs were detected.
+            return unsafe { run(operation) };
+        }
+    }
+    operation()
+}
+
+/// The varint of a value from -2^27 to 2^27 without its 7-bit groups. `i32::MIN` becomes the NaN marker 0.
+#[inline(always)]
+fn value_to_code(value: i32) -> u32 {
+    ((value << 1) ^ (value >> 31)).wrapping_add(1) as u32
+}
+
+/// The size of the varints of `values`, or of those whose entry in `valid` is 1.
+pub(crate) fn varints_size(values: &[i32], valid: Option<&[u8]>) -> usize {
+    #[inline(always)]
+    fn size(value: i32) -> u32 {
+        let code = value_to_code(value);
+        1 + u32::from(code > 0x7f) + u32::from(code > 0x3fff) + u32::from(code > 0x1f_ffff)
+    }
+    let size = vectorized(
+        #[inline(always)]
+        || match valid {
+            Some(valid) => values
+                .iter()
+                .zip(valid)
+                .map(|(value, is_valid)| size(*value) * u32::from(*is_valid))
+                .sum::<u32>(),
+            None => values.iter().map(|value| size(*value)).sum(),
+        },
+    );
+    size as usize
+}
+
+/// How to move four varints of up to four bytes in 32-bit lanes to the front.
+#[derive(Clone, Copy)]
+#[repr(align(16))]
+struct Pack {
+    shuffle: [u8; 16],
+}
+
+/// Indexed by the lengths of the varints as digits of a number to the base five.
+static PACKS: [Pack; 625] = create_packs();
+
+const fn create_packs() -> [Pack; 625] {
+    let mut packs = [Pack {
+        shuffle: [0x80; 16],
+    }; 625];
+    let mut index = 0;
+    while index < 625 {
+        let mut lengths = index;
+        let mut position = 0;
+        let mut lane = 0;
+        while lane < LANES {
+            let mut byte = 0;
+            while byte < lengths % 5 {
+                packs[index].shuffle[position] = (lane * 4 + byte) as u8;
+                position += 1;
+                byte += 1;
+            }
+            lengths /= 5;
+            lane += 1;
+        }
+        index += 1;
+    }
+    packs
+}
+
+/// Writes the varints of four values from -2^27 to 2^27, except for those whose lane in `valid` is 0.
+/// Returns their size.
+///
+/// # Safety
+/// `target` must be valid for writing 16 bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "ssse3,sse4.1")]
+unsafe fn pack(values: &[i32; LANES], valid: &[u8; LANES], target: *mut u8) -> usize {
+    let values = unsafe { _mm_loadu_si128(values.as_ptr().cast()) };
+    let zigzag = _mm_xor_si128(_mm_slli_epi32::<1>(values), _mm_srai_epi32::<31>(values));
+    let codes = _mm_add_epi32(zigzag, _mm_set1_epi32(1));
+    // Splits the codes into pairs of 7-bit groups, then those into groups.
+    let halves = _mm_or_si128(
+        _mm_and_si128(codes, _mm_set1_epi32(0x3fff)),
+        _mm_and_si128(_mm_slli_epi32::<2>(codes), _mm_set1_epi32(0x3fff_0000)),
+    );
+    let groups = _mm_or_si128(
+        _mm_and_si128(halves, _mm_set1_epi16(0x7f)),
+        _mm_and_si128(_mm_slli_epi16::<1>(halves), _mm_set1_epi16(0x7f00)),
+    );
+    let has_two = _mm_cmpgt_epi32(codes, _mm_set1_epi32(0x7f));
+    let has_three = _mm_cmpgt_epi32(codes, _mm_set1_epi32(0x3fff));
+    let has_four = _mm_cmpgt_epi32(codes, _mm_set1_epi32(0x1f_ffff));
+    let continuation = _mm_or_si128(
+        _mm_and_si128(has_two, _mm_set1_epi32(0x80)),
+        _mm_or_si128(
+            _mm_and_si128(has_three, _mm_set1_epi32(0x8000)),
+            _mm_and_si128(has_four, _mm_set1_epi32(0x80_0000)),
+        ),
+    );
+    // A comparison that holds is -1.
+    let more = _mm_add_epi32(_mm_add_epi32(has_two, has_three), has_four);
+    let lengths = _mm_sub_epi32(_mm_set1_epi32(1), more);
+    let valid = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(*valid)));
+    let lengths = _mm_and_si128(lengths, _mm_sub_epi32(_mm_setzero_si128(), valid));
+    let lengths = _mm_packs_epi32(lengths, lengths);
+    let index = _mm_madd_epi16(lengths, _mm_setr_epi16(1, 5, 25, 125, 0, 0, 0, 0));
+    let index = _mm_add_epi32(index, _mm_srli_epi64::<32>(index));
+    let size = _mm_madd_epi16(lengths, _mm_setr_epi16(1, 1, 1, 1, 0, 0, 0, 0));
+    let size = _mm_add_epi32(size, _mm_srli_epi64::<32>(size));
+    let shuffle = unsafe {
+        _mm_load_si128(
+            PACKS[_mm_cvtsi128_si32(index) as usize]
+                .shuffle
+                .as_ptr()
+                .cast(),
+        )
+    };
+    let packed = _mm_shuffle_epi8(_mm_or_si128(groups, continuation), shuffle);
+    unsafe { _mm_storeu_si128(target.cast(), packed) };
+    _mm_cvtsi128_si32(size) as usize
+}
+
+/// Writes the varints of four values from -2^27 to 2^27, except for those whose lane in `valid` is 0.
+/// Returns their size.
+///
+/// # Safety
+/// `target` must be valid for writing 16 bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn pack(values: &[i32; LANES], valid: &[u8; LANES], target: *mut u8) -> usize {
+    let values = unsafe { vld1q_s32(values.as_ptr()) };
+    let zigzag = veorq_s32(vshlq_n_s32::<1>(values), vshrq_n_s32::<31>(values));
+    let codes = vaddq_u32(vreinterpretq_u32_s32(zigzag), vdupq_n_u32(1));
+    // Splits the codes into pairs of 7-bit groups, then those into groups.
+    let halves = vorrq_u32(
+        vandq_u32(codes, vdupq_n_u32(0x3fff)),
+        vandq_u32(vshlq_n_u32::<2>(codes), vdupq_n_u32(0x3fff_0000)),
+    );
+    let halves = vreinterpretq_u16_u32(halves);
+    let groups = vorrq_u16(
+        vandq_u16(halves, vdupq_n_u16(0x7f)),
+        vandq_u16(vshlq_n_u16::<1>(halves), vdupq_n_u16(0x7f00)),
+    );
+    let has_two = vcgtq_u32(codes, vdupq_n_u32(0x7f));
+    let has_three = vcgtq_u32(codes, vdupq_n_u32(0x3fff));
+    let has_four = vcgtq_u32(codes, vdupq_n_u32(0x1f_ffff));
+    let continuation = vorrq_u32(
+        vandq_u32(has_two, vdupq_n_u32(0x80)),
+        vorrq_u32(
+            vandq_u32(has_three, vdupq_n_u32(0x8000)),
+            vandq_u32(has_four, vdupq_n_u32(0x80_0000)),
+        ),
+    );
+    // A comparison that holds is -1.
+    let more = vaddq_u32(vaddq_u32(has_two, has_three), has_four);
+    let valid = valid.map(u32::from);
+    let lengths = vmulq_u32(vsubq_u32(vdupq_n_u32(1), more), unsafe {
+        vld1q_u32(valid.as_ptr())
+    });
+    let index = vaddvq_u32(vmulq_u32(lengths, unsafe {
+        vld1q_u32([1, 5, 25, 125].as_ptr())
+    }));
+    let shuffle = unsafe { vld1q_u8(PACKS[index as usize].shuffle.as_ptr()) };
+    let bytes = vorrq_u8(
+        vreinterpretq_u8_u16(groups),
+        vreinterpretq_u8_u32(continuation),
+    );
+    unsafe { vst1q_u8(target, vqtbl1q_u8(bytes, shuffle)) };
+    vaddvq_u32(lengths) as usize
+}
+
+/// Appends the varints of `values`, or of those whose entry in `valid` is 1 and not 0. The values are from
+/// -2^27 to 2^27, or `i32::MIN` for the NaN marker.
+pub(crate) fn append_varints(values: &[i32], valid: Option<&[u8]>, output: &mut Vec<u8>) {
+    let mut done = 0;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if is_supported() {
+        // The features that this needs were detected.
+        done = unsafe { append_varint_blocks(values, valid, output) };
+    }
+    for index in done..values.len() {
+        if valid.is_none_or(|valid| valid[index] == 1) {
+            let mut code = value_to_code(values[index]);
+            while code > 0x7f {
+                output.push(code as u8 | 0x80);
+                code >>= 7;
+            }
+            output.push(code as u8);
+        }
+    }
+}
+
+/// `append_varints` for all whole groups of four values. Returns the number of values that these have.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3,sse4.1"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+fn append_varint_blocks(values: &[i32], valid: Option<&[u8]>, output: &mut Vec<u8>) -> usize {
+    let (blocks, _) = values.as_chunks::<LANES>();
+    output.reserve(blocks.len() * LANES * MAX_VARINT_BYTES);
+    let start = output.len();
+    let mut size = 0;
+    // The reserve above has room for 16 bytes per block, more than any block moves the end by.
+    unsafe {
+        let target = output.as_mut_ptr().add(start);
+        match valid {
+            Some(valid) => {
+                let (valid_blocks, _) = valid.as_chunks::<LANES>();
+                for (block, valid_block) in blocks.iter().zip(valid_blocks) {
+                    size += pack(block, valid_block, target.add(size));
+                }
+            }
+            None => {
+                for block in blocks {
+                    size += pack(block, &[1; LANES], target.add(size));
+                }
+            }
+        }
+        output.set_len(start + size);
+    }
+    blocks.len() * LANES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +621,32 @@ mod tests {
                 assert_eq!(decode_stream(&corrupted, &mut column), None);
             }
         }
+    }
+
+    #[test]
+    fn append_varints_writes_what_the_scalar_encoder_writes() {
+        for count in [0, 1, 4, 5, 999] {
+            let values = mixed_values(count);
+            let valid = values.iter().map(|value| u8::from(value % 3 != 0));
+            let valid = valid.collect::<Vec<_>>();
+            let kept = values
+                .iter()
+                .zip(&valid)
+                .filter(|(_, is_valid)| **is_valid == 1);
+            let kept = kept.map(|(value, _)| *value).collect::<Vec<_>>();
+            for (valid, expected) in [(None, encode(&values)), (Some(&valid[..]), encode(&kept))] {
+                let mut stream = vec![7];
+                append_varints(&values, valid, &mut stream);
+                assert_eq!(stream[1..], expected);
+                assert_eq!(varints_size(&values, valid), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn append_varints_writes_nan_markers() {
+        let mut stream = Vec::new();
+        append_varints(&[1, i32::MIN, 1, 1, i32::MIN], None, &mut stream);
+        assert_eq!(stream, [3, 0, 3, 3, 0]);
     }
 }

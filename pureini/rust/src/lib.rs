@@ -3,6 +3,7 @@ mod field_codec;
 mod preprocess;
 mod types;
 mod v6;
+mod v6_encoder;
 mod varint;
 mod varint_block;
 

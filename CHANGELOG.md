@@ -57,7 +57,12 @@ User-facing notes for releases.
 
 - Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
   Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
-  (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
+  (Zstandard, 0.001 m resolution, four test clouds).
+- Writes CloudINI V6 with `EncodingInfo(version=6)`. The output matches the C++
+  library, is 8 to 38% smaller than V5, and takes no longer to write (same test
+  clouds). V5 stays the default because older readers reject V6.
+- Encodes integer fields faster: a cloud with five of them takes 20% less time
+  in V5, with the same output.
 - Binary headers decode for point clouds whose width has a low byte of 10, such as 10
   or 266 points.
 - Encoding accepts 64-bit integer fields whose difference is only out of range across
