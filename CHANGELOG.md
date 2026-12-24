@@ -7,8 +7,8 @@ User-facing notes for releases.
 ## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 
 Headline: the live bridge can run over WebTransport, lossy point-cloud compression
-keeps packed colors, and many bugs in reading, merging, and recovering recordings
-are fixed.
+keeps packed colors, CloudINI V6 clouds can be read, and many bugs in reading,
+merging, and recovering recordings are fixed.
 
 ### pymcap-cli 0.37.0
 
@@ -110,6 +110,9 @@ are fixed.
 
 ### pureini 0.11.0
 
+- Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
+  Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
+  (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
 - Binary headers decode for point clouds whose width has a low byte of 10, such as 10
   or 266 points.
 - Encoding accepts 64-bit integer fields whose difference is only out of range across

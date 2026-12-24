@@ -10,9 +10,39 @@ on:
       - synchronize
       - ready_for_review
 
+# A new push to a pull request cancels the run for the previous push. Every other run, such as the
+# one that publishes from main, gets its own group and is never cancelled.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  select:
+    name: select jobs
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.select.outputs.packages }}
+      pureini-wheels: ${{ steps.select.outputs.pureini-wheels }}
+      optional-dependencies: ${{ steps.select.outputs.optional-dependencies }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # A pull request is checked out as its merge commit, whose first parent is the base branch.
+      - name: Select the jobs that the changed files need
+        id: select
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: |
+          set -o pipefail
+          python3 scripts/select_ci_jobs.py --base "$BASE" | tee -a "$GITHUB_OUTPUT"
+
   optional-dependencies:
     name: optional dependency wheel matrix
+    needs: select
+    if: needs.select.outputs.optional-dependencies == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -54,35 +84,32 @@ jobs:
           dist/optional-dependencies/small_mcap-*.whl
 
   test:
+    needs: select
+    if: needs.select.outputs.packages != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        package:
-          - { dir: small-mcap, cov: true, config: small-mcap/pyproject.toml, submodules: true }
-          - { dir: pymcap-cli, cov: true, config: pymcap-cli/pyproject.toml, submodules: true }
-          - { dir: mcap-ros2-support-fast, cov: true, config: mcap-ros2-support-fast/pyproject.toml, submodules: true }
-          - { dir: mcap-codec-support, cov: true, config: mcap-codec-support/pyproject.toml, submodules: false }
-          - { dir: ros-parser, cov: true, config: ros-parser/pyproject.toml, submodules: false }
-          - { dir: pointcloud2, cov: true, config: pointcloud2/pyproject.toml, submodules: false }
-          - { dir: pureini, cov: false, config: pyproject.toml, submodules: false }
-          - { dir: robo-ws-bridge, cov: true, config: robo-ws-bridge/pyproject.toml, submodules: false }
+        package: ${{ fromJSON(needs.select.outputs.packages) }}
 
-    name: test (${{ matrix.package.dir }}, ${{ matrix.python-version }})
+    name: test (${{ matrix.package }}, ${{ matrix.python-version }})
+    env:
+      HAS_COVERAGE: ${{ matrix.package != 'pureini' }}
+      NEEDS_SUBMODULES: ${{ contains(fromJSON('["small-mcap", "pymcap-cli", "mcap-ros2-support-fast"]'), matrix.package) }}
 
     steps:
       - uses: actions/checkout@v7
         with:
-          lfs: ${{ matrix.package.submodules }}
+          lfs: ${{ env.NEEDS_SUBMODULES }}
 
       - name: Compute submodule cache key
-        if: matrix.package.submodules
+        if: env.NEEDS_SUBMODULES == 'true'
         id: submodule-key
         run: echo "hash=$(git ls-tree HEAD data/ | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Cache submodules
-        if: matrix.package.submodules
+        if: env.NEEDS_SUBMODULES == 'true'
         id: submodule-cache
         uses: actions/cache@v6
         with:
@@ -92,7 +119,7 @@ jobs:
           key: submodules-${{ runner.os }}-${{ steps.submodule-key.outputs.hash }}
 
       - name: Checkout submodules
-        if: matrix.package.submodules && steps.submodule-cache.outputs.cache-hit != 'true'
+        if: env.NEEDS_SUBMODULES == 'true' && steps.submodule-cache.outputs.cache-hit != 'true'
         run: |
           git submodule update --init --depth=1
           git submodule foreach --recursive 'git lfs pull'
@@ -104,24 +131,24 @@ jobs:
           activate-environment: true
           enable-cache: true
           prune-cache: true
-          cache-suffix: test-${{ matrix.package.dir }}
+          cache-suffix: test-${{ matrix.package }}
 
       - name: Install dependencies
         run: uv sync --frozen --all-groups --all-extras --all-packages
 
       - name: Install PureINI minimum Rust toolchain
-        if: matrix.package.dir == 'pureini' && matrix.python-version == '3.13'
+        if: matrix.package == 'pureini' && matrix.python-version == '3.13'
         uses: dtolnay/rust-toolchain@1.88
 
       - name: Run PureINI Rust unit tests at MSRV
-        if: matrix.package.dir == 'pureini' && matrix.python-version == '3.13'
+        if: matrix.package == 'pureini' && matrix.python-version == '3.13'
         run: |
           python_libdir="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
             uv run --frozen cargo test --manifest-path pureini/rust/Cargo.toml
 
       - name: Install mcap CLI
-        if: matrix.package.dir == 'pymcap-cli'
+        if: matrix.package == 'pymcap-cli'
         run: |
           curl -L https://github.com/foxglove/mcap/releases/download/releases%2Fmcap-cli%2Fv0.0.57/mcap-linux-amd64 -o /tmp/mcap
           chmod +x /tmp/mcap
@@ -130,33 +157,35 @@ jobs:
 
       - name: Run tests
         run: |
-          if [ "${{ matrix.package.cov }}" = "true" ]; then
-            cov_module=$(echo "${{ matrix.package.dir }}" | tr '-' '_')
+          if [ "$HAS_COVERAGE" = "true" ]; then
+            cov_module=$(echo "${{ matrix.package }}" | tr '-' '_')
             uv run pytest \
-              ${{ matrix.package.dir }}/tests \
+              ${{ matrix.package }}/tests \
               -v \
               -m "not benchmark" \
               --benchmark-skip \
-              --cov=${{ matrix.package.dir }}/src/$cov_module \
-              --cov-config=${{ matrix.package.config }} \
+              --cov=${{ matrix.package }}/src/$cov_module \
+              --cov-config=${{ matrix.package }}/pyproject.toml \
               --cov-report=term-missing \
-              --cov-report=xml:coverage-${{ matrix.package.dir }}.xml \
+              --cov-report=xml:coverage-${{ matrix.package }}.xml \
               -n auto
           else
-            uv run pytest ${{ matrix.package.dir }}/tests -v --no-cov -m "not benchmark" -n auto
+            uv run pytest ${{ matrix.package }}/tests -v --no-cov -m "not benchmark" -n auto
           fi
 
       - name: Upload coverage reports to Codecov
-        if: matrix.package.cov
+        if: env.HAS_COVERAGE == 'true'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          flags: ${{ matrix.package.dir }}
-          files: coverage-${{ matrix.package.dir }}.xml
+          flags: ${{ matrix.package }}
+          files: coverage-${{ matrix.package }}.xml
           disable_search: true
 
   pureini-rust-coverage:
     name: pureini Rust coverage
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.packages), 'pureini')
     runs-on: ubuntu-latest
 
     steps:
@@ -220,16 +249,13 @@ jobs:
 
   pureini-wheel:
     name: pureini wheel (${{ matrix.platform.target }})
+    needs: select
+    if: needs.select.outputs.pureini-wheels != '[]'
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - { runner: ubuntu-24.04, target: linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, target: linux-aarch64 }
-          - { runner: macos-15-intel, target: macos-x86_64 }
-          - { runner: macos-15, target: macos-aarch64 }
-          - { runner: windows-2025, target: windows-x86_64 }
+        platform: ${{ fromJSON(needs.select.outputs.pureini-wheels) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -298,6 +324,8 @@ jobs:
 
   pureini-sdist:
     name: pureini sdist rebuild
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.packages), 'pureini')
     runs-on: ubuntu-24.04
 
     steps:
