@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import TYPE_CHECKING
 
@@ -21,14 +22,18 @@ from mcap_ros2_support_fast.decoder import DecoderFactory
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from pureini import PointcloudDecoder
 from pymcap_cli.cli import app
+from pymcap_cli.cmd._roscompress import RoscompressConfig
 from pymcap_cli.cmd._roscompress_topic_options import PointcloudTopicProfile
-from pymcap_cli.cmd.roscompress_cmd import roscompress
+from pymcap_cli.cmd.roscompress_cmd import (
+    RoscompressOptions,
+    _create_batch_recipe,
+    roscompress,
+)
 from small_mcap import CompressionType, McapWriter, get_summary, read_message, read_message_decoded
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pymcap_cli.cmd._roscompress import RoscompressConfig
     from pymcap_cli.core.message_filter import TopicSelection
     from pymcap_cli.core.processors.message_transform import MessageTransformProcessor
 
@@ -337,6 +342,19 @@ def test_roscompress_warns_when_a_pointcloud_profile_matches_nothing(
         and "/lidar/pionts" in str(record.args)
         for record in caplog.records
     )
+
+
+def test_batch_recipe_matches_released_versions_until_v6_is_selected():
+    def recipe_digest(config: RoscompressConfig) -> str:
+        options = RoscompressOptions(
+            defaults=config, pointcloud_topic_settings={"/lidar/points": config}
+        )
+        return hashlib.sha256(_create_batch_recipe(options).encode()).hexdigest()
+
+    # Digest of repr(options) in pymcap-cli 0.37.0, which had no cloudini_version.
+    released = "63ad7fc59d06731a519711607bc9712eab87a29296df88303a8a1710145af606"
+    assert recipe_digest(RoscompressConfig()) == released
+    assert recipe_digest(RoscompressConfig(cloudini_version=6)) != released
 
 
 def _cloudini_versions(path: Path) -> dict[str, set[int]]:

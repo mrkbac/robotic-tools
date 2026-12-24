@@ -200,6 +200,12 @@ class RoscompressOptions:
     video_decode_workers: int | None = None
 
 
+def _create_batch_recipe(options: RoscompressOptions) -> str:
+    # Archives from pymcap-cli 0.37 and older have no Cloudini version. Leaving out the
+    # default keeps the outputs they list recognized.
+    return repr(options).replace(", cloudini_version=5", "")
+
+
 @dataclass(frozen=True, slots=True)
 class RoscompressResult:
     """Processing statistics and all images intentionally rejected before encoding."""
@@ -542,7 +548,7 @@ def roscompress(
                 input_dir,
                 output_dir,
                 run_one,
-                recipe=repr(options),
+                recipe=_create_batch_recipe(options),
                 continue_on_error=continue_on_error,
                 force=force,
                 preserved_topic_patterns=() if has_time_filter else options.topics,

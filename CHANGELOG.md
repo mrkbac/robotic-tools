@@ -15,9 +15,6 @@ User-facing notes for releases.
   encoding took up to 20% longer. Lossless clouds do not get smaller. The default
   stays `5`, because readers older than pymcap-cli 0.37, pureini 0.11, or the C++
   Cloudini library 1.4 reject V6.
-- `roscompress --batch` does not recognize outputs of earlier versions as done,
-  because the recorded settings now include the Cloudini version. Use a new output
-  directory, or `--force` to compress them again.
 
 ### mcap-codec-support
 
