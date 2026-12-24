@@ -307,6 +307,12 @@ def read_points(
     if host_is_big != cloud.is_bigendian:
         points = points.byteswap()
 
+    # Select points indexed by the uvs field before NaN filtering so indices
+    # refer to the original cloud layout rather than post-filter positions.
+    if uvs is not None:
+        indices = uvs if isinstance(uvs, np.ndarray) else np.fromiter(uvs, int)
+        points = points[indices]
+
     # Check if we want to drop points with nan values
     if skip_nans and not cloud.is_dense and points.dtype.names is not None:
         # Init mask which selects all points
@@ -317,11 +323,6 @@ def read_points(
                 not_nan_mask = np.logical_and(not_nan_mask, ~np.isnan(points[field_name]))
         # Select these points
         points = points[not_nan_mask]
-
-    # Select points indexed by the uvs field
-    if uvs is not None:
-        indices = uvs if isinstance(uvs, np.ndarray) else np.fromiter(uvs, int)
-        points = points[indices]
 
     # Cast into 2d array if cloud is 'organized'
     if reshape_organized_cloud and cloud.height > 1:

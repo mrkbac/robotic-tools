@@ -8,6 +8,7 @@ import math
 import struct
 import subprocess
 import xml.etree.ElementTree as ET
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -415,3 +416,24 @@ def test_unknown_schema_topic_is_skipped(tmp_path):
     # Driver returns 1 when no writers were created — that's the contract.
     rc = run_export(file=str(src), output=out, exporter=GeoJsonExporter())
     assert rc == 1
+
+
+def test_extract_samples_geopoint_nonfinite_altitude_and_coords() -> None:
+    samples = list(
+        extract_samples(
+            "geographic_msgs/msg/GeoPoint",
+            SimpleNamespace(latitude=47.5, longitude=8.5, altitude=float("nan")),
+            1_000,
+        )
+    )
+    assert len(samples) == 1
+    assert samples[0].alt is None
+
+    inf_samples = list(
+        extract_samples(
+            "geographic_msgs/msg/GeoPoint",
+            SimpleNamespace(latitude=float("inf"), longitude=8.5, altitude=10.0),
+            2_000,
+        )
+    )
+    assert inf_samples == []

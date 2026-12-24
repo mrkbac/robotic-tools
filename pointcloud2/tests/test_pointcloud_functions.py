@@ -285,6 +285,27 @@ class TestReadPoints:
         assert points.dtype.names == ("x", "y", "z")
         np.testing.assert_array_equal(points["x"], [[1.0, 4.0], [7.0, 10.0]])
 
+    def test_skip_nans_with_uvs_indexes_original_cloud(self):
+        """uvs must index original cloud positions before skip_nans drops NaN points."""
+        points_data = np.array(
+            [(np.nan, 0.0, 0.0), (1.0, 2.0, 3.0), (4.0, 5.0, 6.0)],
+            dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4")],
+        )
+        fields = [
+            PointField("x", 0, PointField.FLOAT32),
+            PointField("y", 4, PointField.FLOAT32),
+            PointField("z", 8, PointField.FLOAT32),
+        ]
+        cloud = create_cloud(header=None, fields=fields, points=points_data)
+
+        selected = read_points(cloud, skip_nans=True, uvs=[1])
+        assert len(selected) == 1
+        assert tuple(selected[0]) == (1.0, 2.0, 3.0)
+
+        selected_tail = read_points(cloud, skip_nans=True, uvs=[0, 2])
+        assert len(selected_tail) == 1
+        assert tuple(selected_tail[0]) == (4.0, 5.0, 6.0)
+
 
 class TestCreateCloud:
     """Test the create_cloud function."""

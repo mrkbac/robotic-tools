@@ -910,3 +910,37 @@ def test_find_binary_without_system_or_portable_dependency(monkeypatch: pytest.M
 
     assert ffmpeg.find_ffmpeg() is None
     assert ffmpeg.find_ffprobe() is None
+
+
+def test_ffmpeg_decompressor_decodes_raw_vp9_and_uppercase_h265() -> None:
+    av = pytest.importorskip("av")
+    np = pytest.importorskip("numpy")
+    from mcap_codec_support.video.pyav import VideoEncoder  # noqa: PLC0415
+
+    for encoder_name, codec_label in (("libvpx-vp9", "vp9"), ("libx265", "H265")):
+        enc = VideoEncoder(64, 64, encoder_name)
+        packets = [
+            pkt
+            for i in range(3)
+            if (
+                pkt := enc.encode(
+                    av.VideoFrame.from_ndarray(
+                        np.full((64, 64, 3), i * 50, np.uint8), format="rgb24"
+                    )
+                )
+            )
+        ]
+        packets.extend(enc.flush_packets())
+
+        dec = ffmpeg.FFmpegVideoDecompressor(video_format="compressed")
+        frames = [f for pkt in packets if (f := dec.decompress(pkt, codec_label)) is not None]
+        frames.extend(dec.flush())
+        assert len(frames) == 3
+
+
+def test_ffmpeg_decompressor_passes_existing_ivf_stream_through() -> None:
+    header = b"DKIF" + bytes(28)
+    dec = ffmpeg.FFmpegVideoDecompressor()
+    assert dec._format_packet(header + b"first", "vp9") == header + b"first"
+    # Later pieces continue the caller's own IVF framing and must not be wrapped again.
+    assert dec._format_packet(b"continuation", "vp9") == b"continuation"

@@ -444,7 +444,7 @@ def test_rebuild_registers_in_chunk_definitions_and_estimates_sizes(monkeypatch)
     monkeypatch.setattr(
         rebuild_module,
         "stream_reader",
-        lambda *_args, **_kwargs: iter([Header("", "test"), lazy, index]),
+        lambda *_args, **_kwargs: iter([Header("", "test"), channel, lazy, index]),
     )
     estimated = rebuild_summary(
         io.BytesIO(),

@@ -1,5 +1,6 @@
 """Message path parser for Foxglove message path syntax."""
 
+import re
 from typing import Any
 
 from .._lark_standalone_runtime import Token, Transformer
@@ -30,6 +31,9 @@ from .models import (
     StreamModifier,
     Variable,
 )
+
+_STRING_ESCAPE_RE = re.compile(r"\\(['\"ntr\\])")
+_STRING_ESCAPES = {"'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 
 
 def _check_math_operation(operation: str) -> None:
@@ -207,15 +211,7 @@ class MessagePathTransformer(Transformer[Token, MessagePath]):
         # Remove surrounding quotes
         if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
             s = s[1:-1]
-        # Unescape standard escape sequences and return
-        return (
-            s.replace("\\'", "'")
-            .replace('\\"', '"')
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace("\\r", "\r")
-            .replace("\\\\", "\\")
-        )
+        return _STRING_ESCAPE_RE.sub(lambda m: _STRING_ESCAPES[m.group(1)], s)
 
 
 _parser: Any = Lark_StandAlone(transformer=MessagePathTransformer())  # ty: ignore[invalid-argument-type]  # generated parser stub
