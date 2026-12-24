@@ -5,6 +5,7 @@ import pytest
 from pymcap_cli.cli import app
 from pymcap_cli.cmd import (
     compress_cmd,
+    decompress_cmd,
     filter_cmd,
     merge_cmd,
     process_cmd,
@@ -13,12 +14,15 @@ from pymcap_cli.cmd import (
 )
 from pymcap_cli.core.mcap_processor import OverwriteCollisionPolicy
 
+from tests.fixtures.mcap_generator import create_multi_topic_mcap
 from tests.helpers import empty_processor_result
 
 
 def _fake_run_processor(seen: list[OverwriteCollisionPolicy]):
-    def fake_run_processor(*, files, output, input_options, output_options):
-        _ = files, input_options
+    def fake_run_processor(
+        *, files, output, input_options, output_options, cleanup_on_error: bool = False
+    ):
+        _ = files, input_options, cleanup_on_error
         assert output == Path("out.mcap")
         seen.append(output_options.overwrite_policy)
         # A successful run wrote at least one message; recover exits 0 only when it did.
@@ -161,3 +165,22 @@ def test_filter_cmd_passes_early_bail_option(monkeypatch):
 
     assert exit_code == 0
     assert seen == [True]
+
+
+@pytest.mark.parametrize("mode", ["compress", "decompress"])
+def test_compress_and_decompress_no_clobber_preserve_existing_output(
+    mode: str, tmp_path: Path
+) -> None:
+    in_path = tmp_path / "in.mcap"
+    out_path = tmp_path / "existing.mcap"
+    in_path.write_bytes(create_multi_topic_mcap(["/lidar_top"], messages_per_topic=1))
+    out_path.write_bytes(b"DO_NOT_DELETE")
+
+    if mode == "compress":
+        rc = compress_cmd.compress(str(in_path), out_path, no_clobber=True)
+    else:
+        rc = decompress_cmd.decompress(str(in_path), out_path, no_clobber=True)
+
+    assert rc == 1
+    assert out_path.exists()
+    assert out_path.read_bytes() == b"DO_NOT_DELETE"

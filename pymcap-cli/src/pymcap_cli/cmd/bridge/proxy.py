@@ -155,6 +155,7 @@ class BridgeProxy:
         # video rungs by downstream channel id.
         self._governor: AdaptiveQualityGovernor[int] = AdaptiveQualityGovernor()
         self._shutdown_event = asyncio.Event()
+        self._upstream_lifecycle_lock = asyncio.Lock()
         self._channels: dict[int, _ChannelState] = {}
         self._downstream_to_upstream: dict[int, int] = {}
         self._client_subscriptions: dict[BridgeConnection, dict[int, tuple[int, int]]] = {}
@@ -293,12 +294,18 @@ class BridgeProxy:
         state = self._channels.pop(upstream_id, None)
         if state is None:
             return
+        # The upstream subscription ends with the channel; clients subscribe again
+        # if it is re-advertised, which must then open a new one.
+        self._upstream_subscriptions.pop(upstream_id, None)
         if state.worker is not None:
             await state.worker.close()
         self._governor.unregister(state.downstream_id)
-        self._downstream_to_upstream.pop(state.downstream_id, None)
         self._refresh_transform_count()
+        self.downstream_server.unregister_channel(state.downstream_id)
         await self.downstream_server.unadvertise([state.downstream_id])
+        # Ending the subscriptions above still resolves this id; without the mapping
+        # it could be taken for an upstream channel with the same number.
+        self._downstream_to_upstream.pop(state.downstream_id, None)
 
     async def handle_upstream_message(
         self, channel: ChannelInfo, timestamp: int, payload: bytes
@@ -349,9 +356,19 @@ class BridgeProxy:
         )
 
     async def handle_upstream_disconnected(self) -> None:
-        self._upstream_subscriptions.clear()
+        async with self._upstream_lifecycle_lock:
+            self._upstream_subscriptions.clear()
+            # The next connection may give the same channel ids to other topics, so
+            # clients have to subscribe again from the new advertisements.
+            for state in list(self._channels.values()):
+                await self.handle_upstream_unadvertise(state.upstream_info)
 
     async def handle_upstream_reconnected(self) -> None:
+        # The client reconnects in its own task, possibly before the teardown finished.
+        async with self._upstream_lifecycle_lock:
+            await self._restore_upstream_subscriptions()
+
+    async def _restore_upstream_subscriptions(self) -> None:
         ref_counts: dict[int, int] = {}
         for subscriptions in self._client_subscriptions.values():
             for channel_id, _upstream_sub_id in subscriptions.values():

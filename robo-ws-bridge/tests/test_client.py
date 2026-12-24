@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import socket
 import struct
@@ -18,9 +19,12 @@ from robo_ws_bridge import (
 )
 from robo_ws_bridge.ws_types import BinaryOpCodes, ConnectionStatus
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+from websockets.typing import Subprotocol
 
 if TYPE_CHECKING:
     from websockets.asyncio.client import ClientConnection
+    from websockets.asyncio.server import ServerConnection
 
 
 def test_connection_graph_applies_updates_and_removals() -> None:
@@ -424,3 +428,73 @@ def test_parameter_and_asset_requests_correlate_responses() -> None:
     assert asset == b"mesh"
     assert client._pending_param_requests == {}
     assert client._pending_asset_requests == {}
+
+
+@pytest.mark.parametrize("scenario", ["unadvertise", "abort", "clean_close"])
+def test_client_resubscribes_when_channel_id_is_advertised_again(scenario: str) -> None:
+    """A spec-conforming server drops subscriptions to channels it does not know."""
+    channel = {
+        "id": 1,
+        "topic": "/lidar_top",
+        "encoding": "cdr",
+        "schemaName": "std_msgs/msg/String",
+        "schema": "string data",
+    }
+    advertise = json.dumps({"op": "advertise", "channels": [channel]})
+
+    async def run() -> list[bytes]:
+        is_available = True
+        subscriptions: dict[ServerConnection, set[int]] = {}
+        connected: asyncio.Queue[ServerConnection] = asyncio.Queue()
+        subscribed: asyncio.Queue[int] = asyncio.Queue()
+
+        async def handler(websocket: ServerConnection) -> None:
+            subscriptions[websocket] = set()
+            if is_available:
+                await websocket.send(advertise)
+            connected.put_nowait(websocket)
+            with contextlib.suppress(ConnectionClosed):
+                async for raw in websocket:
+                    message = json.loads(raw)
+                    for entry in message.get("subscriptions", []):
+                        if is_available and entry["channelId"] == 1:
+                            subscriptions[websocket].add(entry["id"])
+                            subscribed.put_nowait(entry["id"])
+
+        async with serve(
+            handler, "127.0.0.1", 0, subprotocols=[Subprotocol("foxglove.websocket.v1")]
+        ) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            client = WebSocketBridgeClient(f"ws://127.0.0.1:{port}")
+            received: asyncio.Queue[bytes] = asyncio.Queue()
+            client.on_message(lambda _channel, _ts, data: received.put_nowait(data))
+            await client.connect()
+            await client.subscribe("/lidar_top")
+            websocket = await connected.get()
+            await subscribed.get()
+
+            is_available = False
+            if scenario == "unadvertise":
+                subscriptions[websocket].clear()
+                await websocket.send(json.dumps({"op": "unadvertise", "channelIds": [1]}))
+            else:
+                if scenario == "abort":
+                    websocket.transport.abort()
+                else:
+                    await websocket.close()
+                websocket = await connected.get()
+            await asyncio.sleep(0.1)  # any stale re-subscription is refused here
+
+            is_available = True
+            await websocket.send(advertise)
+            await subscribed.get()
+            for sub_id in subscriptions[websocket]:
+                await websocket.send(struct.pack("<BIQ", 1, sub_id, 100) + b"msg")
+            messages = [await received.get()]
+            await asyncio.sleep(0.05)
+            while not received.empty():
+                messages.append(received.get_nowait())
+            await client.disconnect()
+            return messages
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == [b"msg"]

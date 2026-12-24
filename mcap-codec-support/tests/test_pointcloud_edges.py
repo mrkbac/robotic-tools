@@ -1,16 +1,19 @@
 """Hermetic edge and contract tests for point-cloud codecs."""
 
 import builtins
+import struct
 import sys
 from types import SimpleNamespace
 
 import mcap_codec_support.pointcloud.compression as compression
 import mcap_codec_support.pointcloud.factories as factories
 import numpy as np
+import pureini
 import pytest
 from mcap_codec_support._messages import Header, Time
 from mcap_codec_support.pointcloud import PointCloud2 as DecodedPointCloud2
 from mcap_codec_support.pointcloud import PointField as DecodedPointField
+from mcap_codec_support.pointcloud import build_compressed_pointcloud2_message
 from mcap_codec_support.pointcloud._pureini import pointcloud2_data, pointcloud2_to_encoding_info
 from mcap_codec_support.pointcloud.compression import (
     CloudiniPointCloudCompressor,
@@ -22,7 +25,7 @@ from mcap_codec_support.pointcloud.preprocess import drop_invalid_and_reorder
 from mcap_codec_support.pointcloud.schemas import (
     COMPRESSED_POINTCLOUD2_SCHEMA,
 )
-from pointcloud2 import PointField
+from pointcloud2 import PointField, read_points
 from pureini import CompressionOption, EncodingOptions
 
 
@@ -714,3 +717,120 @@ def test_compressed_array_decoder_factory_and_direct_pointcloud_factory(monkeypa
     decoder = direct.decoder_for("cdr", direct_schema)
     assert decoder is not None
     assert decoder(b"cdr")["x"][0] == 1.0
+
+
+def test_cloudini_ros_decompress_normalizes_padded_row_step_and_bigendian() -> None:
+    fields = [
+        PointField("x", 0, PointField.FLOAT32),
+        PointField("y", 4, PointField.FLOAT32),
+        PointField("z", 8, PointField.FLOAT32),
+    ]
+    comp = CloudiniPointCloudCompressor(encoding="lossless", compression="none")
+    pc_dec = pureini.PointcloudDecoder()
+
+    # Case 1: padded row_step (height=2, width=1, point_step=12, row_step=16)
+    raw_padded = struct.pack("<fff", 1, 2, 3) + b"\0" * 4 + struct.pack("<fff", 4, 5, 6) + b"\0" * 4
+    padded_msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="lidar_top"),
+        height=2,
+        width=1,
+        fields=fields,
+        is_bigendian=False,
+        point_step=12,
+        row_step=16,
+        data=raw_padded,
+        is_dense=True,
+    )
+    wrapped = build_compressed_pointcloud2_message(
+        padded_msg, comp.compress(padded_msg), fmt="cloudini"
+    )
+    wrapped_ns = SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=1, nanosec=0),
+            frame_id="lidar_top",
+        ),
+        height=wrapped["height"],
+        width=wrapped["width"],
+        fields=[SimpleNamespace(**f) for f in wrapped["fields"]],
+        is_bigendian=wrapped["is_bigendian"],
+        point_step=wrapped["point_step"],
+        row_step=wrapped["row_step"],
+        compressed_data=wrapped["compressed_data"],
+        is_dense=wrapped["is_dense"],
+        format=wrapped["format"],
+    )
+    out = factories._pointcloud2_from_cloudini_ros(wrapped_ns, pc_dec)
+    pts = read_points(out)
+    assert len(pts) == 2
+    assert tuple(pts[0]) == (1.0, 2.0, 3.0)
+    assert tuple(pts[1]) == (4.0, 5.0, 6.0)
+
+    # Case 2: big-endian source cloud
+    raw_be = struct.pack(">fff", 1.5, -2.5, 3.25)
+    be_msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="lidar_top"),
+        height=1,
+        width=1,
+        fields=fields,
+        is_bigendian=True,
+        point_step=12,
+        row_step=12,
+        data=raw_be,
+        is_dense=True,
+    )
+    wrapped_be = build_compressed_pointcloud2_message(be_msg, comp.compress(be_msg), fmt="cloudini")
+    wrapped_be_ns = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="lidar_top"),
+        height=wrapped_be["height"],
+        width=wrapped_be["width"],
+        fields=[SimpleNamespace(**f) for f in wrapped_be["fields"]],
+        is_bigendian=wrapped_be["is_bigendian"],
+        point_step=wrapped_be["point_step"],
+        row_step=wrapped_be["row_step"],
+        compressed_data=wrapped_be["compressed_data"],
+        is_dense=wrapped_be["is_dense"],
+        format=wrapped_be["format"],
+    )
+    out_be = factories._pointcloud2_from_cloudini_ros(wrapped_be_ns, pc_dec)
+    assert out_be.is_bigendian is False
+    pts_be = read_points(out_be)
+    assert tuple(pts_be[0]) == (1.5, -2.5, 3.25)
+
+
+def test_cloudini_ros_decompress_preserves_array_field_grouping() -> None:
+    cloud = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="lidar_top"),
+        height=1,
+        width=1,
+        fields=[PointField("vec", 0, PointField.UINT16, 2)],
+        is_bigendian=False,
+        point_step=4,
+        row_step=4,
+        data=struct.pack("<HH", 1, 2),
+        is_dense=True,
+    )
+    comp = CloudiniPointCloudCompressor(encoding="lossless", compression="none")
+    wrapped = build_compressed_pointcloud2_message(cloud, comp.compress(cloud), fmt="cloudini")
+    msg = SimpleNamespace(
+        **{
+            **wrapped,
+            "header": cloud.header,
+            "fields": [SimpleNamespace(**f) for f in wrapped["fields"]],
+        }
+    )
+
+    points = read_points(factories._pointcloud2_from_cloudini_ros(msg, pureini.PointcloudDecoder()))
+    assert points.dtype.names == ("vec_0", "vec_1")
+    assert tuple(points[0]) == (1, 2)
+
+    # Fields that do not describe the decoded buffer are ignored.
+    msg.fields = [SimpleNamespace(name="other", offset=0, datatype=PointField.UINT8, count=2)]
+    points = read_points(factories._pointcloud2_from_cloudini_ros(msg, pureini.PointcloudDecoder()))
+    assert points.dtype.names == ("vec", "vec_1")
+
+
+def test_cloudini_ros_fields_ignores_oversized_count_without_expanding_it() -> None:
+    fields = [SimpleNamespace(name="x", offset=0, datatype=PointField.FLOAT32, count=2**32 - 1)]
+    info = SimpleNamespace(fields=[SimpleNamespace(name="x", offset=0, type=PointField.FLOAT32)])
+    decoded = factories._fields_from_cloudini_ros(fields, info)
+    assert [(field.name, field.count) for field in decoded] == [("x", 1)]

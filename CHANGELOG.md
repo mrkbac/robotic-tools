@@ -13,11 +13,75 @@ User-facing notes for releases.
   browsers need it, which includes the default self-signed certificate. The
   separate hash line is gone. With a CA-issued certificate, replace the printed
   host with a name that the certificate covers.
+- `recover-inplace` always rebuilds from the recording's data. It could truncate a
+  readable chunked recording to nothing.
+- `compress` and `decompress` with `--no-clobber` no longer delete the existing
+  output file they refuse to overwrite.
+- Merging recordings no longer drops topics when the inputs number their channels
+  differently, or when a topic is excluded from one input and included from another.
+  Topic renames are applied once per topic across all inputs.
+- Unchunked output is no longer written with chunks copied from the input.
+- Latching recognizes the numeric `durability: 1` that ROS 2 Humble and Iron record.
+- `index` folder filters no longer match sibling folders that share a name prefix.
+- Raw images with padded rows export without shearing, and geographic exports skip
+  points without a finite position and leave out non-finite altitudes.
+- `bridge proxy` resumes a topic that its source withdraws and advertises again, and
+  follows topics by name when a restarted source assigns new channel IDs.
+
+### small-mcap
+
+- `read_message` reads recordings whose summary leaves out channels or schemas,
+  including in reverse.
+- Rebuilding a summary finds channels and schemas that are defined only inside
+  chunks, and indexes attachments and metadata from the data section.
+- Copying chunks unchanged preserves records with trailing padding or non-ASCII
+  compression names.
+
+### mcap-ros2-support-fast
+
+- Fields after an empty list of messages now follow the standard CDR padding. Reading
+  such data from ROS 2 could silently return wrong values. This affects an empty list
+  of messages that contain 8-byte fields, followed by an 8-byte field such as
+  `float64`. Messages with that layout written by earlier versions of this package do
+  not decode correctly with this one and need to be re-encoded.
+- One `DecoderFactory` can decode several recordings that use the same schema ID for
+  different schemas.
+
+### mcap-codec-support
+
+- Decompressed CloudINI point clouds take their size, layout, and byte order from the
+  compressed data instead of the surrounding message.
+- The FFmpeg decoder accepts raw VP9 and AV1 packets and codec names in any case.
+
+### pureini
+
+- Binary headers decode for point clouds whose width has a low byte of 10, such as 10
+  or 266 points.
+- Encoding accepts 64-bit integer fields whose difference is only out of range across
+  a chunk boundary, and extreme values in lossy streams that store raw integers.
+
+### pointcloud2
+
+- `read_points` with both `uvs` and `skip_nans=True` selects points by their position
+  in the original cloud.
 
 ### robo-ws-bridge
 
 - Added `WebTransportCertificate.needs_browser_pin`, which tells whether browsers
   should be given the certificate's hash to accept it.
+- A new client no longer makes the server advertise all channels to every client
+  again, which made them subscribe twice and receive duplicate messages.
+- The client reconnects after the server closes the connection cleanly, and restores
+  its subscriptions with the new channel IDs.
+- `unadvertise` ends the subscriptions to the withdrawn channels and calls the
+  `on_unsubscribe` handlers.
+
+### ros-parser
+
+- An escaped backslash in a message path string is no longer combined with the
+  character after it, so `\\n` stays a backslash and an `n`.
+- Message definitions with an empty last section or with comments before a `MSG:`
+  header parse correctly.
 
 ---
 

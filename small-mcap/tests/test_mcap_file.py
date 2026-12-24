@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
@@ -473,3 +474,54 @@ def test_mcap_file_recovery_is_opt_in(tmp_path: Path) -> None:
         assert recording.is_recovered is False
         assert recording.supports_reverse is False
         assert recording.recovery_warning is None
+
+
+def test_mcap_file_recover_discovers_in_chunk_channel_definitions(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    buf.write(small_mcap.MAGIC)
+    small_mcap.Header(profile="", library="test").write_record_to(buf)
+
+    c1_inner = io.BytesIO()
+    small_mcap.Schema(
+        id=1, name="std_msgs/msg/String", encoding="ros2msg", data=b"string data\n"
+    ).write_record_to(c1_inner)
+    small_mcap.Channel(
+        id=1, schema_id=1, topic="/lidar_top", message_encoding="cdr", metadata={}
+    ).write_record_to(c1_inner)
+    msg1_off = c1_inner.tell()
+    small_mcap.Message(
+        channel_id=1, sequence=0, log_time=100, publish_time=100, data=b"m1"
+    ).write_record_to(c1_inner)
+    c1_data = c1_inner.getvalue()
+    small_mcap.Chunk(
+        message_start_time=100,
+        message_end_time=100,
+        uncompressed_size=len(c1_data),
+        uncompressed_crc=0,
+        compression="",
+        data=c1_data,
+    ).write_record_to(buf)
+    small_mcap.MessageIndex(channel_id=1, timestamps=[100], offsets=[msg1_off]).write_record_to(buf)
+
+    c2_inner = io.BytesIO()
+    small_mcap.Message(
+        channel_id=1, sequence=1, log_time=200, publish_time=200, data=b"m2"
+    ).write_record_to(c2_inner)
+    c2_data = c2_inner.getvalue()
+    small_mcap.Chunk(
+        message_start_time=200,
+        message_end_time=200,
+        uncompressed_size=len(c2_data),
+        uncompressed_crc=0,
+        compression="",
+        data=c2_data,
+    ).write_record_to(buf)
+    small_mcap.MessageIndex(channel_id=1, timestamps=[200], offsets=[0]).write_record_to(buf)
+
+    path = tmp_path / "in-chunk-defs.mcap"
+    path.write_bytes(buf.getvalue())
+
+    with small_mcap.McapFile.open(path, recover=True) as recording:
+        assert 1 in recording.summary.channels
+        msgs = list(recording.read_message())
+    assert [msg.data for _schema, _channel, msg in msgs] == [b"m1", b"m2"]

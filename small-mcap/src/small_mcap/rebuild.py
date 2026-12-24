@@ -9,7 +9,10 @@ from typing import IO
 
 from small_mcap.exceptions import EndOfFileError, McapError
 from small_mcap.reader import (
+    _FOOTER_SIZE,
     _RECORD_HEADER_SIZE,
+    MAGIC_SIZE,
+    _breakup_chunk_definitions,
     _get_chunk_data_stream,
     breakup_chunk,
     get_header,
@@ -23,6 +26,8 @@ from small_mcap.records import (
     Channel,
     Chunk,
     ChunkIndex,
+    DataEnd,
+    Footer,
     Header,
     LazyChunk,
     McapRecord,
@@ -148,6 +153,17 @@ def read_info_approximate(
     if summary is None:
         return None
 
+    # Read Footer.summary_start so next_offset points at the start of the summary section
+    # rather than defaulting to 0.
+    next_offset = 0
+    try:
+        stream.seek(-(_FOOTER_SIZE + MAGIC_SIZE), io.SEEK_END)
+        footer = next(iter(stream_reader(stream, skip_magic=True)))
+        if isinstance(footer, Footer) and footer.summary_start > 0:
+            next_offset = footer.summary_start
+    except (OSError, StopIteration, EndOfFileError):
+        pass
+
     chunk_information: dict[int, list[MessageIndex]] = {}
     channel_sizes: dict[int, int] = defaultdict(int)
     message_index_count = sum(
@@ -189,6 +205,7 @@ def read_info_approximate(
         channel_sizes=dict(channel_sizes),
         estimated_channel_sizes=True,
         chunk_information=chunk_information,
+        next_offset=next_offset,
     )
 
 
@@ -220,6 +237,24 @@ def _breakup_chunk_with_offsets(
             yield (record_start, Schema.read(view[pos:record_data_end]))
 
         pos = record_data_end
+
+
+def _skip_unknown_records(stream: IO[bytes], start: int, opcode: int) -> int:
+    """Return the offset of the first ``opcode`` record at or after ``start``.
+
+    ``stream_reader`` silently skips unknown record types, so the end of the previously
+    yielded record is not necessarily where the current one begins.
+    """
+    resume_pos = stream.tell()
+    pos = start
+    while True:
+        stream.seek(pos)
+        found, length = OPCODE_AND_LEN_STRUCT.unpack(stream.read(_RECORD_HEADER_SIZE))
+        if found == opcode:
+            break
+        pos += _RECORD_HEADER_SIZE + length
+    stream.seek(resume_pos)
+    return pos
 
 
 def rebuild_summary(
@@ -320,6 +355,9 @@ def rebuild_summary(
     pending_chunk_start_offset: int = 0
     pending_indexes: list[MessageIndex] = []
     pending_message_index_offsets: dict[int, int] = {}
+    # Chunks counted from their indexes alone. An index names the channels of a chunk's
+    # messages, not the definitions it holds, so these may define a later chunk's channels.
+    undecoded_chunks: list[LazyChunk] = []
     pending_prior_message_start_time = 0
     pending_prior_message_end_time = 0
     next_offset = stream.tell()
@@ -350,10 +388,8 @@ def rebuild_summary(
         if (
             force
             or exact_sizes
-            or (
-                not allow_incomplete_tail_only
-                and any(msg_idx.channel_id not in summary.channels for msg_idx in pending_indexes)
-            )
+            or not pending_indexes
+            or any(msg_idx.channel_id not in summary.channels for msg_idx in pending_indexes)
         ):
             if rebuild_indexes:
                 # Rebuild MessageIndex records from chunk data
@@ -389,7 +425,20 @@ def rebuild_summary(
                         summary.schemas[record.id] = record
                     elif isinstance(record, Message):
                         update_message(record)
+            if undecoded_chunks and any(
+                index.channel_id not in summary.channels for index in pending_indexes
+            ):
+                for chunk in undecoded_chunks:
+                    for definition in _breakup_chunk_definitions(
+                        chunk.to_chunk(stream), validate_crc=validate_crc
+                    ):
+                        if isinstance(definition, Channel):
+                            summary.channels.setdefault(definition.id, definition)
+                        else:
+                            summary.schemas.setdefault(definition.id, definition)
+                undecoded_chunks.clear()
         else:
+            undecoded_chunks.append(pending_chunk)
             if calculate_channel_sizes:
                 estimated_sizes = _estimate_size_from_indexes(
                     pending_indexes, pending_chunk.uncompressed_size
@@ -502,12 +551,30 @@ def rebuild_summary(
                 last_message_index_end_offset = current_pos
             elif isinstance(record, Attachment):
                 statistics.attachment_count += 1
-            elif isinstance(record, AttachmentIndex):
-                summary.attachment_indexes.append(record)
+                offset = _skip_unknown_records(stream, record_start_pos, Opcode.ATTACHMENT)
+                summary.attachment_indexes.append(
+                    AttachmentIndex(
+                        offset=offset,
+                        length=current_pos - offset,
+                        log_time=record.log_time,
+                        create_time=record.create_time,
+                        data_size=len(record.data),
+                        name=record.name,
+                        media_type=record.media_type,
+                    )
+                )
             elif isinstance(record, Metadata):
                 statistics.metadata_count += 1
-            elif isinstance(record, MetadataIndex):
-                summary.metadata_indexes.append(record)
+                offset = _skip_unknown_records(stream, record_start_pos, Opcode.METADATA)
+                summary.metadata_indexes.append(
+                    MetadataIndex(
+                        offset=offset,
+                        length=current_pos - offset,
+                        name=record.name,
+                    )
+                )
+            elif isinstance(record, DataEnd):
+                break
     except EndOfFileError:
         scan_ended_incomplete = True
         if stream_end is None and stream.seekable():

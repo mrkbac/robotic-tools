@@ -113,12 +113,14 @@ def decompress(
                 chunk_size=chunk_size,
                 overwrite_policy=overwrite_policy,
             ),
+            cleanup_on_error=True,
         )
         logger.info("[green]✓ Decompression completed successfully![/green]")
         console.print(result.stats)
     except Exception:
         logger.exception("Error during decompression")
-        output.unlink(missing_ok=True)
+        if in_place:
+            output.unlink(missing_ok=True)
         return 1
 
     if in_place:

@@ -297,6 +297,7 @@ class DecoderGeneratorFactory:
         with self.code.indent(None):
             self.generate_plan(temp_var, plan)
             self.code.append(f"{target}[{random_i}] = {temp_var}")
+        self.reset_alignment()  # Loop may execute 0 times (dynamic/bounded arrays)
 
     def generate_primitive_group(self, targets: list[tuple[str, TypeId]]) -> None:
         """Generate code for a group of primitive fields."""

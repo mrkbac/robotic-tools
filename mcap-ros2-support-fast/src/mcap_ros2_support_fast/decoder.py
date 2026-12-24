@@ -36,7 +36,7 @@ class DecoderFactory:
     """
 
     def __init__(self) -> None:
-        self._decoders: dict[int, DecoderFunction] = {}
+        self._decoders: dict[tuple[str, str, bytes], DecoderFunction] = {}
 
     def decoder_for(
         self, message_encoding: str, schema: _SchemaProtocol | None
@@ -48,10 +48,11 @@ class DecoderFactory:
         ):
             return None
 
-        decoder = self._decoders.get(schema.id)
+        cache_key = (schema.name, schema.encoding, schema.data)
+        decoder = self._decoders.get(cache_key)
         if decoder is None:
             decoder = create_decoder_function(
                 schema.name, schema.data.decode(), parser=create_decoder
             )
-            self._decoders[schema.id] = decoder
+            self._decoders[cache_key] = decoder
         return decoder

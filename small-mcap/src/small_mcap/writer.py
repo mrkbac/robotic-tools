@@ -555,7 +555,11 @@ class McapWriterRaw:
         saved_pos = input_stream.tell()
         input_stream.seek(lazy_chunk.record_start)
         chunk_start_offset = self.crc_writer.tell()
-        total_bytes = 9 + 8 + 8 + 8 + 4 + 4 + len(lazy_chunk.compression) + 8 + lazy_chunk.data_len
+        if lazy_chunk.record_length is not None:
+            total_bytes = 9 + lazy_chunk.record_length
+        else:
+            compression_len = len(lazy_chunk.compression.encode("utf-8"))
+            total_bytes = 9 + 8 + 8 + 8 + 4 + 4 + compression_len + 8 + lazy_chunk.data_len
 
         # Reusable buffer — one allocation amortised across every fast-copy chunk
         if self._raw_copy_buffer is None:

@@ -410,3 +410,30 @@ def test_latched_chunk_is_decoded_not_fast_copied(tmp_path: Path) -> None:
     assert latching_proc._latched_channel_ids, "latched channels never registered"
     assert any(stats.messages_processed for _ in [None])
     assert stats.chunks_processed > 0
+
+
+def test_channel_is_transient_local_accepts_ros2_numeric_durability_code() -> None:
+    ch_tl = Channel(
+        id=1,
+        schema_id=1,
+        topic="/tf_static",
+        message_encoding="cdr",
+        metadata={"offered_qos_profiles": "- durability: 1\n  reliability: 1\n"},
+    )
+    ch_volatile = Channel(
+        id=2,
+        schema_id=1,
+        topic="/tf",
+        message_encoding="cdr",
+        metadata={"offered_qos_profiles": "- durability: 2\n  reliability: 1\n"},
+    )
+    ch_bool = Channel(
+        id=3,
+        schema_id=1,
+        topic="/other",
+        message_encoding="cdr",
+        metadata={"offered_qos_profiles": "- durability: true\n"},
+    )
+    assert _channel_is_transient_local(ch_tl) is True
+    assert _channel_is_transient_local(ch_volatile) is False
+    assert _channel_is_transient_local(ch_bool) is False
