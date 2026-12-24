@@ -55,6 +55,9 @@ User-facing notes for releases.
 
 ### pureini
 
+- Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
+  Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
+  (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
 - Binary headers decode for point clouds whose width has a low byte of 10, such as 10
   or 266 points.
 - Encoding accepts 64-bit integer fields whose difference is only out of range across
@@ -64,12 +67,6 @@ User-facing notes for releases.
 
 - `read_points` with both `uvs` and `skip_nans=True` selects points by their position
   in the original cloud.
-
-### pureini
-
-- Reads CloudINI V6 clouds, the default format of the C++ library since 1.4.0.
-  Lossy V6 clouds decode 1.1 to 1.7 times as fast as the same cloud in V5
-  (Zstandard, 0.001 m resolution, four test clouds). Writing still uses V5.
 
 ### robo-ws-bridge
 
