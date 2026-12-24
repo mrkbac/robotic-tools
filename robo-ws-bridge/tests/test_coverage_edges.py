@@ -460,6 +460,7 @@ def test_server_registration_metadata_and_broadcast_helpers() -> None:
         supported_encodings=["cdr"],
         session_id="session-1",
     )
+    asyncio.run(endpoint.advertise_all())  # nothing registered yet
     channel = Channel(1, "/data", "cdr", "example/Raw", "bytes data", "ros2msg")
     assert channel.as_channel_info()["schemaEncoding"] == "ros2msg"
     endpoint.register_channel(channel)
@@ -483,7 +484,7 @@ def test_server_registration_metadata_and_broadcast_helpers() -> None:
         await endpoint.advertise_channels([channel], update_registry=False)
         await endpoint.advertise_channels([], update_registry=False)
         await endpoint.advertise_all()
-        await endpoint.unadvertise([1])
+        await endpoint.unadvertise([3])
         await endpoint.send_status(2, "warning", status_id="status")
         await endpoint.remove_status(["status"])
         await endpoint.clear_session("session-2")

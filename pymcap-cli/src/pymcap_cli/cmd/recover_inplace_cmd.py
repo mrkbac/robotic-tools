@@ -6,7 +6,16 @@ from pathlib import Path
 from typing import TypeVar
 
 from rich.prompt import Confirm
-from small_mcap import MAGIC, Footer, McapError, Opcode, Summary, SummaryOffset, get_summary
+from small_mcap import (
+    MAGIC,
+    Footer,
+    McapError,
+    Opcode,
+    Summary,
+    SummaryOffset,
+    get_summary,
+    rebuild_summary,
+)
 
 # Private helpers — not re-exported from small_mcap top-level.
 from small_mcap.writer import (
@@ -14,8 +23,6 @@ from small_mcap.writer import (
     _calculate_summary_offset_start,
     _write_summary_section,
 )
-
-from pymcap_cli.utils import rebuild_info
 
 logger = logging.getLogger(__name__)
 
@@ -110,8 +117,6 @@ def recover_inplace(file: str, *, exact_sizes: bool = False, force: bool = False
         logger.error(f"File not found: {path}")
         return 1
 
-    file_size = path.stat().st_size
-
     with path.open("rb") as read_stream:
         has_valid_summary = False
         existing_summary = None
@@ -122,7 +127,12 @@ def recover_inplace(file: str, *, exact_sizes: bool = False, force: bool = False
             has_valid_summary = False
         read_stream.seek(0)
 
-        info = rebuild_info(read_stream, file_size, exact_sizes=exact_sizes)
+        info = rebuild_summary(
+            read_stream,
+            validate_crc=False,
+            calculate_channel_sizes=False,
+            exact_sizes=exact_sizes,
+        )
 
     if has_valid_summary and existing_summary is not None:
         rebuilt = info.summary

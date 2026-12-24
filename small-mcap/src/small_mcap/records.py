@@ -1110,6 +1110,7 @@ class LazyChunk:
     compression: str
     record_start: int  # Offset where the Chunk record begins
     data_len: int  # Length of the compressed data
+    record_length: int | None = None  # Body length from the Chunk record header
 
     @classmethod
     def read_from_stream(
@@ -1149,6 +1150,7 @@ class LazyChunk:
             compression,
             record_start,
             data_len,
+            record_length,
         )
 
     def to_chunk(self, stream: IO[bytes]) -> Chunk:
