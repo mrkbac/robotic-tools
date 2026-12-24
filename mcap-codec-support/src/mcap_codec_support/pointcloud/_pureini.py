@@ -33,6 +33,7 @@ def pointcloud2_to_encoding_info(
     encoding_opt: EncodingOptions | None = None,
     compression_opt: CompressionOption | None = None,
     resolution: float | None = None,
+    version: int | None = None,
 ) -> EncodingInfo:
     from pureini import EncodingInfo, FieldType, PointField  # noqa: PLC0415
 
@@ -71,6 +72,8 @@ def pointcloud2_to_encoding_info(
         info.encoding_opt = encoding_opt
     if compression_opt is not None:
         info.compression_opt = compression_opt
+    if version is not None:
+        info.version = version
     return info
 
 

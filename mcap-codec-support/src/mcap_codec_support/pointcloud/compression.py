@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pureini import EncodingInfo
 
 DRACO_MAX_QUANTIZATION_BITS = 30
+CLOUDINI_WRITE_VERSIONS = (5, 6)
 
 
 class PointCloudCompressionError(ValueError):
@@ -42,7 +43,11 @@ class PointCloudCompressionResult:
 
 
 class CloudiniPointCloudCompressor:
-    """Cloudini point cloud compressor with encoder caching."""
+    """Cloudini point cloud compressor with encoder caching.
+
+    ``version`` selects the CloudINI format to write. V6 is smaller than V5, but
+    readers older than pureini 0.11 or the C++ library 1.4 reject it.
+    """
 
     def __init__(
         self,
@@ -52,6 +57,7 @@ class CloudiniPointCloudCompressor:
         *,
         drop_invalid: bool = False,
         sort_field: str | None = None,
+        version: int = 5,
     ) -> None:
         from pureini import CompressionOption, EncodingOptions, PointcloudEncoder  # noqa: PLC0415
 
@@ -75,11 +81,18 @@ class CloudiniPointCloudCompressor:
                 f"Unknown compression '{compression}'. Choose from: {', '.join(compression_map)}"
             )
 
+        if version not in CLOUDINI_WRITE_VERSIONS:
+            raise ValueError(
+                f"Unknown version {version}. "
+                f"Choose from: {', '.join(map(str, CLOUDINI_WRITE_VERSIONS))}"
+            )
+
         self._encoding_opt = encoding_map[encoding]
         self._compression_opt = compression_map[compression]
         self._resolution = resolution
         self._drop_invalid = drop_invalid
         self._sort_field = sort_field
+        self._version = version
         self._PointcloudEncoder = PointcloudEncoder
 
         self._cached_info: EncodingInfo | None = None
@@ -97,6 +110,7 @@ class CloudiniPointCloudCompressor:
                 encoding_opt=self._encoding_opt,
                 compression_opt=self._compression_opt,
                 resolution=self._resolution,
+                version=self._version,
             )
             encoder = self._cached_encoder
             if self._cached_info != info or encoder is None:

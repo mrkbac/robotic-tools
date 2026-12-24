@@ -163,6 +163,27 @@ def test_cloudini_compressor_lossy_preserves_packed_colors(name: str, compressio
     assert [color for _, color in struct.iter_unpack("<fI", decoded)] == colors
 
 
+@pytest.mark.parametrize("version", [5, 6])
+def test_cloudini_compressor_writes_the_requested_version(version: int):
+    data = struct.pack("<ffff", 0.5, 1.25, -3.0, 40.75)
+    cloud = SimpleNamespace(
+        fields=[PointField("x", 0, PointField.FLOAT32)],
+        width=4,
+        height=1,
+        point_step=4,
+        row_step=len(data),
+        is_bigendian=False,
+        is_dense=True,
+        data=data,
+    )
+
+    result = CloudiniPointCloudCompressor(resolution=0.25, version=version).compress_result(cloud)
+    decoded, info = PointcloudDecoder().decode(result.data)
+
+    assert info.version == version
+    assert decoded == data
+
+
 def test_cloudini_compressor_lossy_quantizes_color_component_arrays():
     data = struct.pack("<fff", 0.1234, 0.5, 0.9876)
     cloud = SimpleNamespace(

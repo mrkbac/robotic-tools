@@ -883,6 +883,9 @@ pymcap-cli roscompress data.mcap -o compressed.mcap --quality 28 --codec h265
 # Draco point cloud compression using the Foxglove compressed point cloud schema
 pymcap-cli roscompress data.mcap -o compressed.mcap --pc-format draco --pc-schema foxglove
 
+# Smaller lossy point clouds, for readers that know Cloudini V6
+pymcap-cli roscompress data.mcap -o compressed.mcap --cloudini-version 6
+
 # Override inherited point-cloud settings for one topic (repeatable)
 pymcap-cli roscompress data.mcap -o compressed.mcap \
   --pointcloud-topic-options '/LIDAR_TOP/points:resolution=0.02,pc-compression=lz4'
@@ -934,12 +937,18 @@ decoding, cleanup, sorting, schema/channel changes, or message reserialization.
 Those topics are excluded from the catch-all compressor. `mode=default` resets
 an earlier profile for the same pattern to the global roscompress settings.
 Point-cloud keys: `mode`, `resolution`, `pc-format`, `pc-schema`, `pc-encoding`,
-`pc-compression`, `draco-compression-level`. Video keys: `mode`, `quality`,
-`codec`, `encoder`, `scale`, `backend`; `encoder=auto` and `scale=original` clear
+`pc-compression`, `cloudini-version`, `draco-compression-level`. Video keys:
+`mode`, `quality`, `codec`, `encoder`, `scale`, `backend`; `encoder=auto` and `scale=original` clear
 global values. `pc-encoding=none` disables Cloudini's internal field encoding;
 it does not keep the source topic unchanged. FFmpeg arguments use shell-style quoting without invoking a shell.
 Per-topic arguments append to `--ffmpeg-args` and require `ffmpeg-cli`; use
 `PATTERN:none` to clear them for the matching topics.
+
+`--cloudini-version 6` writes the newer Cloudini format, also in `process
+--compress-pointcloud` and the `bridge` commands. Lossy clouds get smaller: 8 to
+38% with zstd on our lidar test clouds, and encoding took up to 20% longer.
+`--pc-encoding lossless` gains nothing. Readers older than pymcap-cli 0.37, pureini
+0.11, or the C++ Cloudini library 1.4 reject V6, so 5 stays the default.
 
 JPEG images are decoded independently with strict error detection before video
 encoding. Malformed or incomplete JPEGs are skipped; each warning identifies the

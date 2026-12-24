@@ -28,6 +28,7 @@ from pymcap_cli.cmd._cli_options import (
     BatchCompatibleOutputPathOption,
     BatchModeOption,
     BatchOutputDirectoryOption,
+    CloudiniVersionOption,
     CodecOption,
     CompressionWorkersOption,
     ContinueOnErrorOption,
@@ -339,6 +340,10 @@ def roscompress(
         PointCloudCompressionOption,
         Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
     ] = "zstd",
+    cloudini_version: Annotated[
+        CloudiniVersionOption,
+        Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
+    ] = 5,
     draco_compression_level: Annotated[
         DracoCompressionLevelOption,
         Parameter(group=[POINTCLOUD_GROUP, IMAGE_POINTCLOUD_MODE_CONSTRAINT]),
@@ -412,6 +417,9 @@ def roscompress(
         Cloudini point cloud encoding mode (lossy, lossless, none). Default: lossy.
     pc_compression
         Cloudini point cloud second-stage compression (zstd, lz4, none). Default: zstd.
+    cloudini_version
+        Cloudini format version to write (5 or 6). 6 makes lossy clouds smaller, but
+        older readers reject it. Default: 5.
     draco_compression_level
         Draco compression level (0-10). Default: 7.
     image_format
@@ -488,6 +496,7 @@ def roscompress(
             pc_schema=pc_schema,
             pc_encoding=pc_encoding,
             pc_compression=pc_compression,
+            cloudini_version=cloudini_version,
             draco_compression_level=draco_compression_level,
             pointcloud_drop_invalid=pointcloud_drop_invalid,
             pointcloud_sort_field=pointcloud_sort_field,
@@ -744,13 +753,14 @@ def compress(
                 continue
             logger.info(
                 "Point cloud topics matching %s: %s (schema=%s, resolution=%g, encoding=%s, "
-                "compression=%s, draco-level=%d)",
+                "compression=%s, cloudini-version=%d, draco-level=%d)",
                 pattern,
                 settings.pc_format,
                 settings.pc_schema,
                 settings.resolution,
                 settings.pc_encoding,
                 settings.pc_compression,
+                settings.cloudini_version,
                 settings.draco_compression_level,
             )
     else:

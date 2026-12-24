@@ -838,6 +838,7 @@ def test_transform_config_uses_standalone_defaults_and_rejects_wrong_mode() -> N
         "pc_schema": None,
         "pc_encoding": None,
         "pc_compression": None,
+        "cloudini_version": None,
         "draco_compression_level": None,
         "pointcloud_drop_invalid": None,
         "pointcloud_sort_field": None,
@@ -845,6 +846,8 @@ def test_transform_config_uses_standalone_defaults_and_rejects_wrong_mode() -> N
 
     compress = resolve_playback_transform_config(preset="compress", **common)
     assert compress == RoscompressConfig()
+    v6 = resolve_playback_transform_config(preset="fast", **(common | {"cloudini_version": 6}))
+    assert v6 == RoscompressConfig(cloudini_version=6)
     decompress = resolve_playback_transform_config(preset="decompress", **common)
     assert decompress == RosdecompressConfig()
 
@@ -872,6 +875,7 @@ def test_transform_config_adaptive_quality_requires_roscompress_video() -> None:
         "pc_schema": None,
         "pc_encoding": None,
         "pc_compression": None,
+        "cloudini_version": None,
         "draco_compression_level": None,
         "pointcloud_drop_invalid": None,
         "pointcloud_sort_field": None,

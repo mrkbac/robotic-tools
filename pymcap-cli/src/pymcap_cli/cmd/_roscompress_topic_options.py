@@ -8,6 +8,7 @@ from typing import Literal, cast, get_args
 from pymcap_cli.utils import compile_topic_patterns
 
 BackendName = Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"]
+CloudiniVersion = Literal[5, 6]
 PointCloudCompression = Literal["zstd", "lz4", "none"]
 PointCloudEncoding = Literal["lossy", "lossless", "none"]
 PointCloudFormat = Literal["cloudini", "draco"]
@@ -18,6 +19,7 @@ VideoScaleName = Literal["none", "original"]
 VideoScale = int | VideoScaleName
 
 _BACKEND_NAMES = frozenset(cast("tuple[str, ...]", get_args(BackendName)))
+_CLOUDINI_VERSIONS = frozenset(cast("tuple[int, ...]", get_args(CloudiniVersion)))
 _POINTCLOUD_COMPRESSIONS = frozenset(cast("tuple[str, ...]", get_args(PointCloudCompression)))
 _POINTCLOUD_ENCODINGS = frozenset(cast("tuple[str, ...]", get_args(PointCloudEncoding)))
 _POINTCLOUD_FORMATS = frozenset(cast("tuple[str, ...]", get_args(PointCloudFormat)))
@@ -35,6 +37,7 @@ _POINTCLOUD_KEYS = frozenset(
         "pc_schema",
         "pc_encoding",
         "pc_compression",
+        "cloudini_version",
         "draco_compression_level",
     }
 )
@@ -139,6 +142,7 @@ class PointcloudTopicProfile:
     pc_schema: PointCloudSchema | None = None
     pc_encoding: PointCloudEncoding | None = None
     pc_compression: PointCloudCompression | None = None
+    cloudini_version: CloudiniVersion | None = None
     draco_compression_level: int | None = None
 
     def __post_init__(self) -> None:
@@ -152,6 +156,7 @@ class PointcloudTopicProfile:
                     self.pc_schema,
                     self.pc_encoding,
                     self.pc_compression,
+                    self.cloudini_version,
                     self.draco_compression_level,
                 )
             ),
@@ -164,6 +169,9 @@ class PointcloudTopicProfile:
         _validate_choice(
             self.pc_compression, key="pc-compression", choices=_POINTCLOUD_COMPRESSIONS
         )
+        if self.cloudini_version is not None and self.cloudini_version not in _CLOUDINI_VERSIONS:
+            choices = ", ".join(map(str, sorted(_CLOUDINI_VERSIONS)))
+            raise ValueError(f"cloudini-version must be one of: {choices}")
         if self.draco_compression_level is not None and not (
             0 <= self.draco_compression_level <= 10
         ):
@@ -186,6 +194,9 @@ class PointcloudTopicProfile:
             pc_schema=cast("PointCloudSchema | None", raw.values.get("pc_schema")),
             pc_encoding=cast("PointCloudEncoding | None", raw.values.get("pc_encoding")),
             pc_compression=cast("PointCloudCompression | None", raw.values.get("pc_compression")),
+            cloudini_version=cast(
+                "CloudiniVersion | None", _optional_integer(raw.values, "cloudini_version")
+            ),
             draco_compression_level=_optional_integer(raw.values, "draco_compression_level"),
         )
 

@@ -186,6 +186,8 @@ def test_cloudini_constructor_rejects_unknown_options() -> None:
         CloudiniPointCloudCompressor(encoding="bad")
     with pytest.raises(ValueError, match="Unknown compression"):
         CloudiniPointCloudCompressor(compression="bad")
+    with pytest.raises(ValueError, match="Unknown version 4"):
+        CloudiniPointCloudCompressor(version=4)
 
 
 def test_cloudini_compressor_caches_encoder_and_reports_metadata() -> None:

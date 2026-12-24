@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pymcap_cli.cmd.roscompress_cmd as roscompress_module
+import pytest
 from mcap_codec_support.pointcloud.factories import (
     CloudiniPointCloudDecompressFactory,
     CompressedPointCloudDecompressFactory,
@@ -18,6 +19,8 @@ from mcap_codec_support.pointcloud.schemas import (
 )
 from mcap_ros2_support_fast.decoder import DecoderFactory
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
+from pureini import PointcloudDecoder
+from pymcap_cli.cli import app
 from pymcap_cli.cmd._roscompress_topic_options import PointcloudTopicProfile
 from pymcap_cli.cmd.roscompress_cmd import roscompress
 from small_mcap import CompressionType, McapWriter, get_summary, read_message, read_message_decoded
@@ -25,7 +28,6 @@ from small_mcap import CompressionType, McapWriter, get_summary, read_message, r
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
     from pymcap_cli.cmd._roscompress import RoscompressConfig
     from pymcap_cli.core.message_filter import TopicSelection
     from pymcap_cli.core.processors.message_transform import MessageTransformProcessor
@@ -335,3 +337,42 @@ def test_roscompress_warns_when_a_pointcloud_profile_matches_nothing(
         and "/lidar/pionts" in str(record.args)
         for record in caplog.records
     )
+
+
+def _cloudini_versions(path: Path) -> dict[str, set[int]]:
+    versions: dict[str, set[int]] = {}
+    with path.open("rb") as f:
+        for message in read_message_decoded(f, decoder_factories=[DecoderFactory()]):
+            if message.channel.topic.startswith("/lidar"):
+                _, info = PointcloudDecoder().decode(message.decoded_message.compressed_data)
+                versions.setdefault(message.channel.topic, set()).add(info.version)
+    return versions
+
+
+@pytest.mark.parametrize(
+    ("command", "options", "primary", "secondary"),
+    [
+        ("roscompress", [], 5, 5),
+        ("roscompress", ["--cloudini-version", "6"], 6, 6),
+        (
+            "roscompress",
+            ["--pointcloud-topic-options", "/lidar/points:cloudini-version=6"],
+            6,
+            5,
+        ),
+        ("process", ["--compress-pointcloud"], 5, 5),
+        ("process", ["--compress-pointcloud", "--cloudini-version", "6"], 6, 6),
+    ],
+)
+def test_cloudini_version_option_selects_the_written_format(
+    tmp_path: Path, command: str, options: list[str], primary: int, secondary: int
+):
+    src, out = tmp_path / "in.mcap", tmp_path / "out.mcap"
+    _write_input(src)
+
+    app([command, str(src), "-o", str(out), *options], result_action="return_value")
+
+    assert _cloudini_versions(out) == {
+        "/lidar/points": {primary},
+        "/lidar/points/secondary": {secondary},
+    }
