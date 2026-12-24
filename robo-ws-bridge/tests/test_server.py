@@ -810,9 +810,12 @@ def test_second_client_connect_does_not_duplicate_delivery_or_leak_subscription(
             await client1.connect()
             await client1.subscribe("/lidar_top")
             await asyncio.sleep(0.05)
+            advertised: list[str] = []
+            client1.on_advertised_channel(lambda channel: advertised.append(channel["topic"]))
 
             await client2.connect()
             await asyncio.sleep(0.05)
+            assert advertised == []
 
             await server.publish_message(1, b"msg1", timestamp_ns=100)
             await asyncio.sleep(0.05)
@@ -871,6 +874,29 @@ def test_unadvertise_keeps_subscription_that_reuses_an_id_during_a_callback() ->
         return state.subscriptions
 
     assert asyncio.run(run()) == {8: 2}
+
+
+def test_unadvertise_keeps_other_clients_subscription_made_during_a_callback() -> None:
+    async def run() -> tuple[dict[int, int], list[int]]:
+        endpoint = WebSocketBridgeEndpoint(name="test")
+        first = ConnectionState(websocket=AsyncMock())
+        second = ConnectionState(websocket=AsyncMock())
+        first.subscriptions[7] = 1
+        second.subscriptions[8] = 1
+        for state in (first, second):
+            endpoint._connections[state.websocket] = state
+        ended: list[int] = []
+
+        def subscribe_again(state: ConnectionState, subscription_id: int, _channel: int) -> None:
+            ended.append(subscription_id)
+            if state is first:
+                second.subscriptions[9] = 1
+
+        endpoint.on_unsubscribe(subscribe_again)
+        await endpoint.unadvertise([1])
+        return second.subscriptions, ended
+
+    assert asyncio.run(run()) == ({9: 1}, [7, 8])
 
 
 def test_outbox_pending_latest_frame_does_not_overflow_reliable_frames() -> None:

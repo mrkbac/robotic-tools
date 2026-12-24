@@ -498,16 +498,24 @@ class WebSocketBridgeEndpoint:
             "channelIds": removed_ids,
         }
         await self._broadcast_json(message)
-        for state in list(self._connections.values()):
-            subscription_ids = [
-                sub_id
-                for sub_id, channel_id in state.subscriptions.items()
-                if channel_id in removed_ids
-            ]
-            await self._remove_subscriptions(
+        # Detach from every connection before the first handler runs: a client may
+        # subscribe to a new channel with the same id while a handler is waiting.
+        ended = [
+            (
                 state,
-                {"op": JsonOpCodes.UNSUBSCRIBE.value, "subscriptionIds": subscription_ids},
+                self._detach_subscriptions(
+                    state,
+                    [
+                        sub_id
+                        for sub_id, channel_id in state.subscriptions.items()
+                        if channel_id in removed_ids
+                    ],
+                ),
             )
+            for state in self._connections.values()
+        ]
+        for state, detached in ended:
+            await self._notify_unsubscribed(state, detached)
 
     async def publish_message(
         self,
@@ -930,15 +938,26 @@ class WebSocketBridgeEndpoint:
     async def _remove_subscriptions(
         self, state: ConnectionState, message: UnsubscribeMessage
     ) -> None:
-        # Detach every subscription first: a client may reuse an id while a handler runs.
-        removed: list[tuple[int, int]] = []
-        for sub_id in message["subscriptionIds"]:
+        await self._notify_unsubscribed(
+            state, self._detach_subscriptions(state, message["subscriptionIds"])
+        )
+
+    def _detach_subscriptions(
+        self, state: ConnectionState, subscription_ids: Iterable[int]
+    ) -> dict[int, int]:
+        """Remove subscriptions and return the channel id of each one that existed."""
+        detached: dict[int, int] = {}
+        for sub_id in subscription_ids:
             channel_id = state.subscriptions.pop(sub_id, None)
             if channel_id is None:
                 continue
             self._discard_subscription_frames(state, sub_id)
-            removed.append((sub_id, channel_id))
-        for sub_id, channel_id in removed:
+            detached[sub_id] = channel_id
+        return detached
+
+    async def _notify_unsubscribed(self, state: ConnectionState, detached: dict[int, int]) -> None:
+        # Handlers get detached records: a client may reuse an id while one is running.
+        for sub_id, channel_id in detached.items():
             for handler in self._on_unsubscribe:
                 await _ensure_awaitable(handler(state, sub_id, channel_id))
 

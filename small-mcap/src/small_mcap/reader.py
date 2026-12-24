@@ -1203,8 +1203,14 @@ def _has_definitions(summary: Summary, channel_ids: set[int]) -> bool:
     )
 
 
+def _has_all_channels(summary: Summary) -> bool:
+    if summary.statistics is None:
+        return bool(summary.channels)
+    return len(summary.channels) >= summary.statistics.channel_count
+
+
 def _load_missing_definitions(
-    stream: IO[bytes], summary: Summary, chunk_indexes: list[ChunkIndex]
+    stream: IO[bytes], summary: Summary, chunk_indexes: list[ChunkIndex], *, validate_crc: bool
 ) -> Summary:
     """Complete a summary written without repeated channels or schemas.
 
@@ -1221,7 +1227,7 @@ def _load_missing_definitions(
     for record in stream_reader(stream, emit_chunks=True, lazy_chunks=True):
         contents: Iterable[McapRecord | LazyChunk]
         if isinstance(record, LazyChunk):
-            contents = breakup_chunk(record.to_chunk(stream))
+            contents = breakup_chunk(record.to_chunk(stream), validate_crc=validate_crc)
         elif isinstance(record, DataEnd):
             break
         else:
@@ -1260,8 +1266,17 @@ def _read_message_seeking(
         ]
         if not requested_chunks:
             return
-        summary = _load_missing_definitions(stream, summary, requested_chunks)
-    # No summary or chunk indexes, or no channels to read the chunks with
+        if not _has_all_channels(summary) and any(
+            not index.message_index_offsets for index in requested_chunks
+        ):
+            # Nothing tells which channels a chunk without message indexes uses, so
+            # their definitions can only be collected by reading in file order.
+            summary = None
+        else:
+            summary = _load_missing_definitions(
+                stream, summary, requested_chunks, validate_crc=validate_crc
+            )
+    # No usable summary or chunk indexes, or no channels to read the chunks with
     if summary is None or not summary.chunk_indexes or not summary.channels:
         # seek to start
         stream.seek(0, io.SEEK_SET)

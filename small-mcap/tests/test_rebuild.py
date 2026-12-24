@@ -2,6 +2,7 @@
 
 import io
 import struct
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from small_mcap.exceptions import (
     EndOfFileError,
     McapError,
     SchemaNotFoundError,
+    SeekRequiredError,
     UnsupportedCompressionError,
 )
 from small_mcap.rebuild import MESSAGE_RECORD_OVERHEAD, _estimate_size_from_indexes
@@ -33,11 +35,13 @@ from small_mcap.records import (
     Footer,
     Header,
     LazyChunk,
+    McapRecord,
     Message,
     MessageIndex,
     Metadata,
     Opcode,
     Schema,
+    Statistics,
 )
 from small_mcap.writer import CompressionType, IndexType
 
@@ -1111,6 +1115,106 @@ def test_rebuild_indexes_records_that_follow_an_unknown_record() -> None:
     assert [(i.offset, i.length) for i in summary.attachment_indexes] == [
         (attachment_start, attachment_end - attachment_start)
     ]
+
+
+def _partly_indexed_file(
+    *,
+    first_chunk_crc: int = 0,
+    is_last_chunk_indexed: bool = False,
+    summary_records: Sequence[McapRecord] = (),
+) -> bytes:
+    """Channel 2 is defined in the first of three chunks and used again in the last one."""
+    lidar = Channel(id=1, schema_id=0, topic="/lidar_top", message_encoding="cdr", metadata={})
+    camera = Channel(id=2, schema_id=0, topic="/cam_front", message_encoding="cdr", metadata={})
+    out = io.BytesIO()
+    out.write(MAGIC)
+    Header(profile="", library="test").write_record_to(out)
+    lidar.write_record_to(out)
+    indexes = []
+    for time, channel_id in ((1, 2), (2, 1), (3, 2)):
+        inner = io.BytesIO()
+        if time == 1:
+            camera.write_record_to(inner)
+        message_offset = inner.tell()
+        Message(
+            channel_id=channel_id, sequence=0, log_time=time, publish_time=time, data=b"x"
+        ).write_record_to(inner)
+        data = inner.getvalue()
+        chunk_start = out.tell()
+        Chunk(
+            message_start_time=time,
+            message_end_time=time,
+            uncompressed_size=len(data),
+            uncompressed_crc=first_chunk_crc if time == 1 else 0,
+            compression="",
+            data=data,
+        ).write_record_to(out)
+        index_start = out.tell()
+        is_indexed = time < 3 or is_last_chunk_indexed
+        if is_indexed:
+            MessageIndex(
+                channel_id=channel_id, timestamps=[time], offsets=[message_offset]
+            ).write_record_to(out)
+        indexes.append(
+            ChunkIndex(
+                message_start_time=time,
+                message_end_time=time,
+                chunk_start_offset=chunk_start,
+                chunk_length=index_start - chunk_start,
+                message_index_offsets={channel_id: index_start} if is_indexed else {},
+                message_index_length=out.tell() - index_start,
+                compression="",
+                compressed_size=len(data),
+                uncompressed_size=len(data),
+            )
+        )
+    DataEnd(data_section_crc=0).write_record_to(out)
+    summary_start = out.tell()
+    for record in (*summary_records, *indexes):
+        record.write_record_to(out)
+    Footer(summary_start=summary_start, summary_offset_start=0, summary_crc=0).write_record_to(out)
+    out.write(MAGIC)
+    return out.getvalue()
+
+
+_ONE_OF_TWO_CHANNELS = (
+    Channel(id=1, schema_id=0, topic="/lidar_top", message_encoding="cdr", metadata={}),
+    Statistics(
+        message_count=3,
+        schema_count=0,
+        channel_count=2,
+        attachment_count=0,
+        metadata_count=0,
+        chunk_count=3,
+        message_start_time=1,
+        message_end_time=3,
+        channel_message_counts={},
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "summary_records", [(), _ONE_OF_TWO_CHANNELS], ids=["no-channels", "one-of-two"]
+)
+def test_read_message_finds_channel_used_by_chunk_without_message_index(
+    summary_records: Sequence[McapRecord],
+) -> None:
+    data = _partly_indexed_file(summary_records=summary_records)
+    messages = read_message(io.BytesIO(data), start_time_ns=2)
+    assert [(channel.topic, message.log_time) for _s, channel, message in messages] == [
+        ("/lidar_top", 2),
+        ("/cam_front", 3),
+    ]
+    with pytest.raises(SeekRequiredError):
+        list(read_message(io.BytesIO(data), start_time_ns=2, reverse=True))
+
+
+def test_read_message_validates_crc_of_chunk_read_only_for_definitions() -> None:
+    data = _partly_indexed_file(first_chunk_crc=1, is_last_chunk_indexed=True)
+    messages = read_message(io.BytesIO(data), start_time_ns=2)
+    assert [message.log_time for _s, _c, message in messages] == [2, 3]
+    with pytest.raises(CRCValidationError):
+        list(read_message(io.BytesIO(data), start_time_ns=2, validate_crc=True))
 
 
 @pytest.mark.parametrize("reverse", [False, True])
