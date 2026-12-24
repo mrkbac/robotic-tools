@@ -2,7 +2,9 @@ mod codec;
 mod field_codec;
 mod preprocess;
 mod types;
+mod v6;
 mod varint;
+mod varint_block;
 
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};

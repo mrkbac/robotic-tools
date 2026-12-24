@@ -1,6 +1,8 @@
 """Decode fixtures produced by the CloudINI C++ reference."""
 
 import base64
+import hashlib
+import math
 import struct
 
 import pytest
@@ -85,6 +87,146 @@ _CPP_V2_FIXTURE = (
     "AwQDAwMEAwYDBAMDAwQDAwMEAwM="
 )
 
+# Generated with the CloudINI C++ 1.5.1 reference, commit
+# 02984ecc5b5b6ffcef84e569dd02c98c949b5b71: one fixture per geometry predictor, two of them with a
+# mask of invalid points, and the SHA-256 of the points that the reference decodes.
+_CPP_V6_FIXTURES = {
+    "previous": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDE1MApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoA6wQAACi1L/1gmgVAAAABAAIArQPpAiQNANYaaEUQcasD/ovCxRnXT8YqrmvRajL91O7Y"
+            "0ggeusOEev8QZ8d29Ry++B1qihMOSgwBCgCIAACKAEUHkWLGjhdG9MzI1pJM0gxVAFUAVwAlzCV5"
+            "P7YeGzWSnyR0FVD1YrtG7bn1nrS/AMLkiMKAXSjpR/i+lFkosJZS6SXeg+1AdtTrT2bNyFYM01uu"
+            "Qx68si3CYeyW7YPIrgpQAYxSxzZx3mwU/1Gtj8wxrMfmaMYKN456AbJckaAGNJwzlob9FfOysL4K"
+            "d33AnMTxU8bgdxEpj/kZTurU3RXY/Xyf4vMSITxi7ZDNlQOz2vamKoKQ0tKKBWpRU7xh9I2ifAkj"
+            "ThGviDlKZmnwOpRvh+MiwA5SgYpXxj7xAIycbfJcWqzKoGVa3wRDdel7+CCwXTg+KsTpnQ5z2qqG"
+            "1yApPkFxiki52HQL7mq0qsS1iHtNeCeMAh1dk8jcFLZovKaMi4iYRGJR6SdSiyXfFP2Gdit8A9ju"
+            "thueCdoF7IVRYghhg0yXaHf7DvlyYL0zPyTUJmuLRqfBYlBm0GEZaNsAvUMK6ByADZIGAKwKAJQU"
+            "kDXY0QHhqQSQ1we50QmwmAXwjAiJ6wmp1AcAoNgG8MMD4M0Csf4BwBvBlASwpQSR9QLI0gOB7wPg"
+            "mwK5duCuBJA6wZEKuI0FmccCsf4B+PcCsO8B2aQBuZwFuNUBsJsEuP4EudgK2LkEANg2ka0BwMcC"
+            "icUF8OYD6ccCkIMF8K0CsaMD+M4EqcoCgYIGiE+wiALxzgGQiQjx9wTghQbptwSxwAXItgSA5gGx"
+            "sAfgjgPAwQT41wHJvggAuDDIywKIT8mMA+iNA9HfBdi5BIltgbYC0LQGiRjhP/Bv+ZsBmP4CseUB"
+            "6asI6PQH6aQCsR3h1QbglQnBFvHlBfiUCumMBdjbAQCpiASo2ASJnAeo+gGImgGwoQLBigTQ4wfZ"
+            "hgvY8QexkAHpygG5mwLY6gGY7AjR8gegeYDgA+lcoCTJygTI9wTJnAvwwAQEFAAFSkDniY8B5AwA"
+            "xhpmRCBxmwPPxArfdNQtdGeaCg5ah3imQzb7uhjdGQhoTQ9azEWPoZsoNxZD9748UWABbNWQAHIE"
+            "XAISSAMIWSB81I3IlKYSVABTAFIAIJ8h5Cq6N414Q4aCjAcyD7FxEtFbnAhsTVrXmJ6jViihJq1l"
+            "0llQZ5PwaIz6NsrXLnah8YkKW7J1dM+BbmGsTHQUhIm5LhMqxjYo2StbRucdskthzSLEF1iZOirB"
+            "/uZePFm/+LyJx0DsEZqHIdwBLRg+9zTNOf07/0R3Me+Ttv5weg/XpYy7EScRucKnbaaAY859k+sS"
+            "25NOACVh78g05+SU0QLQTwIuEt/DUa66CA6uI1ySYVD5pK1Tla6MrBoYNZkYW4VgjgJbQ0ivbRph"
+            "p5gPLo9wE4zO+X6G5qXNS5sFdAU4WQaVLfr4Iw1Y92z8RukcLhUzmjoDj9kCH8a0D/EpjChKSC+Q"
+            "HpZ2TuuG7+E+xAGZg9BRlN4hW8T4KzYWnQI+VYpr3dDaYTqMkTtoHlWr6qbLU1hvKoKNRcbq9CoI"
+            "F3vAfsXSquJx9XcDABwBAEgBAfkKAPEVqJEKAKCDAAkOTshXEhyoE4AHQRUEO7CM0eCIVAAAGAAB"
+            "AgEAECk3BCkAAAEBAAAA"
+        ),
+        "6b19a4fb12efe203b49c44bab3c9d198743a0c971cc01fa8b0838b403d669c95",
+    ),
+    "lag": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDIwMApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoAqgAAACi1L/1g5ANAAAABAV0A1wHSAfQAAFDRD0euA0cL6gMLBwCw6gSBOLjhUAVFKwFA"
+            "GxgYAjQBAIDRDykV/AIpFegCFSmRAxQBCADCFArkHnKKAZkd/JQAQAIgKXZErAAAYNEPCwsLCygf"
+            "HxQUFAIAA6SaMBUj9AAAMAEB+QqokQkAByeABg5OAA0QmAA0cKBOIFSIsx0RVAAAGAABAgEAQik3"
+            "BCkAAAEBAAAA"
+        ),
+        "e439e2c7081cdb981bbd440d7c62d6f997625978cb2cd40bd70c711a27a161c5",
+    ),
+    "median": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDE1MApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoAGAEAACi1L/1gWwK8AACIAQIOAf8B/P//H8D//z+CAXsBACzKF1QCANQC0Q9HrgODAQEB"
+            "ARRHrgNHRxQBAQEUARQBgwEBAeEDrgNHFAFHFIMUAQEBAQEBCwBED6Bwx2oBBAGiGvhngUJ9AM0D"
+            "QeAeBjcE9AEA4NEPKRVkFRUV6AL8AikVmQIVFRUB/PwCKfwCFRUOAGBGCwSK2tfVCD9HgQE1E4hq"
+            "sBQGIBMugUrDLII0OCKkAQDw0Q8LCwsLKAsLCwopKAEBCygLCwEpKAEBCygKCwEKCQCgIogMnkVK"
+            "IDDcswzcgJIPD6UO1AAAMAEB+QqokQcAARNAAwQmAA0cqBMIFeJsRwRUAAAYAAECAQAQKTcEKQAA"
+            "AQEAAAA="
+        ),
+        "98f04053f63308c32e3a248d60fc5284ea77660a6a72fc89831fb9791a30b5fe",
+    ),
+    "median-large-values": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDE1MApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoAxwAAACi1L/1guQRAAAABAg4A+gHFA6wBAKj955ImgfOqAYDnmQgBgOowAYHwkwkMAJbw"
+            "AMwDvDpwtABCeADmAV4VlIUAIIS77k+GDDouRAEAkNRhgeowgN6fB4HqMNRhgeowAQcA9z1QIFIk"
+            "ASO6lBl0o0kN7QsmCOwAAFi1GIDUYQEBAYHUYQYAZxaqZHoAA7CMoRciXysI1AAAMAEB+QqokQcA"
+            "ARNAAwQmAA0cqBMIFeJsRwRUAAAYAAECAQAQKTcEKQAAAQEAAAA="
+        ),
+        "78ff0d59a13d9ede12f7c2a3a81fa195868512a8bd6dc723f9e6a9708d939938",
+    ),
+    "second-order": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDE1MApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoA5QAAACi1L/1gBAPEAACQAQMCAv8B/P//H8D//z+UAewBAQAsyhdMAQCY0Q+ZEQHxqwHY"
+            "mgGo7wOp7wMBAQkAYAHYAHwAZBBqBqMkALABvDA4LWQBAIjRD9EP0JFOwD6Y8gGZ8gHRDwsAARMA"
+            "BwEJgIapGNiKAoBBTV5gAzVl8uG0PAEAYNEP9YknlCOYdZl1AQsAoAJ4ASQAOPDZgVAMoIEWTGCA"
+            "1iBkxBoC1AAAMAEB+QqokQcAARNAAwQmAA0cqBMIFeJsRwRUAAAYAAECAQAQKTcEjQAAWAMKAAAA"
+            "AQEDHz4VAQDLDgk="
+        ),
+        "9fcfaa24f565126aa7a14c465de3c203fb1cba08be2a2ec55c86b61cd509c777",
+    ),
+    "raw": (
+        (
+            "Q0xPVURJTklfVjA2CnZlcnNpb246IDYKd2lkdGg6IDE1MApoZWlnaHQ6IDEKcG9pbnRfc3RlcDog"
+            "MTkKZW5jb2Rpbmdfb3B0OiBMT1NTWQpjb21wcmVzc2lvbl9vcHQ6IFpTVEQKZmllbGRzOgogIC0g"
+            "bmFtZTogeAogICAgb2Zmc2V0OiAwCiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAw"
+            "LjAwMQogIC0gbmFtZTogeQogICAgb2Zmc2V0OiA0CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNv"
+            "bHV0aW9uOiAwLjAwMQogIC0gbmFtZTogegogICAgb2Zmc2V0OiA4CiAgICB0eXBlOiBGTE9BVDMy"
+            "CiAgICByZXNvbHV0aW9uOiAwLjAwMQogIC0gbmFtZTogaW50ZW5zaXR5CiAgICBvZmZzZXQ6IDEy"
+            "CiAgICB0eXBlOiBGTE9BVDMyCiAgICByZXNvbHV0aW9uOiAwLjAxCiAgLSBuYW1lOiByaW5nCiAg"
+            "ICBvZmZzZXQ6IDE2CiAgICB0eXBlOiBVSU5UMTYKICAgIHJlc29sdXRpb246IG51bGwKICAtIG5h"
+            "bWU6IGZsYWdzCiAgICBvZmZzZXQ6IDE4CiAgICB0eXBlOiBVSU5UOAogICAgcmVzb2x1dGlvbjog"
+            "bnVsbAoAoAEAACi1L/1g2gcIAAAAjAYAhAzK8klxnjhmcTk/gXEkYo9xDoWdcfinq3Hjyrlxze3H"
+            "caUuYnF5dH5xJ12NcRGAm3H7oqlx5sW3cdDoxXGrJF5xf2p6cSpYi3EUe5lx/52ncenAtXHT48Nx"
+            "sRpacYZgdnEtU4lxF3aXcQKZpXHsu7Nx1t7BcbcQVnGMVnJxME6HcRpxlXEFlKNx77axcdnZv3G9"
+            "BlJxkkxucTNJhXEebJNxCI+hcfKxr3Hc1L1xxPxNcZhCanE2RINxIWeRcQuKn3H1rK1x4M+7cQEA"
+            "yMalaqSkAwAUBMrySaUuYn9qenEzSYUhZ5EOhZ37oqnpwLWlLmJxmEJqOT+BJ12NFHuZApml77ax"
+            "sRpajFZyM0mFIWeRDoWd+6KpFAC1I6MAkAFugDaADHADtAFkgBugDSDjqhtfRDMDRMby3hjfNvaX"
+            "jAly5n21cUAQQ6wAAEjK8km9BlKxGloDQANCbtYSuS0g5NQAADABAfkKqJEHAAETQAMEJgANHKgT"
+            "CBXibEcEVAAAGAABAgEAECk3BCkAAAEBAAAA"
+        ),
+        "03900cf99e61e65ff2aac9e695d2cd044dbfdccb8fb844e95b6586eaf6379d51",
+    ),
+}
+
 
 def _expected_point(index: int) -> tuple[float, float, float, int, int, int, int, int, int]:
     return (
@@ -161,3 +303,104 @@ def test_encode_matches_cpp_reference_v4_float64_fixture():
     source, info = PointcloudDecoder().decode(reference)
 
     assert PointcloudEncoder(info).encode(source) == reference
+
+
+@pytest.mark.parametrize(("fixture", "digest"), _CPP_V6_FIXTURES.values(), ids=_CPP_V6_FIXTURES)
+def test_decode_cpp_reference_v6_fixture(fixture: str, digest: str):
+    decoded, info = PointcloudDecoder().decode(base64.b64decode(fixture))
+
+    assert info.version == 6
+    assert len(decoded) == info.width * info.point_step
+    assert hashlib.sha256(decoded).hexdigest() == digest
+
+
+_PREVIOUS, _LAG, _MEDIAN, _SECOND_ORDER = range(4)
+
+
+def _v6_message(chunk: bytes, width: int) -> bytes:
+    header = f"CLOUDINI_V06\nversion: 6\nwidth: {width}\nheight: 1\npoint_step: 12\n"
+    header += "encoding_opt: LOSSY\ncompression_opt: NONE\nfields:\n"
+    for index, name in enumerate("xyz"):
+        header += f"  - name: {name}\n    offset: {index * 4}\n"
+        header += "    type: FLOAT32\n    resolution: 0.5\n"
+    return header.encode() + b"\0" + struct.pack("<I", len(chunk)) + chunk
+
+
+def _v6_geometry(
+    *streams: bytes, predictor: int = _PREVIOUS, lag: int = 1, mask: bytes = b"\0"
+) -> bytes:
+    x, y, z = streams
+    return bytes([1, predictor, lag]) + mask + bytes([len(x), len(y)]) + x + y + z
+
+
+@pytest.mark.parametrize(
+    ("predictor", "lag", "expected"),
+    [
+        (_PREVIOUS, 0, [1, 2, 3, 4]),
+        (_LAG, 2, [1, 2, 2, 3]),
+        (_MEDIAN, 2, [1, 2, 3, 4]),
+        (_SECOND_ORDER, 0, [1, 2, 4, 7]),
+    ],
+)
+def test_decode_v6_predictor(predictor: int, lag: int, expected: list[int]):
+    # A varint of 3 is the residual 1, in steps of 0.5.
+    chunk = _v6_geometry(*[b"\x03" * 4] * 3, predictor=predictor, lag=lag)
+
+    decoded, _ = PointcloudDecoder().decode(_v6_message(chunk, 4))
+
+    assert list(struct.iter_unpack("<3f", decoded)) == [(value * 0.5,) * 3 for value in expected]
+
+
+def test_decode_v6_nan_marker_keeps_prediction():
+    chunk = _v6_geometry(b"\x03\x00\x03", b"\x03" * 3, b"\x03" * 3)
+
+    decoded, _ = PointcloudDecoder().decode(_v6_message(chunk, 3))
+
+    values = struct.unpack("<9f", decoded)
+    assert values[0::3] == pytest.approx([0.5, math.nan, 1.0], nan_ok=True)
+    assert values[1::3] == (0.5, 1.0, 1.5)
+
+
+@pytest.mark.parametrize(("kind", "invalid"), [(1, math.nan), (2, 0.0)])
+def test_decode_v6_masked_points_are_not_in_the_streams(kind: int, invalid: float):
+    mask = bytes([kind, 0b101])
+    chunk = _v6_geometry(*[b"\x03" * 2] * 3, mask=mask)
+
+    decoded, _ = PointcloudDecoder().decode(_v6_message(chunk, 3))
+
+    expected = [0.5] * 3 + [invalid] * 3 + [1.0] * 3
+    assert struct.unpack("<9f", decoded) == pytest.approx(expected, nan_ok=True)
+
+
+def test_decode_v6_values_beyond_int32():
+    residual = 1 << 40
+    code, stream = residual * 2 + 1, bytearray()
+    while code > 0x7F:
+        stream.append(code & 0x7F | 0x80)
+        code >>= 7
+    stream.append(code)
+
+    decoded, _ = PointcloudDecoder().decode(_v6_message(_v6_geometry(*[bytes(stream)] * 3), 1))
+
+    assert struct.unpack("<3f", decoded) == (residual * 0.5,) * 3
+
+
+@pytest.mark.parametrize(
+    ("chunk", "message"),
+    [
+        (b"", "V6 geometry mode"),
+        (b"\x02", "unknown geometry mode 2"),
+        (b"\x00" + bytes(47), "V6 raw column"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=4), "unknown predictor 4"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=_LAG, lag=0), "predictor lag is 0"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, mask=b"\x03"), "unknown mask kind 3"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, mask=b"\x01"), "content|x stream|y stream|varint"),
+        (_v6_geometry(b"\x03" * 5, b"\x03" * 4, b"\x03" * 4), "stream sizes do not match"),
+        (_v6_geometry(b"\x03" * 3, b"\x03" * 4, b"\x03" * 4), "varint"),
+        (_v6_geometry(b"\x03" * 4, b"\x03" * 4, b"\x03" * 3), "varint"),
+        (_v6_geometry(*[b"\x03" * 4] * 3) + b"\x03", "trailing bytes"),
+    ],
+)
+def test_decode_v6_malformed_chunk_raises(chunk: bytes, message: str):
+    with pytest.raises(RuntimeError, match=message):
+        PointcloudDecoder().decode(_v6_message(chunk, 4))

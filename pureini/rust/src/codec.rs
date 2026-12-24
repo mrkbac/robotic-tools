@@ -8,11 +8,15 @@ use crate::field_codec::{
 use crate::types::{
     CompressionOption, EncodingInfo, EncodingOptions, FieldType, POINTS_PER_CHUNK, PointField,
 };
+use crate::v6::V6Decoder;
 use crate::varint::{
     append as append_varint, decode_at as decode_varint_at, encode as encode_varint64,
 };
 
+/// Newest version the encoder writes, and its default.
 pub const ENCODING_VERSION: u8 = 5;
+/// Newest version the decoder reads.
+const MAX_DECODING_VERSION: u8 = 6;
 const MAGIC_HEADER: &[u8; 10] = b"CLOUDINI_V";
 const ADAPTIVE_MODE_PROBE_POINTS: usize = 4096;
 
@@ -246,9 +250,9 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
         return Err("CloudINI version is not two ASCII digits".to_string());
     }
     let version = (version_digits[0] - b'0') * 10 + version_digits[1] - b'0';
-    if !(2..=ENCODING_VERSION).contains(&version) {
+    if !(2..=MAX_DECODING_VERSION).contains(&version) {
         return Err(format!(
-            "Unsupported encoding version. Current is: {ENCODING_VERSION}, got: {version}"
+            "Unsupported encoding version. Current is: {MAX_DECODING_VERSION}, got: {version}"
         ));
     }
 
@@ -285,7 +289,7 @@ pub fn decode_header(data: &[u8]) -> Result<(EncodingInfo, usize)> {
 }
 
 pub fn encode(info: &EncodingInfo, header: &[u8], cloud_data: &[u8]) -> Result<Vec<u8>> {
-    validate_info(info)?;
+    validate_info(info, ENCODING_VERSION)?;
     if !cloud_data.len().is_multiple_of(info.point_step as usize) {
         return Err("Input cloud_data size is not a multiple of point_step".to_string());
     }
@@ -494,7 +498,7 @@ pub(crate) fn encode_direct_lossless_xyz_into(
     cloud_data: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
-    validate_info(info)?;
+    validate_info(info, ENCODING_VERSION)?;
     let expected_length =
         direct_lossless_xyz_output_length(info, header.len(), cloud_data.len())
             .ok_or_else(|| "Direct lossless XYZ encoding is not applicable".to_string())?;
@@ -532,7 +536,7 @@ pub(crate) fn decode_payload_into(
     payload: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
-    validate_info(info)?;
+    validate_info(info, MAX_DECODING_VERSION)?;
     let total_points = info.width as usize * info.height as usize;
     let point_step = info.point_step as usize;
     if output.len() != total_points.saturating_mul(point_step) {
@@ -543,6 +547,7 @@ pub(crate) fn decode_payload_into(
     let adaptive_fields = adaptive_fields(info);
     let mut output_point = 0;
     let mut decompressor = ChunkDecompressor::new(info.compression_opt)?;
+    let mut v6_decoder = V6Decoder::from_info(info);
 
     if info.version < 3 {
         let stage = decompressor.decompress(payload, stage_buffer_bound(info, total_points))?;
@@ -551,6 +556,7 @@ pub(crate) fn decode_payload_into(
             stage,
             total_points,
             &mut regular_decoders,
+            v6_decoder.as_mut(),
             &adaptive_fields,
             output,
             0,
@@ -572,6 +578,7 @@ pub(crate) fn decode_payload_into(
             stage,
             chunk_points,
             &mut regular_decoders,
+            v6_decoder.as_mut(),
             &adaptive_fields,
             output,
             output_point,
@@ -584,11 +591,13 @@ pub(crate) fn decode_payload_into(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_stage(
     info: &EncodingInfo,
     stage: &[u8],
     point_count: usize,
     regular_decoders: &mut [FieldDecoder],
+    v6_decoder: Option<&mut V6Decoder>,
     adaptive_fields: &[AdaptiveField],
     output: &mut [u8],
     first_output_point: usize,
@@ -601,7 +610,15 @@ fn decode_stage(
     let mut position = 0;
     let chunk_output_start = first_output_point * point_step;
     let chunk_output_end = chunk_output_start + point_count * point_step;
-    let used_fast_path = if let [decoder] = regular_decoders {
+    let used_fast_path = if let Some(decoder) = v6_decoder {
+        decoder.decode(
+            stage,
+            &mut position,
+            &mut output[chunk_output_start..chunk_output_end],
+            point_step,
+        )?;
+        true
+    } else if let [decoder] = regular_decoders {
         decoder.decode_points(
             stage,
             &mut position,
@@ -662,7 +679,7 @@ fn leading_lossy_float_count(info: &EncodingInfo) -> usize {
     if count == 3 || count == 4 { count } else { 0 }
 }
 
-fn is_adaptive_integer(field_type: FieldType) -> bool {
+pub(crate) fn is_adaptive_integer(field_type: FieldType) -> bool {
     matches!(
         field_type,
         FieldType::Int16
@@ -1455,7 +1472,7 @@ fn append_uvarint(mut value: u64, output: &mut Vec<u8>) {
     output.push(value as u8);
 }
 
-fn read_uvarint(data: &[u8], position: &mut usize) -> Result<u64> {
+pub(crate) fn read_uvarint(data: &[u8], position: &mut usize) -> Result<u64> {
     let mut value = 0_u64;
     let mut shift = 0_u32;
     loop {
@@ -1645,13 +1662,13 @@ fn stage_buffer_bound(info: &EncodingInfo, point_count: usize) -> usize {
     point_count * (max_per_point + 64) + info.fields.len() * 64 + 1024
 }
 
-fn validate_info(info: &EncodingInfo) -> Result<()> {
+fn validate_info(info: &EncodingInfo, max_version: u8) -> Result<()> {
     if info.point_step == 0 {
         return Err("point_step cannot be 0".to_string());
     }
-    if !(2..=ENCODING_VERSION).contains(&info.version) {
+    if !(2..=max_version).contains(&info.version) {
         return Err(format!(
-            "Unsupported encoding version. Current is: {ENCODING_VERSION}, got: {}",
+            "Unsupported encoding version. Current is: {max_version}, got: {}",
             info.version
         ));
     }
@@ -1815,7 +1832,7 @@ fn field_type(value: u8) -> Result<FieldType> {
     }
 }
 
-fn read_u8(data: &[u8], position: &mut usize, context: &str) -> Result<u8> {
+pub(crate) fn read_u8(data: &[u8], position: &mut usize, context: &str) -> Result<u8> {
     let value = *data
         .get(*position)
         .ok_or_else(|| format!("Truncated CloudINI data while reading {context}"))?;
@@ -1837,7 +1854,7 @@ fn read_array<const N: usize>(data: &[u8], position: &mut usize, context: &str) 
         .map_err(|_| format!("Truncated CloudINI data while reading {context}"))
 }
 
-fn read_slice<'a>(
+pub(crate) fn read_slice<'a>(
     data: &'a [u8],
     position: &mut usize,
     length: usize,
