@@ -106,6 +106,8 @@
 - For any reported bug or issue, first write a failing test that reproduces it before changing code. The red test verifies the diagnosis and locks in regression coverage.
 - Every behavior-changing source commit must add or update tests in the same change. Pure documentation,
   generated output, version-only metadata, and deliberate code removal do not need artificial tests.
+- Pull requests run only the Test jobs that `scripts/select_ci_jobs.py` selects from the changed files. When
+  a test reads a file outside its own package, add that file to `EXTRA_TEST_INPUTS` there.
 - Match coverage to the contract: unit tests for core logic, rendered-help tests for CLI schemas,
   end-to-end MCAP tests for file behavior, subprocess tests for import boundaries, and isolated built-wheel
   tests for packaging and extras.

@@ -1,0 +1,4 @@
+# Pull requests only test the packages they affect. Reuse the last coverage of the other packages.
+flag_management:
+  default_rules:
+    carryforward: true
