@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog as catalog_module
 import pymcap_cli.cmd.bridge._library as library_module
+import pymcap_cli.cmd.bridge._shared as shared_module
 import pymcap_cli.cmd.bridge.serve as serve_module
 
 if TYPE_CHECKING:
@@ -328,13 +329,13 @@ def test_serve_single_file_always_prints_library_link(
 def test_host_helpers_bind_and_display_all_interfaces() -> None:
     assert serve_module._bind_host("") == "0.0.0.0"  # noqa: S104
     assert serve_module._bind_host("127.0.0.1") == "127.0.0.1"
-    assert serve_module._binds_all_interfaces("")
-    assert serve_module._binds_all_interfaces("0.0.0.0")  # noqa: S104
-    assert serve_module._binds_all_interfaces("::")
-    assert not serve_module._binds_all_interfaces("127.0.0.1")
+    assert shared_module._binds_all_interfaces("")
+    assert shared_module._binds_all_interfaces("0.0.0.0")  # noqa: S104
+    assert shared_module._binds_all_interfaces("::")
+    assert not shared_module._binds_all_interfaces("127.0.0.1")
 
-    assert serve_module._display_hosts("127.0.0.1") == ["127.0.0.1"]
-    all_hosts = serve_module._display_hosts("")
+    assert shared_module.display_hosts("127.0.0.1") == ["127.0.0.1"]
+    all_hosts = shared_module.display_hosts("")
     assert all_hosts[0] == "localhost"
     assert "0.0.0.0" not in all_hosts  # noqa: S104
     assert all(not host.startswith("127.") for host in all_hosts)
@@ -351,7 +352,7 @@ def test_serve_empty_host_binds_all_and_lists_reachable_urls(
     recording.write_bytes(b"not opened during startup")
     monkeypatch.setattr(serve_module, "resolve_playback_transform_config", lambda **_kw: None)
     servers = _patch_library_server(monkeypatch)
-    monkeypatch.setattr(serve_module, "_lan_ip_addresses", lambda: ["192.168.1.50"])
+    monkeypatch.setattr(shared_module, "_lan_ip_addresses", lambda: ["192.168.1.50"])
 
     assert serve_module.serve([str(recording)], host="", port=9090, no_browser=True) == 0
     output = capsys.readouterr().out

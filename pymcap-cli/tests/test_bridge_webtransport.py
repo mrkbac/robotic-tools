@@ -27,10 +27,12 @@ from pymcap_cli.cmd.bridge._webtransport import (
 )
 from pymcap_cli.cmd.bridge.proxy import BridgeProxy
 from rich.console import Console
+from rich.logging import RichHandler
 from robo_ws_bridge import WebSocketBridgeServer
 from robo_ws_bridge.server import Channel
 from robo_ws_bridge.webtransport import (
     WebTransportCertificate,
+    WebTransportListener,
     WebTransportSession,
     connect_webtransport,
     create_self_signed_certificate,
@@ -153,6 +155,10 @@ def test_create_webtransport_listener_serves_websocket_only_without_dependencies
     assert listener is None
     assert "Serving WebSocket only" in caplog.text
     assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in caplog.text
+    output = io.StringIO()
+    handler = RichHandler(console=Console(file=output, width=1000), markup=True)
+    handler.emit(caplog.records[-1])
+    assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in output.getvalue()
 
 
 def test_create_webtransport_url_pins_self_signed_certificate() -> None:
@@ -216,8 +222,12 @@ def test_bridge_proxy_serves_downstream_over_webtransport(
                 messages = [json.loads(await session.recv()) for _ in range(2)]
             finally:
                 await session.close()
-            pinned_url = f"https://localhost:{listener.port}/#sha256={listener.certificate.sha256}"
-            assert pinned_url in output.getvalue().split()
+            # Loopback by address: Chrome's WebTransport tries only ::1 for localhost.
+            assert (
+                "https://digitalis.marko.im/?ds=foxglove-websocket&ds.url="
+                f"https%3A%2F%2F127.0.0.1%3A{listener.port}%2F"
+                f"%23sha256%3D{listener.certificate.sha256}"
+            ) in output.getvalue().split()
             return [messages[0]["op"], messages[1]["channels"][0]["topic"]]
         finally:
             await bridge.stop()
@@ -228,6 +238,37 @@ def test_bridge_proxy_serves_downstream_over_webtransport(
         "serverInfo",
         "/CAM_FRONT/image_rect_compressed",
     ]
+
+
+@pytest.mark.parametrize(
+    ("needs_browser_pin", "expected"), [(True, "127.0.0.1"), (False, "localhost")]
+)
+def test_bridge_proxy_link_keeps_localhost_for_a_trusted_certificate(
+    monkeypatch: pytest.MonkeyPatch, needs_browser_pin: bool, expected: str
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+    monkeypatch.setattr(WebTransportCertificate, "needs_browser_pin", needs_browser_pin)
+    bridge = BridgeProxy(
+        upstream_url="ws://127.0.0.1:1",
+        listen_host="localhost",
+        listen_port=8766,
+        config=ProxyConfig(
+            transform=RoscompressConfig(image_format="none", pointcloud=False),
+            transform_queue_size=1,
+            throttle_hz=0,
+            max_message_size=None,
+        ),
+    )
+
+    async def ignore(_session: WebTransportSession) -> None:
+        return
+
+    bridge.webtransport_listener = WebTransportListener(ignore, host="localhost", port=8766)
+
+    bridge._print_links()
+
+    assert f"ds.url=https%3A%2F%2F{expected}%3A8766%2F" in output.getvalue()
 
 
 def test_bridge_proxy_serves_websocket_when_webtransport_port_is_taken(

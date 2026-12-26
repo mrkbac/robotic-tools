@@ -3,13 +3,14 @@
 import asyncio
 import contextlib
 import logging
-import socket
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Protocol, cast
 
 from cyclopts import Group as CycloptsGroup
 from cyclopts import Parameter
 from mcap_ros2_support_fast.decoder import DecoderFactory, McapROS2DecodeError
+from rich.style import Style
+from rich.text import Text
 from robo_ws_bridge import (
     BridgeConnection,
     ConnectionState,
@@ -72,7 +73,13 @@ from pymcap_cli.cmd.bridge._proxy_transforms import (
     create_transformer,
     is_video_keyframe,
 )
-from pymcap_cli.cmd.bridge._shared import console, to_ws_url
+from pymcap_cli.cmd.bridge._shared import (
+    console,
+    create_digitalis_url,
+    describe_host,
+    display_hosts,
+    to_ws_url,
+)
 from pymcap_cli.cmd.bridge._webtransport import (
     WebTransportOptions,
     create_webtransport_listener,
@@ -183,8 +190,6 @@ class BridgeProxy:
             self.listen_host,
             self.listen_port,
         )
-        for url in _network_urls(self.listen_port):
-            logger.info("Downstream URL: %s", url)
         await asyncio.gather(self.upstream_client.connect(), self.downstream_server.start())
         if self.webtransport is not None:
             self.webtransport_listener = create_webtransport_listener(
@@ -201,15 +206,44 @@ class BridgeProxy:
             except OSError as exc:
                 logger.warning("Serving WebSocket only: cannot start WebTransport: %s", exc)
                 self.webtransport_listener = None
-            else:
-                if logger.isEnabledFor(logging.INFO):
-                    for origin in _network_urls(listener.port, scheme="https"):
-                        url = create_webtransport_url(origin, listener.certificate)
-                        # The log handler would wrap this long URL and break copying it.
-                        console.print(
-                            f"Downstream WebTransport URL: {url}", soft_wrap=True, highlight=False
-                        )
+        if logger.isEnabledFor(logging.INFO):
+            self._print_links()
         await self._shutdown_event.wait()
+
+    def _print_links(self) -> None:
+        """Print a Digitalis link per address, then the plain URLs for other clients."""
+        # Other machines come first: the browser is rarely on the robot itself.
+        hosts = sorted(
+            display_hosts(self.listen_host), key=lambda host: describe_host(host) == "This machine"
+        )
+        websocket_urls = [f"ws://{host}:{self.listen_port}" for host in hosts]
+        listener = self.webtransport_listener
+        if listener is None:
+            urls = websocket_urls
+            console.print("[bold green]Open in Digitalis[/]")
+        else:
+            if listener.certificate.needs_browser_pin:
+                # Chrome tries only the first address of localhost, often ::1, where nothing
+                # listens. A certificate without a pin has to match the name instead.
+                hosts = ["127.0.0.1" if host == "localhost" else host for host in hosts]
+            urls = [
+                create_webtransport_url(f"https://{host}:{listener.port}", listener.certificate)
+                for host in hosts
+            ]
+            console.print("[bold green]Open in Digitalis[/] (Chrome or Edge, over WebTransport)")
+        for host, url in zip(hosts, urls, strict=True):
+            link = create_digitalis_url({"ds": "foxglove-websocket", "ds.url": url})
+            console.print(Text.assemble(f"  {describe_host(host)}: ", (host, "bold")))
+            # Wrapping or indenting would break copying; the explicit link keeps a
+            # URL that the terminal wraps clickable.
+            console.print(Text(link, style=Style(link=link)), soft_wrap=True)
+        if listener is None and any(describe_host(host) != "This machine" for host in hosts):
+            console.print(
+                "[yellow]Browsers may block ws:// to another machine; WebTransport avoids that.[/]"
+            )
+        console.print("[dim]Foxglove WebSocket URLs for other clients:[/]")
+        for url in websocket_urls:
+            console.print(Text(f"  {url}"), soft_wrap=True)
 
     async def stop(self) -> None:
         self._shutdown_event.set()
@@ -751,22 +785,6 @@ def _validate_optional_dependencies(config: ProxyConfig) -> None:
 
     if config.transform.pointcloud:
         import mcap_codec_support.pointcloud  # noqa: F401, PLC0415
-
-
-def _network_urls(port: int, *, scheme: str = "ws") -> list[str]:
-    urls = [f"{scheme}://localhost:{port}"]
-    try:
-        hostname = socket.gethostname()
-        infos = socket.getaddrinfo(hostname, None, socket.AF_INET)
-    except OSError:
-        return urls
-    seen = {"127.0.0.1"}
-    for info in infos:
-        ip = str(info[4][0])
-        if ip not in seen:
-            urls.append(f"{scheme}://{ip}:{port}")
-            seen.add(ip)
-    return urls
 
 
 def _remote_address(websocket: BridgeConnection) -> str:

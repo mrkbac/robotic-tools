@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import socket
 import threading
 from dataclasses import replace
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pymcap_cli.cmd.bridge._proxy_runtime as runtime
+import pymcap_cli.cmd.bridge.proxy as proxy_module
 import pymcap_cli.core.processors.video_compress as video_compress
 import pytest
 from mcap_codec_support.pointcloud.schemas import POINTCLOUD2
@@ -999,3 +1001,59 @@ def test_proxy_reconnect_waits_for_disconnect_teardown() -> None:
         return was_restored_early, bridge._upstream_subscriptions
 
     assert asyncio.run(run()) == (False, {})
+
+
+def test_bridge_proxy_prints_a_websocket_link_per_address_without_webtransport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+    monkeypatch.setattr(
+        proxy_module, "display_hosts", lambda _host: ["localhost", "100.101.102.103", "192.0.2.10"]
+    )
+    bridge = BridgeProxy(
+        upstream_url="ws://127.0.0.1:1",
+        listen_host="0.0.0.0",  # noqa: S104
+        listen_port=8766,
+        config=ProxyConfig(
+            transform=RoscompressConfig(image_format="none", pointcloud=False),
+            transform_queue_size=1,
+            throttle_hz=0,
+            max_message_size=None,
+        ),
+    )
+
+    bridge._print_links()
+
+    prefix = "https://digitalis.marko.im/?ds=foxglove-websocket&ds.url=ws%3A%2F%2F"
+    text = output.getvalue()
+    # The robot's own address comes last: the browser is usually elsewhere.
+    assert [word for word in text.split() if word.startswith("https://")] == [
+        f"{prefix}100.101.102.103%3A8766",
+        f"{prefix}192.0.2.10%3A8766",
+        f"{prefix}localhost%3A8766",
+    ]
+    assert "Tailscale: 100.101.102.103" in text
+    assert "Browsers may block ws://" in text
+
+
+def test_bridge_proxy_prints_ipv6_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+    bridge = BridgeProxy(
+        upstream_url="ws://127.0.0.1:1",
+        listen_host="fd00::1",
+        listen_port=8766,
+        config=ProxyConfig(
+            transform=RoscompressConfig(image_format="none", pointcloud=False),
+            transform_queue_size=1,
+            throttle_hz=0,
+            max_message_size=None,
+        ),
+    )
+
+    bridge._print_links()
+
+    # Rich reads an unescaped [fd00::1] as a markup tag and drops it.
+    assert "Network: [fd00::1]\n" in output.getvalue()
+    assert "  ws://[fd00::1]:8766\n" in output.getvalue()
