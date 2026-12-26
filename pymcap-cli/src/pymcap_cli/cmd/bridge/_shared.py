@@ -7,11 +7,15 @@ stay focused on their own UX concerns.
 
 import asyncio
 import logging
+import socket
+import struct
+import sys
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from ipaddress import ip_address
-from urllib.parse import urlsplit
+from ipaddress import IPv4Network, ip_address
+from urllib.parse import quote, urlencode, urlsplit
 
 from rich.console import Console
 from robo_ws_bridge import ConnectionGraph, WebSocketBridgeClient
@@ -22,6 +26,11 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 _DEFAULT_PORT = 8765
+_DIGITALIS_URL = "https://digitalis.marko.im/"
+
+_SIOCGIFADDR = 0x8915
+_CONTAINER_INTERFACE_PREFIXES = ("docker", "br-", "veth", "virbr", "cni", "flannel")
+_TAILSCALE_NETWORK = IPv4Network("100.64.0.0/10")
 
 _STATUS_LEVEL_LABELS = {0: "INFO", 1: "WARNING", 2: "ERROR"}
 _STATUS_LEVEL_STYLES = {0: "cyan", 1: "yellow", 2: "red"}
@@ -173,6 +182,93 @@ def to_ws_url(arg: str, default_port: int = _DEFAULT_PORT) -> str:
     if has_port:
         return f"ws://{arg}"
     return f"ws://{parsed.netloc}:{default_port}"
+
+
+def _binds_all_interfaces(host: str) -> bool:
+    return host in {"", "0.0.0.0", "::"}  # noqa: S104
+
+
+def _url_host(host: str) -> str:
+    client_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host  # noqa: S104
+    if ":" in client_host and not client_host.startswith("["):
+        return f"[{client_host}]"
+    return client_host
+
+
+def _probe_route(family: socket.AddressFamily, target: tuple[str, int]) -> str | None:
+    """Primary source address for reaching ``target`` (no packets are sent)."""
+    with suppress(OSError), socket.socket(family, socket.SOCK_DGRAM) as probe:
+        probe.connect(target)
+        address = probe.getsockname()[0]
+        if isinstance(address, str):
+            return address
+    return None
+
+
+def _interface_ip_addresses() -> list[str]:
+    """IPv4 address of every network interface, container bridges aside (Linux only)."""
+    if sys.platform != "linux":
+        return []
+    import fcntl  # noqa: PLC0415
+
+    addresses: list[str] = []
+    with suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        for _, name in socket.if_nameindex():
+            if name.startswith(_CONTAINER_INTERFACE_PREFIXES):
+                continue
+            # Fails for an interface without an IPv4 address.
+            with suppress(OSError):
+                request = struct.pack("256s", name.encode())
+                reply = fcntl.ioctl(probe.fileno(), _SIOCGIFADDR, request)
+                addresses.append(socket.inet_ntoa(reply[20:24]))
+    return addresses
+
+
+def _lan_ip_addresses() -> list[str]:
+    """Best-effort routable IPv4 addresses of this host, loopback aside.
+
+    Dependency-free: reads every interface on Linux, probes the default IPv4
+    route and the Tailscale/CGNAT range (100.64.0.0/10, reached via Tailscale's
+    100.100.100.100), then resolves the hostname. Elsewhere, interfaces on none
+    of those may be missed: pass their address to ``--host`` explicitly.
+    """
+    addresses = set(_interface_ip_addresses())
+    # Targets are never sent to; connect() only selects the source interface.
+    for target in (("192.0.2.0", 9), ("100.100.100.100", 9)):
+        address = _probe_route(socket.AF_INET, target)
+        if address is not None:
+            addresses.add(address)
+    with suppress(OSError):
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = info[4][0]
+            if isinstance(address, str):
+                addresses.add(address)
+    return sorted(ip for ip in addresses if not ip.startswith("127."))
+
+
+def display_hosts(host: str) -> list[str]:
+    """Client-reachable hostnames to advertise for a bound ``--host``."""
+    if not _binds_all_interfaces(host):
+        return [_url_host(host)]
+    return ["localhost", *_lan_ip_addresses()]
+
+
+def describe_host(host: str) -> str:
+    """Which network a displayed host is reached over."""
+    if host == "localhost":
+        return "This machine"
+    try:
+        address = ip_address(host.strip("[]"))
+    except ValueError:
+        return "Network"
+    if address.is_loopback:
+        return "This machine"
+    return "Tailscale" if address in _TAILSCALE_NETWORK else "Network"
+
+
+def create_digitalis_url(params: dict[str, str]) -> str:
+    """Link that opens a source in the Digitalis web app, with each value fully escaped."""
+    return f"{_DIGITALIS_URL}?{urlencode(params, quote_via=quote, safe='')}"
 
 
 def _append_status(

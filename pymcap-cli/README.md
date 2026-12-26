@@ -1231,12 +1231,21 @@ pinning the same SHA-256 (browsers pass it as `serverCertificateHashes`). It is
 renewed when fewer than 3 of its 13 days remain, since browsers accept pinned
 certificates for at most 14 days.
 
-The startup output includes a URL to paste straight into the
-[Digitalis web app](https://digitalis.marko.im/), with that hash as its fragment: `https://localhost:8766/#sha256=<64 hex digits>`. With your own certificate, the
-fragment is added only if it is self-signed, ECDSA P-256 and valid for at most 14 days.
-For any other certificate, such as one from a CA, the URL has no hash and the browser
-must already trust the certificate. Replace the printed host with a name that certificate
-covers.
+On startup the proxy prints a link for each of its addresses that opens the
+[Digitalis web app](https://digitalis.marko.im/) already connected. Click it, or copy it to
+another computer, in Chrome or Edge, and allow access to the local network if the browser asks:
+
+```text
+Open in Digitalis (Chrome or Edge, over WebTransport)
+  Network: 192.0.2.10
+https://digitalis.marko.im/?ds=foxglove-websocket&ds.url=https%3A%2F%2F192.0.2.10%3A8766%2F%23sha256%3D...
+```
+
+The link holds the bridge URL, `https://192.0.2.10:8766/#sha256=<64 hex digits>`, whose fragment is
+the certificate's hash. It stops working when the certificate is renewed: use the link printed then.
+With your own certificate, the fragment is added only if it is self-signed, ECDSA P-256 and valid for
+at most 14 days. For any other certificate, such as one from a CA, the URL has no hash and the browser
+must already trust the certificate. Replace the printed host with a name that certificate covers.
 
 The message format is the one documented in `robo-ws-bridge`'s README; Foxglove itself
 connects over WebSocket only.

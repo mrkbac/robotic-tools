@@ -16,6 +16,14 @@ User-facing notes for releases.
   stays `5`, because readers older than pymcap-cli 0.37, pureini 0.11, or the C++
   Cloudini library 1.4 reject V6.
 
+- `bridge proxy` now prints a link for each of its addresses, such as the local
+  network and Tailscale, that opens [Digitalis](https://digitalis.marko.im/)
+  already connected. The link carries the self-signed certificate's hash, so
+  there is nothing else to set up. On Linux it lists the address of every network
+  interface except container bridges, also in `bridge serve`.
+- `bridge proxy` without the `webtransport` extra printed the command to install
+  it without the extras' names.
+
 ### mcap-codec-support
 
 - `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.

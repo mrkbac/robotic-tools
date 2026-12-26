@@ -27,6 +27,7 @@ from pymcap_cli.cmd.bridge._webtransport import (
 )
 from pymcap_cli.cmd.bridge.proxy import BridgeProxy
 from rich.console import Console
+from rich.logging import RichHandler
 from robo_ws_bridge import WebSocketBridgeServer
 from robo_ws_bridge.server import Channel
 from robo_ws_bridge.webtransport import (
@@ -153,6 +154,10 @@ def test_create_webtransport_listener_serves_websocket_only_without_dependencies
     assert listener is None
     assert "Serving WebSocket only" in caplog.text
     assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in caplog.text
+    output = io.StringIO()
+    handler = RichHandler(console=Console(file=output, width=1000), markup=True)
+    handler.emit(caplog.records[-1])
+    assert "uvx 'pymcap-cli[bridge-proxy,webtransport]'" in output.getvalue()
 
 
 def test_create_webtransport_url_pins_self_signed_certificate() -> None:
@@ -216,8 +221,12 @@ def test_bridge_proxy_serves_downstream_over_webtransport(
                 messages = [json.loads(await session.recv()) for _ in range(2)]
             finally:
                 await session.close()
-            pinned_url = f"https://localhost:{listener.port}/#sha256={listener.certificate.sha256}"
-            assert pinned_url in output.getvalue().split()
+            # Loopback by address: Chrome's WebTransport tries only ::1 for localhost.
+            assert (
+                "https://digitalis.marko.im/?ds=foxglove-websocket&ds.url="
+                f"https%3A%2F%2F127.0.0.1%3A{listener.port}%2F"
+                f"%23sha256%3D{listener.certificate.sha256}"
+            ) in output.getvalue().split()
             return [messages[0]["op"], messages[1]["channels"][0]["topic"]]
         finally:
             await bridge.stop()

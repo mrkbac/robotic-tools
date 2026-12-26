@@ -3,7 +3,6 @@
 import asyncio
 import os
 import signal
-import socket
 import sys
 import threading
 import webbrowser
@@ -11,7 +10,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
-from urllib.parse import quote
 
 import platformdirs
 from cyclopts import Parameter
@@ -65,7 +63,7 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
     apply_preset,
     resolve_playback_transform_config,
 )
-from pymcap_cli.cmd.bridge._shared import console
+from pymcap_cli.cmd.bridge._shared import console, create_digitalis_url, display_hosts
 from pymcap_cli.cmd.bridge.play import LoopOption, SpeedOption
 from pymcap_cli.core.rosbag2_layout import find_bag_splits
 from pymcap_cli.log_setup import ERR
@@ -133,58 +131,6 @@ def _library_root(files: list[str]) -> Path | None:
 def _bind_host(host: str) -> str:
     """An empty ``--host`` binds every interface, like ``vite --host``."""
     return "0.0.0.0" if host == "" else host  # noqa: S104
-
-
-def _binds_all_interfaces(host: str) -> bool:
-    return host in {"", "0.0.0.0", "::"}  # noqa: S104
-
-
-def _url_host(host: str) -> str:
-    client_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host  # noqa: S104
-    if ":" in client_host and not client_host.startswith("["):
-        return f"[{client_host}]"
-    return client_host
-
-
-def _probe_route(family: socket.AddressFamily, target: tuple[str, int]) -> str | None:
-    """Primary source address for reaching ``target`` (no packets are sent)."""
-    with suppress(OSError), socket.socket(family, socket.SOCK_DGRAM) as probe:
-        probe.connect(target)
-        address = probe.getsockname()[0]
-        if isinstance(address, str):
-            return address
-    return None
-
-
-def _lan_ip_addresses() -> list[str]:
-    """Best-effort routable IPv4 addresses of this host, loopback aside.
-
-    Dependency-free: probes the default IPv4 route and the Tailscale/CGNAT
-    range (100.64.0.0/10, reached via Tailscale's 100.100.100.100), then
-    resolves the hostname. A machine on Tailscale (or any 100.64/10 CGNAT
-    address) is picked up; hosts without a route there just re-probe the
-    default route and dedupe. Interfaces on none of those may be missed —
-    pass their address to ``--host`` explicitly.
-    """
-    addresses: set[str] = set()
-    # Targets are never sent to; connect() only selects the source interface.
-    for target in (("192.0.2.0", 9), ("100.100.100.100", 9)):
-        address = _probe_route(socket.AF_INET, target)
-        if address is not None:
-            addresses.add(address)
-    with suppress(OSError):
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            address = info[4][0]
-            if isinstance(address, str):
-                addresses.add(address)
-    return sorted(ip for ip in addresses if not ip.startswith("127."))
-
-
-def _display_hosts(host: str) -> list[str]:
-    """Client-reachable hostnames to advertise for a bound ``--host``."""
-    if not _binds_all_interfaces(host):
-        return [_url_host(host)]
-    return ["localhost", *_lan_ip_addresses()]
 
 
 def _is_graphical_session() -> bool:
@@ -514,7 +460,7 @@ def serve(
         async def run_library() -> None:
             nonlocal was_stopped
             await library_server.start()
-            hosts = _display_hosts(resolved_host)
+            hosts = display_hosts(resolved_host)
             urls = [f"http://{h}:{library_server.port}/" for h in hosts]
             console.print("[green]Serving recording library at[/]")
             for url in urls:
@@ -524,7 +470,7 @@ def serve(
                 f"[green]Serving Digitalis catalog at[/] [bold]{catalog_url}[/]", soft_wrap=True
             )
             console.print(
-                f"  [bold]https://digitalis.marko.im/?catalog={quote(catalog_url, safe='')}[/]",
+                f"  [bold]{create_digitalis_url({'catalog': catalog_url})}[/]",
                 soft_wrap=True,
             )
             console.print(

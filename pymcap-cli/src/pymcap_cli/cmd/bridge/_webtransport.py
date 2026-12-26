@@ -97,6 +97,8 @@ def create_webtransport_listener(
             "or macOS arm64, with the webtransport extra (%s missing). Run with: %s",
             exc.name or exc,
             WEBTRANSPORT_INSTALL_HINT,
+            # The console handler would drop the bracketed extras as markup.
+            extra={"markup": False},
         )
         return None
     if options.certfile is not None and options.keyfile is not None:
