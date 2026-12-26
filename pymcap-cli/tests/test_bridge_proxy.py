@@ -1035,3 +1035,25 @@ def test_bridge_proxy_prints_a_websocket_link_per_address_without_webtransport(
     ]
     assert "Tailscale: 100.101.102.103" in text
     assert "Browsers may block ws://" in text
+
+
+def test_bridge_proxy_prints_ipv6_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+    bridge = BridgeProxy(
+        upstream_url="ws://127.0.0.1:1",
+        listen_host="fd00::1",
+        listen_port=8766,
+        config=ProxyConfig(
+            transform=RoscompressConfig(image_format="none", pointcloud=False),
+            transform_queue_size=1,
+            throttle_hz=0,
+            max_message_size=None,
+        ),
+    )
+
+    bridge._print_links()
+
+    # Rich reads an unescaped [fd00::1] as a markup tag and drops it.
+    assert "Network: [fd00::1]\n" in output.getvalue()
+    assert "  ws://[fd00::1]:8766\n" in output.getvalue()

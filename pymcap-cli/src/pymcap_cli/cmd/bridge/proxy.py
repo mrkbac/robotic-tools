@@ -231,7 +231,7 @@ class BridgeProxy:
             console.print("[bold green]Open in Digitalis[/] (Chrome or Edge, over WebTransport)")
         for host, url in zip(hosts, urls, strict=True):
             link = create_digitalis_url({"ds": "foxglove-websocket", "ds.url": url})
-            console.print(f"  {describe_host(host)}: [bold]{host}[/]", highlight=False)
+            console.print(Text.assemble(f"  {describe_host(host)}: ", (host, "bold")))
             # Wrapping or indenting would break copying; the explicit link keeps a
             # URL that the terminal wraps clickable.
             console.print(Text(link, style=Style(link=link)), soft_wrap=True)
@@ -241,7 +241,7 @@ class BridgeProxy:
             )
         console.print("[dim]Foxglove WebSocket URLs for other clients:[/]")
         for url in websocket_urls:
-            console.print(f"  {url}", soft_wrap=True, highlight=False)
+            console.print(Text(f"  {url}"), soft_wrap=True)
 
     async def stop(self) -> None:
         self._shutdown_event.set()
