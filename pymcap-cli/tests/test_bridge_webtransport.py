@@ -32,6 +32,7 @@ from robo_ws_bridge import WebSocketBridgeServer
 from robo_ws_bridge.server import Channel
 from robo_ws_bridge.webtransport import (
     WebTransportCertificate,
+    WebTransportListener,
     WebTransportSession,
     connect_webtransport,
     create_self_signed_certificate,
@@ -237,6 +238,37 @@ def test_bridge_proxy_serves_downstream_over_webtransport(
         "serverInfo",
         "/CAM_FRONT/image_rect_compressed",
     ]
+
+
+@pytest.mark.parametrize(
+    ("needs_browser_pin", "expected"), [(True, "127.0.0.1"), (False, "localhost")]
+)
+def test_bridge_proxy_link_keeps_localhost_for_a_trusted_certificate(
+    monkeypatch: pytest.MonkeyPatch, needs_browser_pin: bool, expected: str
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(proxy_module, "console", Console(file=output, width=40))
+    monkeypatch.setattr(WebTransportCertificate, "needs_browser_pin", needs_browser_pin)
+    bridge = BridgeProxy(
+        upstream_url="ws://127.0.0.1:1",
+        listen_host="localhost",
+        listen_port=8766,
+        config=ProxyConfig(
+            transform=RoscompressConfig(image_format="none", pointcloud=False),
+            transform_queue_size=1,
+            throttle_hz=0,
+            max_message_size=None,
+        ),
+    )
+
+    async def ignore(_session: WebTransportSession) -> None:
+        return
+
+    bridge.webtransport_listener = WebTransportListener(ignore, host="localhost", port=8766)
+
+    bridge._print_links()
+
+    assert f"ds.url=https%3A%2F%2F{expected}%3A8766%2F" in output.getvalue()
 
 
 def test_bridge_proxy_serves_websocket_when_webtransport_port_is_taken(

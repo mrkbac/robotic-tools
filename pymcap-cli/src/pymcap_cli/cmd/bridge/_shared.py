@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from ipaddress import IPv4Network, ip_address
+from ipaddress import IPv4Network, IPv6Network, ip_address
 from urllib.parse import quote, urlencode, urlsplit
 
 from rich.console import Console
@@ -30,7 +30,7 @@ _DIGITALIS_URL = "https://digitalis.marko.im/"
 
 _SIOCGIFADDR = 0x8915
 _CONTAINER_INTERFACE_PREFIXES = ("docker", "br-", "veth", "virbr", "cni", "flannel")
-_TAILSCALE_NETWORK = IPv4Network("100.64.0.0/10")
+_TAILSCALE_NETWORKS = (IPv4Network("100.64.0.0/10"), IPv6Network("fd7a:115c:a1e0::/48"))
 
 _STATUS_LEVEL_LABELS = {0: "INFO", 1: "WARNING", 2: "ERROR"}
 _STATUS_LEVEL_STYLES = {0: "cyan", 1: "yellow", 2: "red"}
@@ -205,34 +205,33 @@ def _probe_route(family: socket.AddressFamily, target: tuple[str, int]) -> str |
     return None
 
 
-def _interface_ip_addresses() -> list[str]:
-    """IPv4 address of every network interface, container bridges aside (Linux only)."""
+def _interface_ip_addresses() -> dict[str, str]:
+    """IPv4 address of each network interface by name (Linux only)."""
     if sys.platform != "linux":
-        return []
+        return {}
     import fcntl  # noqa: PLC0415
 
-    addresses: list[str] = []
+    addresses: dict[str, str] = {}
     with suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         for _, name in socket.if_nameindex():
-            if name.startswith(_CONTAINER_INTERFACE_PREFIXES):
-                continue
             # Fails for an interface without an IPv4 address.
             with suppress(OSError):
                 request = struct.pack("256s", name.encode())
                 reply = fcntl.ioctl(probe.fileno(), _SIOCGIFADDR, request)
-                addresses.append(socket.inet_ntoa(reply[20:24]))
+                addresses[name] = socket.inet_ntoa(reply[20:24])
     return addresses
 
 
 def _lan_ip_addresses() -> list[str]:
-    """Best-effort routable IPv4 addresses of this host, loopback aside.
+    """Best-effort routable IPv4 addresses, loopback and container bridges aside.
 
     Dependency-free: reads every interface on Linux, probes the default IPv4
     route and the Tailscale/CGNAT range (100.64.0.0/10, reached via Tailscale's
     100.100.100.100), then resolves the hostname. Elsewhere, interfaces on none
     of those may be missed: pass their address to ``--host`` explicitly.
     """
-    addresses = set(_interface_ip_addresses())
+    interfaces = _interface_ip_addresses()
+    addresses = set(interfaces.values())
     # Targets are never sent to; connect() only selects the source interface.
     for target in (("192.0.2.0", 9), ("100.100.100.100", 9)):
         address = _probe_route(socket.AF_INET, target)
@@ -243,13 +242,27 @@ def _lan_ip_addresses() -> list[str]:
             address = info[4][0]
             if isinstance(address, str):
                 addresses.add(address)
-    return sorted(ip for ip in addresses if not ip.startswith("127."))
+    # The hostname may resolve to the bridges too.
+    bridges = {
+        ip for name, ip in interfaces.items() if name.startswith(_CONTAINER_INTERFACE_PREFIXES)
+    }
+    return sorted(ip for ip in addresses - bridges if not ip.startswith("127."))
+
+
+def _lan_ipv6_hosts() -> list[str]:
+    """Bracketed IPv6 source addresses of the default and Tailscale routes."""
+    targets = (("2001:db8::", 9), ("fd7a:115c:a1e0::53", 9))
+    addresses = {_probe_route(socket.AF_INET6, target) for target in targets}
+    return sorted(f"[{ip}]" for ip in addresses if ip is not None and ip != "::1")
 
 
 def display_hosts(host: str) -> list[str]:
     """Client-reachable hostnames to advertise for a bound ``--host``."""
     if not _binds_all_interfaces(host):
         return [_url_host(host)]
+    if host == "::":
+        # asyncio binds :: for IPv6 only.
+        return ["[::1]", *_lan_ipv6_hosts()]
     return ["localhost", *_lan_ip_addresses()]
 
 
@@ -263,7 +276,7 @@ def describe_host(host: str) -> str:
         return "Network"
     if address.is_loopback:
         return "This machine"
-    return "Tailscale" if address in _TAILSCALE_NETWORK else "Network"
+    return "Tailscale" if any(address in net for net in _TAILSCALE_NETWORKS) else "Network"
 
 
 def create_digitalis_url(params: dict[str, str]) -> str:

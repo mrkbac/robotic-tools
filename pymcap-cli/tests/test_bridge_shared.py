@@ -39,10 +39,14 @@ def test_display_hosts_lists_every_interface_except_container_bridges(
             "br-1234": "172.18.0.1",
         },
     )
-    # No default route, and a hostname that resolves to loopback only, as on Debian.
+    # No default route, and a hostname that resolves to loopback and a container bridge.
     monkeypatch.setattr(shared_module, "_probe_route", lambda _family, _target: None)
     monkeypatch.setattr(
-        socket, "getaddrinfo", lambda *_args: [(socket.AF_INET, 0, 0, "", ("127.0.1.1", 0))]
+        socket,
+        "getaddrinfo",
+        lambda *_args: [
+            (socket.AF_INET, 0, 0, "", (address, 0)) for address in ("127.0.1.1", "172.17.0.1")
+        ],
     )
 
     assert display_hosts("0.0.0.0") == [  # noqa: S104
@@ -51,6 +55,13 @@ def test_display_hosts_lists_every_interface_except_container_bridges(
         "192.0.2.10",
         "198.51.100.7",
     ]
+
+
+def test_display_hosts_lists_only_ipv6_for_an_ipv6_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    routes = {"2001:db8::": "2001:db8::10", "fd7a:115c:a1e0::53": "fd7a:115c:a1e0::1"}
+    monkeypatch.setattr(shared_module, "_probe_route", lambda _family, target: routes[target[0]])
+
+    assert display_hosts("::") == ["[::1]", "[2001:db8::10]", "[fd7a:115c:a1e0::1]"]
 
 
 @pytest.mark.parametrize(
@@ -63,6 +74,7 @@ def test_display_hosts_lists_every_interface_except_container_bridges(
         ("100.101.102.103", "Tailscale"),
         ("robot.example", "Network"),
         ("[2001:db8::1]", "Network"),
+        ("[fd7a:115c:a1e0::1]", "Tailscale"),
     ],
 )
 def test_describe_host_names_the_network(host: str, expected: str) -> None:

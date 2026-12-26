@@ -222,8 +222,10 @@ class BridgeProxy:
             urls = websocket_urls
             console.print("[bold green]Open in Digitalis[/]")
         else:
-            # Chrome tries only the first address of localhost, often ::1, where nothing listens.
-            hosts = ["127.0.0.1" if host == "localhost" else host for host in hosts]
+            if listener.certificate.needs_browser_pin:
+                # Chrome tries only the first address of localhost, often ::1, where nothing
+                # listens. A certificate without a pin has to match the name instead.
+                hosts = ["127.0.0.1" if host == "localhost" else host for host in hosts]
             urls = [
                 create_webtransport_url(f"https://{host}:{listener.port}", listener.certificate)
                 for host in hosts
