@@ -21,6 +21,12 @@ User-facing notes for releases.
   already connected. The link carries the self-signed certificate's hash, so
   there is nothing else to set up. On Linux it lists the address of every network
   interface except container bridges, also in `bridge serve`.
+- The status display of `bridge proxy`, `play`, `serve`, and `record` left a piece of
+  itself behind whenever something was logged, for example when a client
+  connected, and hid the log line. Log lines now appear above the display.
+- That display is easier on slow connections. `bridge proxy` sends about a tenth of
+  the bytes and nothing while the numbers stay the same, and a stalled SSH
+  connection no longer stops the proxy from forwarding data.
 - `bridge proxy` without the `webtransport` extra printed the command to install
   it without the extras' names.
 

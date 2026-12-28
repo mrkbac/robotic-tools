@@ -634,7 +634,6 @@ def test_record_async_captures_messages_into_mcap(tmp_path: Path) -> None:
                 chunk_size=1024,
                 compression_choice="none",
                 connect_timeout=5.0,
-                refresh_interval=0.05,
                 show_status=False,
             )
         finally:
@@ -694,7 +693,6 @@ def test_record_async_captures_duplicate_topic_channels(tmp_path: Path) -> None:
                 chunk_size=1024,
                 compression_choice="none",
                 connect_timeout=5.0,
-                refresh_interval=0.05,
                 show_status=False,
             )
         finally:

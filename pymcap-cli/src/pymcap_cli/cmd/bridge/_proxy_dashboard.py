@@ -3,31 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import TYPE_CHECKING
 
-from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+
+from pymcap_cli.cmd.bridge._live_status import show_live_status
 
 if TYPE_CHECKING:
     from rich.console import Console
 
     from pymcap_cli.cmd.bridge.proxy import BridgeProxy
 
-_REFRESH_HZ = 2.0
+_REFRESH_INTERVAL = 2.0
 
 
 class ProxyDashboard:
     """Render the proxy's counters as a single self-refreshing Rich panel."""
 
-    def __init__(
-        self, bridge: BridgeProxy, console: Console, *, refresh_hz: float = _REFRESH_HZ
-    ) -> None:
+    def __init__(self, bridge: BridgeProxy, console: Console) -> None:
         self._bridge = bridge
         self._console = console
-        self._refresh_hz = refresh_hz
 
     def _render(self) -> Panel:
         snap = self._bridge.snapshot()
@@ -60,22 +57,25 @@ class ProxyDashboard:
         )
         grid.add_row("Errors", Text(f"{errors:,}", style="red" if errors else "dim"))
         grid.add_row("Adaptive downgraded", f"{snap.downgraded_channels:,}")
-        return Panel(grid, title="pymcap-cli bridge proxy", border_style="cyan", padding=(1, 2))
+        # A full-width box costs several times the bytes, and its lines wrap when the
+        # terminal gets narrower, which leaves parts of it behind.
+        return Panel(
+            grid,
+            title="pymcap-cli bridge proxy",
+            border_style="cyan",
+            padding=(0, 1),
+            expand=False,
+        )
 
     async def run(self) -> None:
         """Refresh the panel until cancelled; clears itself on exit."""
-        with (
-            Live(
-                self._render(),
-                console=self._console,
-                refresh_per_second=self._refresh_hz,
-                transient=True,
-            ) as live,
-            contextlib.suppress(asyncio.CancelledError),
-        ):
-            while True:
-                await asyncio.sleep(1.0 / self._refresh_hz)
-                live.update(self._render())
+        await show_live_status(
+            self._console,
+            self._render,
+            asyncio.Event(),
+            interval=_REFRESH_INTERVAL,
+            transient=True,
+        )
 
 
 __all__ = ["ProxyDashboard"]

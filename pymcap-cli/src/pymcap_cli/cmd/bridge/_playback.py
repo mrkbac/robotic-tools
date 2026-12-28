@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeVar
 
 from rich.console import Group, RenderableType
-from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 from small_mcap import (
@@ -24,6 +23,7 @@ from small_mcap import (
     read_message,
 )
 
+from pymcap_cli.cmd.bridge._live_status import show_live_status
 from pymcap_cli.cmd.bridge._shared import console
 from pymcap_cli.core.input_handler import open_input
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths
@@ -701,22 +701,12 @@ async def run_playback(
 
     stats = PlaybackStats() if stats is None else stats
     done = asyncio.Event()
-    live: Live | None = None
     status_task: asyncio.Task[None] | None = None
     transform_session: PlaybackTransformSession | None = None
     channel_cache: dict[tuple[int, int], PlaybackChannel] = {}
     last_frame_sent: dict[PlaybackChannel, float] = {}
     selected_channels = {channel.topic: channel for channel in prepared.channels}
     transform_mode = "none" if transform_plan is None else transform_plan.mode
-
-    async def refresh_status() -> None:
-        assert live is not None
-        while not done.is_set():
-            live.update(_build_status(prepared, sink, stats, speed, transform_mode))
-            try:
-                await asyncio.wait_for(done.wait(), timeout=0.25)
-            except asyncio.TimeoutError:
-                continue
 
     async def wait_for_deadline(clock: PlaybackClock, timestamp_ns: int) -> tuple[float, float]:
         while True:
@@ -745,9 +735,13 @@ async def run_playback(
         if controller is not None:
             await controller.wait_until_playing()
         if show_status:
-            live = Live(console=console, refresh_per_second=4)
-            live.start()
-            status_task = asyncio.create_task(refresh_status())
+            status_task = asyncio.create_task(
+                show_live_status(
+                    console,
+                    lambda: _build_status(prepared, sink, stats, speed, transform_mode),
+                    done,
+                )
+            )
         if transform_plan is not None:
             transform_session = transform_plan.create_session()
 
@@ -934,9 +928,6 @@ async def run_playback(
         done.set()
         if status_task is not None:
             await status_task
-        if live is not None:
-            live.update(_build_status(prepared, sink, stats, speed, transform_mode))
-            live.stop()
         try:
             if transform_session is not None:
                 await transform_session.close()
