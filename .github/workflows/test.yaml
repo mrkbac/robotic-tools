@@ -35,9 +35,12 @@ jobs:
         id: select
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+          # On main, publish.yaml builds and tests the wheels of all platforms itself when pureini
+          # has a new version. Testing them here too would only wait for macOS runners again.
+          WHEELS: ${{ github.event_name == 'push' && '--linux-wheel-only' || '' }}
         run: |
           set -o pipefail
-          python3 scripts/select_ci_jobs.py --base "$BASE" | tee -a "$GITHUB_OUTPUT"
+          python3 scripts/select_ci_jobs.py --base "$BASE" $WHEELS | tee -a "$GITHUB_OUTPUT"
 
   optional-dependencies:
     name: optional dependency wheel matrix
