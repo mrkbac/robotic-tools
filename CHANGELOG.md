@@ -21,6 +21,10 @@ User-facing notes for releases.
   already connected. The link carries the self-signed certificate's hash, so
   there is nothing else to set up. On Linux it lists the address of every network
   interface except container bridges, also in `bridge serve`.
+- With WebTransport running, `bridge proxy` now offers it to clients that connect to its
+  `ws://` URL. [Digitalis](https://digitalis.marko.im/) switches over by itself, without
+  losing or repeating messages, and stays on WebSocket where UDP is blocked. Other
+  clients are not affected.
 - The status display of `bridge proxy`, `play`, `serve`, and `record` left a piece of
   itself behind whenever something was logged, for example when a client
   connected, and hid the log line. Log lines now appear above the display.
@@ -29,6 +33,11 @@ User-facing notes for releases.
   connection no longer stops the proxy from forwarding data.
 - `bridge proxy` without the `webtransport` extra printed the command to install
   it without the extras' names.
+
+### robo-ws-bridge
+
+- Added `announce_webtransport` to the WebSocket server. It offers WebSocket clients to
+  move their subscriptions to a WebTransport listener of the same endpoint.
 
 ### mcap-codec-support
 

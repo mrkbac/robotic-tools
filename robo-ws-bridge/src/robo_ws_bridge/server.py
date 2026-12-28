@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import struct
 import time
 import uuid
@@ -248,6 +249,28 @@ class ConnectionOutbox:
             len(frame.payload) for frame in self._latest.values()
         )
 
+    def move_data_to(self, other: ConnectionOutbox) -> None:
+        """Hand every queued subscription frame to ``other``, keeping control messages.
+
+        A queued time frame is dropped: ``other`` gets its own copy of every time.
+        """
+        for frame in self._reliable:
+            if frame.key >= 0:
+                other._reliable.append(frame)
+                other._reliable_bytes += len(frame.payload)
+                other.pending_bytes += len(frame.payload)
+        for key, frame in self._latest.items():
+            if key >= 0:
+                other._latest[key] = frame
+                other.pending_bytes += len(frame.payload)
+        other.dropped_frames += self.dropped_frames
+        self.dropped_frames = 0
+        self._reliable = deque(frame for frame in self._reliable if frame.key < 0)
+        self._latest.clear()
+        self._reliable_bytes = sum(len(frame.payload) for frame in self._reliable)
+        self.pending_bytes = self._reliable_bytes
+        other._has_frames.set()
+
     def is_key_busy(self, key: int) -> bool:
         """True while a subscription has an in-flight or pending frame."""
         return (
@@ -310,6 +333,8 @@ class ConnectionState:
     close_task: asyncio.Task[None] | None = None
     # In-flight sends of a stream-multiplexed connection, by outbox key.
     stream_sends: dict[int, asyncio.Task[None]] = field(default_factory=dict)
+    # Lets the client move another connection's subscriptions to this one, once.
+    move_token: str | None = None
 
 
 JsonHandler = Callable[[ConnectionState, JsonDict], Awaitable[None] | None]
@@ -365,6 +390,8 @@ class WebSocketBridgeEndpoint:
         self._playback_control_handler: PlaybackControlHandler | None = None
         self._playback_state: PlaybackState | None = None
 
+        self._webtransport_metadata: dict[str, str] | None = None
+
         self._state_lock = asyncio.Lock()
         self._disconnected_dropped_frames = 0
 
@@ -381,6 +408,20 @@ class WebSocketBridgeEndpoint:
                 "Foxglove timestamps"
             )
         return playback_time_range
+
+    def announce_webtransport(self, port: int, certificate_sha256: str | None = None) -> None:
+        """Offer WebSocket clients to move to WebTransport on ``port`` of the same host.
+
+        The offer is in ``serverInfo``'s metadata, which clients that don't know it
+        ignore. Only subscriptions move along, so per-connection state of your own
+        handlers and playback control are not supported. ``certificate_sha256`` is
+        the hash browsers need to accept a self-signed certificate.
+        """
+        if self._playback_time_range is not None:
+            raise ValueError("playback control cannot move to WebTransport")
+        self._webtransport_metadata = {"webtransport.port": str(port)}
+        if certificate_sha256 is not None:
+            self._webtransport_metadata["webtransport.sha256"] = certificate_sha256
 
     async def close_connections(self) -> None:
         """Close every client currently attached to this endpoint."""
@@ -723,7 +764,8 @@ class WebSocketBridgeEndpoint:
     async def clear_session(self, new_session_id: str | None = None) -> str:
         """Rotate the session ID and tell connected clients to clear cached state."""
         self._session_id = uuid.uuid4().hex if new_session_id is None else new_session_id
-        await self._broadcast_json(self._server_info())
+        for state in list(self._connections.values()):
+            self._queue_json_frame(state, json.dumps(self._server_info(state)))
         return self._session_id
 
     def _queue_json_frame(self, state: ConnectionState, frame: str) -> None:
@@ -746,6 +788,10 @@ class WebSocketBridgeEndpoint:
     async def handle_connection(self, websocket: BridgeConnection) -> None:
         """Handle the lifetime of a single client connection."""
         state = ConnectionState(websocket=websocket)
+        if self._webtransport_metadata is not None and isinstance(
+            websocket, StreamMultiplexedConnection
+        ):
+            state.move_token = secrets.token_urlsafe()
         async with self._state_lock:
             self._connections[websocket] = state
         sender = asyncio.create_task(self._run_sender(state))
@@ -782,9 +828,9 @@ class WebSocketBridgeEndpoint:
                 await _ensure_awaitable(handler(state))
 
     async def _send_server_info(self, state: ConnectionState) -> None:
-        await state.websocket.send(json.dumps(self._server_info()))
+        await state.websocket.send(json.dumps(self._server_info(state)))
 
-    def _server_info(self) -> ServerInfoMessage:
+    def _server_info(self, state: ConnectionState) -> ServerInfoMessage:
         message: ServerInfoMessage = {
             "op": JsonOpCodes.SERVER_INFO.value,
             "name": self._name,
@@ -792,8 +838,15 @@ class WebSocketBridgeEndpoint:
         }
         if self._supported_encodings:
             message["supportedEncodings"] = list(self._supported_encodings)
-        if self._metadata:
-            message["metadata"] = dict(self._metadata)
+        metadata = dict(self._metadata)
+        if state.move_token is not None:
+            metadata["webtransport.token"] = state.move_token
+        elif self._webtransport_metadata is not None and not isinstance(
+            state.websocket, StreamMultiplexedConnection
+        ):
+            metadata.update(self._webtransport_metadata)
+        if metadata:
+            message["metadata"] = metadata
         message["sessionId"] = self._session_id
         if self._playback_time_range is not None:
             start_time, end_time = self._playback_time_range
@@ -825,6 +878,8 @@ class WebSocketBridgeEndpoint:
             await self._apply_subscriptions(state, cast("SubscribeMessage", message))
         elif op_value == JsonOpCodes.UNSUBSCRIBE.value:
             await self._remove_subscriptions(state, cast("UnsubscribeMessage", message))
+        elif op_value == JsonOpCodes.MOVE_CONNECTION.value:
+            await self._move_connection(state, message.get("token"))
 
         handlers = self._json_handlers.get(op_value, [])
         for handler in handlers:
@@ -941,6 +996,54 @@ class WebSocketBridgeEndpoint:
         await self._notify_unsubscribed(
             state, self._detach_subscriptions(state, message["subscriptionIds"])
         )
+
+    async def _move_connection(self, source: ConnectionState, token: JsonValue) -> None:
+        """Continue ``source``'s subscriptions on the connection that was given ``token``.
+
+        From one moment on every frame goes to the target instead, so the client
+        misses none and gets none twice. ``connectionMoved`` marks that moment on
+        the target, and on the source that nothing follows.
+        """
+        target = next(
+            (
+                state
+                for state in self._connections.values()
+                if state.move_token is not None and state.move_token == token
+            ),
+            None,
+        )
+        if (
+            target is None
+            or target.subscriptions
+            or isinstance(source.websocket, StreamMultiplexedConnection)
+        ):
+            Logger.warning("Ignoring a request to move to an unknown or used connection")
+            return
+        target.move_token = None
+        # The target's subscriptions start before the source's end, so handlers
+        # that count subscribers never see none.
+        started = dict(source.subscriptions)
+        for sub_id, channel_id in started.items():
+            for handler in self._on_subscribe:
+                await _ensure_awaitable(handler(target, sub_id, channel_id))
+
+        # While the handlers ran, channels may have ended or the target may be gone.
+        is_target_open = target.websocket in self._connections
+        moved = dict(source.subscriptions) if is_target_open else {}
+        if is_target_open:
+            source.subscriptions.clear()
+            target.subscriptions.update(moved)
+            self._connections.pop(source.websocket, None)
+            message = json.dumps({"op": JsonOpCodes.CONNECTION_MOVED.value})
+            # Before the moved frames, which may fill the queue up to its limit.
+            self._queue_json_frame(target, message)
+            source.outbox.move_data_to(target.outbox)
+            self._queue_json_frame(source, message)
+            Logger.info("Client moved to WebTransport: %s", target.websocket.remote_address)
+        await self._notify_unsubscribed(
+            target, {key: value for key, value in started.items() if key not in moved}
+        )
+        await self._notify_unsubscribed(source, moved)
 
     def _detach_subscriptions(
         self, state: ConnectionState, subscription_ids: Iterable[int]

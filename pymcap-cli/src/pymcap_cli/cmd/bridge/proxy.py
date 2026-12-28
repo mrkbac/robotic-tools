@@ -17,7 +17,7 @@ from robo_ws_bridge import (
     WebSocketBridgeClient,
     WebSocketBridgeServer,
 )
-from robo_ws_bridge.server import Channel
+from robo_ws_bridge.server import Channel, StreamMultiplexedConnection
 from robo_ws_bridge.ws_types import ChannelInfo
 
 from pymcap_cli.cmd._cli_options import (
@@ -190,7 +190,7 @@ class BridgeProxy:
             self.listen_host,
             self.listen_port,
         )
-        await asyncio.gather(self.upstream_client.connect(), self.downstream_server.start())
+        # Before the WebSocket server, so that the first clients already learn about it.
         if self.webtransport is not None:
             self.webtransport_listener = create_webtransport_listener(
                 self.downstream_server.handle_connection,
@@ -206,6 +206,13 @@ class BridgeProxy:
             except OSError as exc:
                 logger.warning("Serving WebSocket only: cannot start WebTransport: %s", exc)
                 self.webtransport_listener = None
+            else:
+                certificate = listener.certificate
+                self.downstream_server.announce_webtransport(
+                    listener.port,
+                    certificate.sha256 if certificate.needs_browser_pin else None,
+                )
+        await asyncio.gather(self.upstream_client.connect(), self.downstream_server.start())
         if logger.isEnabledFor(logging.INFO):
             self._print_links()
         await self._shutdown_event.wait()
@@ -423,7 +430,12 @@ class BridgeProxy:
             self._upstream_subscriptions[upstream_id] = (sub_id, ref_count)
 
     async def _on_client_connected(self, state: ConnectionState) -> None:
-        logger.info("Proxy client connected: %s", _remote_address(state.websocket))
+        is_webtransport = isinstance(state.websocket, StreamMultiplexedConnection)
+        logger.info(
+            "Proxy client connected over %s: %s",
+            "WebTransport" if is_webtransport else "WebSocket",
+            _remote_address(state.websocket),
+        )
 
     async def _on_client_subscribe(
         self, state: ConnectionState, subscription_id: int, channel_id: int

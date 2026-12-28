@@ -495,7 +495,7 @@ def test_server_registration_metadata_and_broadcast_helpers() -> None:
     assert endpoint.get_connection() == [state]
     assert endpoint.get_connection(cast("object", websocket)) is state
     assert endpoint.dropped_frames == 0
-    info = endpoint._server_info()
+    info = endpoint._server_info(state)
     assert info["metadata"] == {"source": "test"}
     assert info["supportedEncodings"] == ["cdr"]
     assert endpoint._session_id == "session-2"

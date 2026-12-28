@@ -1225,6 +1225,11 @@ macOS arm64. Without the extra, or elsewhere, the proxy serves WebSocket only. `
 WebSocket only for now: it selects recordings by URL query, which the QUIC stack
 does not yet pass to servers.
 
+Digitalis also needs only the `ws://` URL: the proxy tells it about WebTransport, and it
+switches over by itself without losing messages. Where UDP is blocked or the browser lacks
+WebTransport, it stays on WebSocket. The proxy logs `Proxy client connected over WebTransport`
+for each switch.
+
 Without `--webtransport-cert/--webtransport-key`, a self-signed certificate is
 kept in the user cache directory and reused across restarts, so clients can keep
 pinning the same SHA-256 (browsers pass it as `serverCertificateHashes`). It is

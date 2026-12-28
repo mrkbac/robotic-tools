@@ -177,6 +177,36 @@ self-signed one; without it the system roots are trusted:
 client = WebSocketBridgeClient("https://robot.local:8766/", certificate_file="server.pem")
 ```
 
+#### Moving WebSocket clients to WebTransport
+
+`announce_webtransport` tells WebSocket clients where the WebTransport listener is, so
+people need only the `ws://` URL. [Digitalis](https://digitalis.marko.im/) then moves
+over by itself where it can and stays on WebSocket otherwise. Other clients ignore the
+offer. Call it before `server.start()`:
+
+```python
+await webtransport.start()
+server.announce_webtransport(webtransport.port, webtransport.certificate.sha256)
+await server.start()
+```
+
+Subscriptions move along. Servers with playback control, or with handlers that keep
+other state per connection, should not announce it.
+
+How a client moves:
+
+1. `serverInfo.metadata` on the WebSocket has `webtransport.port` and, for a self-signed
+   certificate, `webtransport.sha256`. The host is the one the client already uses.
+2. The client opens the WebTransport session. Its `serverInfo` has the same `sessionId`
+   and a `webtransport.token` in the metadata.
+3. The client sends `{"op": "moveConnection", "token": "..."}` on the WebSocket, and
+   nothing more there.
+4. The server moves the subscriptions, with their ids, and sends `{"op": "connectionMoved"}`
+   on both connections. On WebTransport, JSON messages before it repeat what the
+   WebSocket got. On the WebSocket, it is the last message.
+5. The client holds back WebTransport messages until that last message, then closes the
+   WebSocket. No message is lost, repeated, or out of order.
+
 #### Wire format
 
 Messages are byte-for-byte the Foxglove WebSocket protocol messages; only the
