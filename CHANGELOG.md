@@ -48,8 +48,9 @@ User-facing notes for releases.
 - `bridge proxy` with `ffmpeg-cli` sent every video frame several frames late and
   with the timestamp of a later one.
 - `video` keeps the recorded time between frames with every encoder, and only
-  picks hardware encoders that work on the machine. `--quality` now takes effect,
-  which PyAV ignored, so MP4 files are usually much smaller.
+  picks hardware encoders that work on the machine. `--quality` is now a constant
+  quality (CRF) with every encoder. PyAV mapped it to one of a few bitrates, so MP4
+  files are much smaller at the default and larger at 18 and below.
 
 ### mcap-codec-support
 
@@ -62,7 +63,8 @@ User-facing notes for releases.
   complete JPEGs from `decode_image`, with `get_pix_fmt()` being `"mjpeg"`, instead
   of RGB pixels.
 - `FFmpegVideoEncoder` and `create_encoder` accept `is_low_latency=True`, which
-  returns each frame's packet right away, for live streams.
+  returns each frame's packet right away where the encoder allows it, for live
+  streams. SVT-AV1 stays a few frames behind.
 - `DecompressedFrame.skipped_packets` tells how many packets before a frame gave no
   image.
 - `FFmpegVideoDecompressor` returns each frame with its own packet instead of

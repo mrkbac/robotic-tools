@@ -917,14 +917,6 @@ class _VideoCompressTransform:
     def process(self, payload: bytes | memoryview, timestamp_ns: int) -> tuple[PlaybackOutput, ...]:
         decoded = self._decoder(payload)
         header = cast("_HeaderMessage", decoded).header
-        self._pending.append(
-            _VideoMeta(
-                timestamp_ns,
-                header.stamp.sec,
-                header.stamp.nanosec,
-                header.frame_id,
-            )
-        )
         frame, width, height = self._backend.decode_image(
             _ImageMessage(decoded, self._channel), self._normalized_schema_name
         )
@@ -948,13 +940,22 @@ class _VideoCompressTransform:
         outcome = session.encode_with_fallback(frame, width, height)
         if outcome.failed:
             raise PlaybackError(f"Video encoding failed for {self._source.topic!r}")
-        if outcome.swapped and len(self._pending) > 1:
+        outputs = [self._output_for(self._pending.popleft(), data) for data in outcome.flushed]
+        if outcome.swapped and self._pending:
             raise PlaybackError(
                 f"Video encoder fallback lost buffered frames for {self._source.topic!r}"
             )
-        if outcome.data is None:
-            return ()
-        return (self._output_for(self._pending.popleft(), outcome.data),)
+        self._pending.append(
+            _VideoMeta(
+                timestamp_ns,
+                header.stamp.sec,
+                header.stamp.nanosec,
+                header.frame_id,
+            )
+        )
+        if outcome.data is not None:
+            outputs.append(self._output_for(self._pending.popleft(), outcome.data))
+        return tuple(outputs)
 
     def finish(self) -> tuple[PlaybackOutput, ...]:
         session = self._session

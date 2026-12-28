@@ -7,6 +7,7 @@ system binaries, or portable-ffmpeg when none are installed.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import platform
 import re
@@ -32,10 +33,13 @@ from mcap_codec_support.video.common import (
 from mcap_codec_support.video.common import (
     resolve_encoder as _resolve_encoder,
 )
+from mcap_codec_support.video.sps import h264_sps_to_reorder_frames, h265_sps_to_reorder_frames
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from typing import IO
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -537,6 +541,7 @@ class _FrameWait:
 
     _FIRST_TIMEOUT_S = 1.0
     _TIMEOUT_S = 0.5
+    _TIMEOUT_AFTER_MISS_S = 0.1
     _MAX_MISSES = 3
 
     def __init__(self) -> None:
@@ -552,6 +557,7 @@ class _FrameWait:
                 item = queue.get_nowait()
         except Empty:
             self._misses += 1
+            self._timeout_s = self._TIMEOUT_AFTER_MISS_S
             return None
         self._misses = 0
         self._timeout_s = self._TIMEOUT_S
@@ -568,11 +574,13 @@ JPEG_INPUT = "mjpeg"
 # Options that make an encoder return each frame's packet right away.
 _LOW_LATENCY_OPTIONS: dict[str, dict[str, str]] = {
     "libx264": {"tune": "zerolatency"},
-    "libx265": {"tune": "zerolatency"},
+    # Older FFmpeg builds stay two frames behind without a single frame thread.
+    "libx265": {"tune": "zerolatency", "x265-params": "frame-threads=1"},
     "h264_nvenc": {"delay": "0"},
     "hevc_nvenc": {"delay": "0"},
     "libvpx-vp9": {"lag-in-frames": "0"},
     "libaom-av1": {"lag-in-frames": "0"},
+    "libsvtav1": {"svtav1-params": "pred-struct=1"},
 }
 
 # JPEG magic bytes.
@@ -751,6 +759,7 @@ class FFmpegVideoEncoder:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-noautorotate",
                 *_AVI_INPUT_ARGS,
                 "-r",
                 str(fps_int),
@@ -783,6 +792,7 @@ class FFmpegVideoEncoder:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-noautorotate",
                 "-f",
                 "image2pipe",
                 "-probesize",
@@ -915,7 +925,7 @@ class FFmpegVideoEncoder:
     def flush_packets(self) -> list[bytes]:
         """Close the encoder and return all remaining access units."""
         if self._process.stdin and not self._process.stdin.closed:
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(OSError):
                 self._process.stdin.close()
 
         self._stdout_thread.join(timeout=10)
@@ -998,6 +1008,17 @@ def _inspect_packet(packet: bytes, codec_family: str) -> _PacketContent:
             sps = packet[header_pos : end if end != -1 else None].rstrip(b"\0")
         start = end
     return _PacketContent(sps, has_slice=False)
+
+
+def _sps_to_reorder_frames(sps: bytes, codec_family: str) -> int:
+    try:
+        if codec_family == "h265":
+            return h265_sps_to_reorder_frames(sps)
+        return h264_sps_to_reorder_frames(sps)
+    except ValueError as exc:
+        # The decoder rejects these too, and starts at the next intact one.
+        logger.debug("Unreadable %s sequence parameter set: %s", codec_family, exc)
+        return 0
 
 
 _FRAME_INDEX_PATTERN = re.compile(rb"frame:\d+ +pts:(\d+)")
@@ -1122,6 +1143,7 @@ class FFmpegVideoDecompressor:
         self._packets_answered = 0
         # Images leave a decoder that reorders frames this many packets late.
         self._reorder_delay: int | None = None
+        self._reorder_frames = 0
         self._first_image_packet: int | None = None
 
     def _format_packet(self, video_data: bytes, codec_family: str) -> bytes:
@@ -1180,11 +1202,9 @@ class FFmpegVideoDecompressor:
         position = self._packets_answered
         if decoded.packet_index is not None:
             if self._reorder_delay is None:
-                self._reorder_delay = (
-                    max(0, decoded.packet_index - (self._first_image_packet or 0))
-                    if self._codec_family in _SPS_NAL_TYPES
-                    else 0
-                )
+                # A longer gap means that damaged packets came first.
+                gap = decoded.packet_index - (self._first_image_packet or 0)
+                self._reorder_delay = max(0, min(gap, self._reorder_frames))
             position = max(position, decoded.packet_index - self._reorder_delay)
         skipped = self._unreported_packets + position - self._packets_answered
         self._unreported_packets = 0
@@ -1217,6 +1237,7 @@ class FFmpegVideoDecompressor:
             self._start_process(codec_family)
         if sps is not None:
             self._sps = sps
+            self._reorder_frames = _sps_to_reorder_frames(sps, codec_family)
 
         if self._process is None or self._process.stdin is None:
             raise VideoEncoderError("ffmpeg process not started")
@@ -1247,7 +1268,7 @@ class FFmpegVideoDecompressor:
             return frames
 
         if self._process.stdin and not self._process.stdin.closed:
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(OSError):
                 self._process.stdin.close()
 
         while True:

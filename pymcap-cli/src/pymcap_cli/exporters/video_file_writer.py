@@ -152,7 +152,7 @@ class FFmpegMp4Encoder:
                 self._stream_header + matroska_frame_header(len(frame_bytes), timestamp_us)
             )
             self._process.stdin.write(frame_bytes)
-        except BrokenPipeError as exc:
+        except OSError as exc:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
             raise VideoEncoderError(f"ffmpeg subprocess exited mid-stream:\n{stderr_tail}") from exc
         self._stream_header = b""
@@ -166,7 +166,7 @@ class FFmpegMp4Encoder:
         if self._process.poll() is not None and self._process.stdin is None:
             return
         if self._process.stdin and not self._process.stdin.closed:
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(OSError):
                 self._process.stdin.close()
         try:
             self._process.wait(timeout=30)

@@ -811,3 +811,32 @@ def test_video_decompress_processor_keeps_timestamps_around_undecodable_packets(
         1_000_000 + index * 100 for index in expected
     ]
     assert "30 video packet(s) of" in caplog.text
+
+
+@pytest.mark.skipif(
+    find_ffmpeg() is None or not check_encoder_cli("libx264"),
+    reason="ffmpeg/libx264 not available",
+)
+@pytest.mark.parametrize("change", ["resolution", "pixel_format"])
+def test_video_processor_keeps_frames_when_the_encoder_is_replaced(
+    tmp_path: Path, change: str
+) -> None:
+    src, out = tmp_path / "in.mcap", tmp_path / "out.mcap"
+    images = [create_jpeg_frame(_W, _H, index) for index in range(40)]
+    if change == "resolution":
+        images += [create_jpeg_frame(_W * 2, _H * 2, index) for index in range(40)]
+    else:
+        # A JPEG without Huffman tables reaches the encoder as pixels.
+        for image in images[:]:
+            table = image.index(b"\xff\xc4")
+            images.append(image[:table] + image[image.index(b"\xff\xda") :])
+    _write_timestamped_camera(src, n=80, images=images)
+
+    _run(src, out, extra_processors=[VideoCompressProcessor(encoder="libx264")])
+
+    with out.open("rb") as stream:
+        messages = list(read_message_decoded(stream, decoder_factories=[DecoderFactory()]))
+    assert [message.decoded_message.timestamp.sec for message in messages] == list(range(80))
+    packets = [bytes(message.decoded_message.data) for message in messages]
+    keyframes = [index for index, packet in enumerate(packets) if b"\0\0\1\x65" in packet]
+    assert keyframes == [0, 30, 40, 70]

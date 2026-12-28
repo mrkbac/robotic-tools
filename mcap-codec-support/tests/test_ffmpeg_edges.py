@@ -827,7 +827,7 @@ def test_frame_wait_stops_waiting_for_a_codec_that_buffers() -> None:
     wait = ffmpeg._FrameWait()
     for _ in range(5):
         assert wait.get(EmptyQueue()) is None
-    assert timeouts == [1.0, 1.0, 1.0, None, None]
+    assert timeouts == [1.0, 0.1, 0.1, None, None]
 
     queue: Queue[bytes] = Queue()
     queue.put(b"frame")
@@ -954,6 +954,25 @@ def test_ffmpeg_decompressor_reports_packets_before_the_first_keyframe() -> None
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize(("encoder_name", "codec"), [("libx264", "h264"), ("libx265", "h265")])
+def test_ffmpeg_decompressor_reports_a_damaged_first_keyframe(
+    encoder_name: str, codec: str
+) -> None:
+    old = _encode_solid(encoder_name, _COLORS[:2] * 2)
+    slice_start = old[0].rindex(b"\0\0\1")
+    old[0] = old[0][: slice_start + 6]
+    new = _encode_solid(encoder_name, [_BLUE, _GRAY])
+
+    by_index = {index: frame for frame, index in _decompress_all(old + new, codec)}
+
+    assert 0 not in by_index
+    assert max(by_index) == 5
+    assert _center(by_index[3]) == pytest.approx(_COLORS[1], abs=12)
+    assert _center(by_index[4]) == pytest.approx(_BLUE, abs=12)
+    assert _center(by_index[5]) == pytest.approx(_GRAY, abs=12)
+
+
+@needs_ffmpeg
 def test_ffmpeg_decompressor_reports_a_damaged_packet() -> None:
     packets = _encode_solid("libx264", _COLORS)
     packets.insert(2, packets[2][:6])
@@ -997,6 +1016,31 @@ def test_ffmpeg_decompressor_keeps_every_frame_of_a_stream_with_b_frames() -> No
 
     assert [index for _, index in paired] == list(range(20))
     assert [_center(frame)[0] for frame, _ in paired] == pytest.approx(shades, abs=6)
+
+
+@needs_ffmpeg
+def test_ffmpeg_decompressor_reports_a_damaged_first_keyframe_with_b_frames() -> None:
+    encoder = ffmpeg.FFmpegVideoEncoder(
+        64,
+        64,
+        "libx264",
+        input_pix_fmt="rgb24",
+        preset="medium",
+        gop_size=8,
+        extra_args=("-bf", "2"),
+    )
+    shades = [index * 8 for index in range(24)]
+    packets = [encoder.encode(bytes([shade]) * (64 * 64 * 3)) for shade in shades]
+    intact = [packet for packet in [*packets, *encoder.flush_packets()] if packet]
+    intact[0] = intact[0][: intact[0].rindex(b"\0\0\1") + 6]
+
+    by_index = {index: _center(frame)[0] for frame, index in _decompress_all(intact, "h264")}
+
+    assert [by_index[index] for index in range(8, 24)] == pytest.approx(shades[8:], abs=6)
+
+
+def test_ffmpeg_decompressor_starts_with_an_unreadable_parameter_set() -> None:
+    assert ffmpeg._sps_to_reorder_frames(b"\x67\x64", "h264") == 0
 
 
 @needs_ffmpeg
@@ -1088,6 +1132,25 @@ def test_ffmpeg_encoder_accepts_piped_jpegs(subsampling: int) -> None:
         assert frame is not None
         # Full-range JPEG colors must be converted, not relabeled as limited range.
         assert _center(frame) == pytest.approx(color, abs=6)
+
+
+@needs_ffmpeg
+def test_ffmpeg_encoder_does_not_rotate_jpegs_by_their_exif_tag() -> None:
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    jpeg = BytesIO()
+    Image.new("RGB", (64, 48), _BLUE).save(jpeg, format="JPEG", exif=exif)
+    encoder = ffmpeg.FFmpegVideoEncoder(
+        64, 48, "libx264", input_pix_fmt=ffmpeg.JPEG_INPUT, is_low_latency=True
+    )
+
+    packet = encoder.encode(jpeg.getvalue())
+
+    assert encoder.flush_packets() == []
+    assert packet is not None
+    frame = ffmpeg.FFmpegVideoDecompressor("raw").decompress(packet, "h264")
+    assert frame is not None
+    assert (frame.width, frame.height) == (64, 48)
 
 
 def test_ffmpeg_encoder_low_latency_reports_a_dead_process() -> None:

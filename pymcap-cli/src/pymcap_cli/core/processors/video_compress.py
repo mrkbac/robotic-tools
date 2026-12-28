@@ -259,12 +259,15 @@ class EncodeOutcome:
     so a buffered/async caller can detect frames lost with the dead encoder.
     ``failed`` means encoding did not accept this frame. Batch compression fails
     on either loss instead of treating an encoder failure as a corrupt image.
+    ``flushed`` holds the last packets of an encoder replaced for this frame's
+    resolution or pixel format. They belong to earlier frames.
     """
 
     data: bytes | None
     swapped: bool
     failed: bool
     decode_error: CorruptImageError | None = None
+    flushed: tuple[bytes, ...] = ()
 
 
 class VideoEncoderSession:
@@ -305,6 +308,7 @@ class VideoEncoderSession:
         self._is_low_latency = is_low_latency
         self._encoder: VideoEncoderProtocol | None = None
         self._settings: VideoEncoderSettings | None = None
+        self._flushed: tuple[bytes, ...] = ()
         self._is_aborting = Event()
         self._has_failed = False
 
@@ -349,12 +353,16 @@ class VideoEncoderSession:
         if self._encoder is not None and settings == self._settings:
             return self._encoder
         recreating = self._encoder is not None
-        self.close()
         # Record geometry before creating the encoder so that a creation failure
         # (e.g. a hardware encoder that probes available but cannot open on a
         # GPU-less host) still leaves ``swap_to_software`` able to retry at this
         # geometry — the first frame then falls back instead of passing through.
         self._settings = settings
+        if self._encoder is not None:
+            try:
+                self._flushed = tuple(self._encoder.flush_packets())
+            finally:
+                self.close()
         self._encoder = self._backend.create_encoder(
             settings.width,
             settings.height,
@@ -415,7 +423,12 @@ class VideoEncoderSession:
             return EncodeOutcome(data=None, swapped=False, failed=True)
         try:
             encoder = self.ensure_encoder(width, height)
-            return EncodeOutcome(data=encoder.encode(frame), swapped=False, failed=False)
+            return EncodeOutcome(
+                data=encoder.encode(frame),
+                swapped=False,
+                failed=False,
+                flushed=self._take_flushed(),
+            )
         except Exception:  # noqa: BLE001 — any encode/geometry failure retries on software
             if self.is_aborting:
                 return EncodeOutcome(data=None, swapped=False, failed=True)
@@ -426,7 +439,12 @@ class VideoEncoderSession:
             encoder = self._encoder
             if encoder is None:  # pragma: no cover - swap_to_software raises instead
                 return EncodeOutcome(data=None, swapped=swapped, failed=True)
-            return EncodeOutcome(data=encoder.encode(frame), swapped=swapped, failed=False)
+            return EncodeOutcome(
+                data=encoder.encode(frame),
+                swapped=swapped,
+                failed=False,
+                flushed=self._take_flushed(),
+            )
         except Exception as exc:  # noqa: BLE001 — encoder failures disable this session
             self._has_failed = True
             self.close()
@@ -434,6 +452,10 @@ class VideoEncoderSession:
                 "Video encoding stopped for %s: %s", self._topic, exc
             )
             return EncodeOutcome(data=None, swapped=swapped, failed=True)
+
+    def _take_flushed(self) -> tuple[bytes, ...]:
+        flushed, self._flushed = self._flushed, ()
+        return flushed
 
     def close(self) -> None:
         if self._encoder is not None:
@@ -584,9 +606,7 @@ class VideoCompressProcessor(InputProcessor):
 
         # Drain completed packets (bounded) and emit them in order.
         while len(state.futures) > self._inflight_per_topic:
-            emitted = self._drain_one(state)
-            if emitted is not None:
-                yield emitted
+            yield from self._drain_one(state)
 
     @override
     def finalize(self) -> Iterable[MessageWithContext]:
@@ -620,26 +640,35 @@ class VideoCompressProcessor(InputProcessor):
     def _finalize_topic(self, topic: str, state: _TopicState) -> Iterable[MessageWithContext]:
         # Drain everything still queued on the encoder thread.
         while state.futures:
-            emitted = self._drain_one(state)
-            if emitted is not None:
-                yield emitted
+            yield from self._drain_one(state)
         # Flush the encoder's internal buffer; each packet pairs with the oldest
         # still-pending frame, in order.
         encoder = state.session.encoder
-        packets = encoder.flush_packets() if encoder is not None else []
+        yield from self._emit_all(
+            state, encoder.flush_packets() if encoder is not None else [], topic
+        )
+
+    def _emit_all(
+        self, state: _TopicState, packets: Iterable[bytes], topic: str
+    ) -> Iterable[MessageWithContext]:
+        """Emit the packets of a flushed encoder, one for every pending frame."""
         for packet in packets:
             if not state.pending:
                 raise VideoEncoderError(f"Encoder emitted an unexpected extra frame for {topic}")
-            meta = state.pending.popleft()
-            yield MessageWithContext(
-                message=self._build_video_message(state, meta, packet),
-                stream_id=meta.stream_id,
-                input_channel_id=meta.input_channel_id,
-            )
+            yield self._emit(state, packet)
         if state.pending:
             raise VideoEncoderError(
                 f"Encoder did not emit {len(state.pending)} accepted frame(s) for {topic}"
             )
+
+    def _emit(self, state: _TopicState, packet: bytes) -> MessageWithContext:
+        """Pair a packet with the oldest pending frame."""
+        meta = state.pending.popleft()
+        return MessageWithContext(
+            message=self._build_video_message(state, meta, packet),
+            stream_id=meta.stream_id,
+            input_channel_id=meta.input_channel_id,
+        )
 
     # ---------------------------------------------------------------- helpers
     def _decode(self, schema: Schema | None, channel: Channel, message: Message) -> Any:
@@ -739,8 +768,8 @@ class VideoCompressProcessor(InputProcessor):
             return EncodeOutcome(data=None, swapped=False, failed=True, decode_error=exc)
         return session.encode_with_fallback(frame, width, height)
 
-    def _drain_one(self, state: _TopicState) -> MessageWithContext | None:
-        """Resolve the oldest in-flight encode; emit a packet if one came out.
+    def _drain_one(self, state: _TopicState) -> Iterable[MessageWithContext]:
+        """Resolve the oldest in-flight encode; emit the packets that came out.
 
         Rejected images never enter ``pending``. Metadata is queued only for
         accepted frames, so a corrupt input cannot consume a buffered frame's
@@ -750,7 +779,9 @@ class VideoCompressProcessor(InputProcessor):
         outcome = queued.future.result()
         if outcome.decode_error is not None:
             self._record_corrupt_frame(queued.meta, outcome.decode_error)
-            return None
+            return
+        if outcome.flushed:
+            yield from self._emit_all(state, outcome.flushed, queued.meta.topic)
         if outcome.swapped and state.pending:
             raise VideoEncoderError(
                 f"Encoder fallback lost {len(state.pending)} accepted frame(s) "
@@ -759,14 +790,8 @@ class VideoCompressProcessor(InputProcessor):
         if outcome.failed:
             raise VideoEncoderError(f"Failed to encode accepted frame for {queued.meta.topic}")
         state.pending.append(queued.meta)
-        if outcome.data is None:
-            return None
-        meta = state.pending.popleft()
-        return MessageWithContext(
-            message=self._build_video_message(state, meta, outcome.data),
-            stream_id=meta.stream_id,
-            input_channel_id=meta.input_channel_id,
-        )
+        if outcome.data is not None:
+            yield self._emit(state, outcome.data)
 
     def _record_corrupt_frame(self, meta: _FrameMeta, error: CorruptImageError) -> None:
         dropped = DroppedVideoFrame(
