@@ -4,6 +4,7 @@ import heapq
 import logging
 import os
 import stat
+import struct
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -97,6 +98,8 @@ from pymcap_cli.utils import (
 logger = logging.getLogger(__name__)
 console = ERR
 OUTPUT_LIBRARY = "pymcap-cli"
+# Damaged records of a chunk without a CRC fail in the parser, not in the CRC check.
+_CHUNK_DECODE_ERRORS = (EOFError, McapError, struct.error, ValueError)
 OutputStreamOpener = Callable[[OutputKey, int, int, int], tuple[str, BinaryIO]]
 TemplateFieldProvider = Callable[[OutputKey], dict[str, TemplateValue]]
 
@@ -2376,7 +2379,7 @@ class McapProcessor:
             assert future is not None
             try:
                 result = cast("Future[ReencodedChunk | list[McapRecord]]", future).result()
-            except (EOFError, McapError) as e:
+            except _CHUNK_DECODE_ERRORS as e:
                 console.print(
                     f"[yellow]Warning (stream {pending.stream_id}): "
                     f"Failed to decode chunk: {e}[/yellow]"
@@ -2417,7 +2420,7 @@ class McapProcessor:
             assert future is not None
             try:
                 records = cast("Future[list[McapRecord]]", future).result()
-            except (EOFError, McapError) as e:
+            except _CHUNK_DECODE_ERRORS as e:
                 console.print(
                     f"[yellow]Warning (stream {pending.stream_id}): "
                     f"Failed to decode chunk: {e}[/yellow]"

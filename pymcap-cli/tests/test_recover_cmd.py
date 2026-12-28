@@ -6,6 +6,7 @@
 
 from pathlib import Path
 
+import pytest
 import small_mcap
 from pymcap_cli.cmd import recover_cmd
 from pymcap_cli.cmd.recover_inplace_cmd import recover_inplace
@@ -56,3 +57,76 @@ def test_recover_inplace_preserves_valid_chunked_mcap(simple_mcap: Path, tmp_pat
 
     assert recover_inplace(str(copy_path), force=True) == 0
     assert _message_stream(copy_path) == expected
+
+
+def _write_chunked_mcap(path: Path, *, enable_crcs: bool = True) -> list[small_mcap.ChunkIndex]:
+    """Ten messages, two per uncompressed chunk, so that a test can damage known bytes."""
+    with path.open("wb") as stream:
+        writer = small_mcap.McapWriter(
+            stream,
+            chunk_size=1000,
+            compression=small_mcap.CompressionType.NONE,
+            enable_crcs=enable_crcs,
+        )
+        writer.start()
+        writer.add_schema(1, "std_msgs/String", "json", b"{}")
+        writer.add_channel(1, "/imu", "json", 1)
+        for i in range(10):
+            writer.add_message(1, i, bytes([65 + i]) * 600, i)
+        writer.finish()
+    with path.open("rb") as stream:
+        summary = small_mcap.get_summary(stream)
+    assert summary is not None
+    assert len(summary.chunk_indexes) > 3
+    return summary.chunk_indexes
+
+
+@pytest.mark.parametrize("compression", ["none", "zstd"])
+def test_recover_drops_and_reports_chunk_with_wrong_crc(tmp_path: Path, compression: str):
+    source = tmp_path / "in.mcap"
+    _write_chunked_mcap(source)
+    intact = _message_stream(source)
+    source.write_bytes(source.read_bytes().replace(b"E" * 600, b"E" * 300 + bytes(300)))
+
+    output = tmp_path / "out.mcap"
+    exit_code = recover_cmd.recover(
+        file=str(source), output=output, compression=compression, force=True
+    )
+
+    assert exit_code == 3
+    recovered = _message_stream(output)
+    assert 0 < len(recovered) < len(intact)
+    assert all(message in intact for message in recovered)
+
+
+def test_recover_drops_unparsable_chunk_without_crc(tmp_path: Path):
+    source = tmp_path / "in.mcap"
+    damaged = _write_chunked_mcap(source, enable_crcs=False)[1]
+    intact = _message_stream(source)
+    data = bytearray(source.read_bytes())
+    chunk_end = damaged.chunk_start_offset + damaged.chunk_length
+    data[chunk_end - 700 : chunk_end] = b"\xff" * 700
+    source.write_bytes(data)
+
+    output = tmp_path / "out.mcap"
+    exit_code = recover_cmd.recover(file=str(source), output=output, compression="none", force=True)
+
+    assert exit_code == 3
+    recovered = _message_stream(output)
+    assert 0 < len(recovered) < len(intact)
+    assert all(message in intact for message in recovered)
+
+
+def test_recover_copies_intact_chunks_unchanged(simple_mcap: Path, tmp_path: Path):
+    output = tmp_path / "out.mcap"
+    recover_cmd.recover(file=str(simple_mcap), output=output, force=True)
+
+    def chunks(path: Path) -> list[small_mcap.Chunk]:
+        with path.open("rb") as stream:
+            return [
+                record
+                for record in small_mcap.stream_reader(stream, emit_chunks=True)
+                if isinstance(record, small_mcap.Chunk)
+            ]
+
+    assert chunks(output) == chunks(simple_mcap)
