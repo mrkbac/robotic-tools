@@ -145,7 +145,6 @@ def test_compress_preserves_source_when_processing_reports_errors(
 
 def test_compress_collects_dropped_frames_across_video_profiles(tmp_path: Path) -> None:
     """Drops from separate profiles retain source identities and surviving timestamps."""
-    pytest.importorskip("av")
     pytest.importorskip("PIL.Image")
     source, output = tmp_path / "input.mcap", tmp_path / "output.mcap"
     images = [create_jpeg_frame(64, 48, index) for index in range(3)]
@@ -180,7 +179,7 @@ def test_compress_collects_dropped_frames_across_video_profiles(tmp_path: Path) 
                     2_000_000 + index * 100,
                 )
         writer.finish()
-    defaults = RoscompressConfig(encoder="libx264", backend="pyav", pointcloud=False)
+    defaults = RoscompressConfig(encoder="libx264", pointcloud=False)
 
     result = compress(
         str(source),

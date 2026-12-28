@@ -154,29 +154,20 @@ def _create_foxglove_compressed_pointcloud_mcap(
     return buf
 
 
-def _make_h264_keyframe(width: int = 64, height: int = 32) -> bytes:
-    from fractions import Fraction
+def _encode_solid_frames(
+    encoder_name: str, colors: list[tuple[int, int, int]], *, width: int = 64, height: int = 32
+) -> list[bytes]:
+    from mcap_codec_support.video.ffmpeg import FFmpegVideoEncoder
 
-    import av
+    encoder = FFmpegVideoEncoder(width, height, encoder_name, input_pix_fmt="rgb24")
+    packets = [encoder.encode(bytes(color) * (width * height)) for color in colors]
+    packets.extend(encoder.flush_packets())
+    return [packet for packet in packets if packet is not None]
 
-    encoder = av.CodecContext.create("libx264", "w")
-    encoder.width = width
-    encoder.height = height
-    encoder.pix_fmt = "yuv420p"
-    encoder.time_base = Fraction(1, 30)
-    encoder.gop_size = 1
-    encoder.max_b_frames = 0
-    encoder.options = {"preset": "ultrafast", "tune": "zerolatency"}
-    encoder.open()
 
-    frame = av.VideoFrame(width, height, "yuv420p")
-    for plane in frame.planes:
-        plane.update(bytes(plane.buffer_size))
-    frame.pts = 0
-
-    packets = encoder.encode(frame)
-    packets += encoder.encode(None)
-    return b"".join(bytes(p) for p in packets)
+def _make_h264_keyframe() -> bytes:
+    (packet,) = _encode_solid_frames("libx264", [(0, 0, 0)])
+    return packet
 
 
 def _make_compressed_pointcloud(n_points: int = 10) -> tuple[bytes, bytes]:
@@ -244,9 +235,9 @@ def _make_pointcloud2():
 
 class TestVideoDecompressor:
     def test_decompress_h264_to_jpeg(self):
-        from mcap_codec_support.video.pyav import PyAVVideoDecompressor
+        from mcap_codec_support.video.ffmpeg import FFmpegVideoDecompressor
 
-        dec = PyAVVideoDecompressor("compressed", 80)
+        dec = FFmpegVideoDecompressor("compressed", 80)
         h264_data = _make_h264_keyframe()
 
         result = dec.decompress(h264_data, "h264")
@@ -255,10 +246,10 @@ class TestVideoDecompressor:
         assert result.data[:2] == b"\xff\xd8"
 
     def test_decompress_h264_to_raw(self):
-        from mcap_codec_support.video.pyav import PyAVVideoDecompressor
+        from mcap_codec_support.video.ffmpeg import FFmpegVideoDecompressor
 
-        dec = PyAVVideoDecompressor("raw", 90)
-        h264_data = _make_h264_keyframe(width=64, height=32)
+        dec = FFmpegVideoDecompressor("raw", 90)
+        h264_data = _make_h264_keyframe()
 
         result = dec.decompress(h264_data, "h264")
         assert result is not None
@@ -279,7 +270,7 @@ class TestVideoDecompressFactoryTimestamp:
 
         buf = _create_compressed_video_mcap([(log_time, h264_data, "h264")])
         factory = VideoDecompressFactory(
-            video_format="compressed", jpeg_quality=90, backend=EncoderMode.PYAV
+            video_format="compressed", jpeg_quality=90, backend=EncoderMode.FFMPEG_CLI
         )
 
         for msg in read_message_decoded(buf, decoder_factories=[factory]):
@@ -478,27 +469,15 @@ class TestVideoDecompressFactory:
 
     @pytest.mark.parametrize("codec", ["h264", "h265", "vp9", "av1"])
     def test_video_codec_matrix_raw_output(self, codec):
-        import av
-        import numpy as np
-        from mcap_codec_support.video import (
-            VideoDecompressFactory,
-            VideoEncoderError,
-            get_software_encoder,
-        )
-        from mcap_codec_support.video.pyav import VideoEncoder
+        from mcap_codec_support.video import VideoDecompressFactory, get_software_encoder
+        from mcap_codec_support.video.ffmpeg import check_encoder_cli
 
-        try:
-            encoder = VideoEncoder(64, 64, get_software_encoder(codec))
-        except VideoEncoderError as exc:
-            pytest.skip(str(exc))
+        encoder_name = get_software_encoder(codec)
+        if not check_encoder_cli(encoder_name):
+            pytest.skip(f"ffmpeg has no {encoder_name}")
 
-        packets = []
-        for index in range(3):
-            pixels = np.full((64, 64, 3), index * 50, dtype=np.uint8)
-            packet = encoder.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24"))
-            if packet is not None:
-                packets.append(packet)
-        packets.extend(encoder.flush_packets())
+        colors = [(200, 40, 40), (40, 200, 40), (40, 40, 200)]
+        packets = _encode_solid_frames(encoder_name, colors, width=64, height=64)
         assert len(packets) == 3
 
         buf = _create_compressed_video_mcap(
@@ -512,7 +491,11 @@ class TestVideoDecompressFactory:
         decoded = [message.decoded_message for message in messages]
 
         assert len(decoded) == 3
-        assert all(frame is not None and len(frame.data) == 64 * 64 * 3 for frame in decoded)
+        for frame, color in zip(decoded, colors, strict=True):
+            assert frame is not None
+            assert len(frame.data) == 64 * 64 * 3
+            center = (32 * 64 + 32) * 3
+            assert tuple(frame.data[center : center + 3]) == pytest.approx(color, abs=12)
 
 
 class TestVideoDecompressFactoryFlush:

@@ -4,16 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import pytest
-from mcap_codec_support.video import EncoderMode
 from mcap_ros2_support_fast.decoder import DecoderFactory as Ros2DecoderFactory
 from pymcap_cli.cmd.roscompress_cmd import roscompress
 from small_mcap import read_message_decoded
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-pytest.importorskip("av")
 
 
 def _decoded_messages(path: Path):
@@ -29,7 +25,6 @@ def test_jpeg_mode_converts_raw_images(image_rgb_mcap: Path, tmp_path: Path) -> 
         output=output,
         force=True,
         image_format="jpeg",
-        backend=EncoderMode.PYAV,
         pointcloud=False,
     )
 
@@ -51,7 +46,6 @@ def test_png_mode_converts_raw_images(image_rgb_mcap: Path, tmp_path: Path) -> N
         output=output,
         force=True,
         image_format="png",
-        backend=EncoderMode.PYAV,
         pointcloud=False,
     )
 
@@ -77,7 +71,6 @@ def test_jpeg_mode_copies_compressed_images_unchanged(
         output=output,
         force=True,
         image_format="jpeg",
-        backend=EncoderMode.PYAV,
         pointcloud=False,
     )
 
@@ -99,7 +92,6 @@ def test_png_mode_copies_compressed_images_unchanged(
         output=output,
         force=True,
         image_format="png",
-        backend=EncoderMode.PYAV,
         pointcloud=False,
     )
 

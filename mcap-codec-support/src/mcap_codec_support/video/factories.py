@@ -1,7 +1,7 @@
 """Decoder factory for decompressing CompressedVideo topics.
 
 Provides ``VideoDecompressFactory`` for use with ``read_message_decoded``.
-Uses ``VideoDecompressorProtocol`` — no direct ``av`` or ``subprocess`` imports.
+Uses ``VideoDecompressorProtocol`` — no direct ``subprocess`` imports.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ class VideoDecompressFactory:
     """Channel-aware decoder factory: CompressedVideo → CompressedImage or Image.
 
     Creates a separate ``VideoDecompressorProtocol`` per channel for proper
-    P-frame handling. No direct ``av`` or ``subprocess`` imports.
+    P-frame handling. No direct ``subprocess`` imports.
     """
 
     channel_aware = True

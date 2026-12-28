@@ -1,7 +1,7 @@
 """FFmpeg subprocess-based video compression and decompression backend.
 
-All ``ffmpeg`` / ``ffprobe`` subprocess usage is confined to this module.
-**No PyAV dependency** — uses system binaries or portable-ffmpeg.
+All ``ffmpeg`` / ``ffprobe`` subprocess usage is confined to this module. Uses the
+system binaries, or portable-ffmpeg when none are installed.
 """
 
 from __future__ import annotations
@@ -9,15 +9,19 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
 import threading
 from collections import deque
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from queue import Empty, Queue
+from typing import TYPE_CHECKING, TypeVar
 
+from mcap_codec_support.video.avi import AVIParser, avi_frame, avi_stream_header
 from mcap_codec_support.video.common import (
     HW_PROBE_JPEG,
     DecompressedFrame,
@@ -29,9 +33,25 @@ from mcap_codec_support.video.common import (
     resolve_encoder as _resolve_encoder,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from typing import IO
+
+_T = TypeVar("_T")
+
+# Start decoding with the first frame instead of probing several.
+_NO_PROBE_ARGS = ("-probesize", "32", "-analyzeduration", "0")
+_AVI_INPUT_ARGS = (*_NO_PROBE_ARGS, "-f", "avi")
+
 # ---------------------------------------------------------------------------
 # ffmpeg discovery
 # ---------------------------------------------------------------------------
+
+
+FFMPEG_MISSING = (
+    "ffmpeg not found on PATH. Install ffmpeg, or get a bundled one with: "
+    "uv add 'mcap-codec-support[video]'"
+)
 
 
 def find_ffmpeg() -> str | None:
@@ -133,7 +153,7 @@ def probe_encoder_cli(encoder_name: str, timeout: float = 5.0) -> bool:
 def resolve_encoder(codec: str) -> str:
     """Pick the best working encoder for *codec* using ffmpeg CLI to probe."""
     if not find_ffmpeg():
-        raise VideoEncoderError("ffmpeg not found on PATH")
+        raise VideoEncoderError(FFMPEG_MISSING)
     try:
         return _resolve_encoder(codec, test_fn=probe_encoder_cli)
     except ValueError as exc:
@@ -401,16 +421,17 @@ class IVFParser:
 # Codec helpers
 # ---------------------------------------------------------------------------
 
+# Containers that carry each codec's packets unchanged, with their sizes.
 _CODEC_TO_FORMAT: dict[str, str] = {
-    "h264": "h264",
-    "h265": "hevc",
-    "hevc": "hevc",
+    "h264": "avi",
+    "h265": "avi",
     "vp9": "ivf",
     "av1": "ivf",
 }
-
-# Codec families that ffmpeg muxes into IVF (and that IVFParser splits) rather
-# than a raw Annex-B elementary stream.
+_AVI_FOURCC: dict[str, bytes] = {
+    "h264": b"H264",
+    "h265": b"HEVC",
+}
 _IVF_FAMILIES = frozenset({"vp9", "av1"})
 _IVF_FOURCC: dict[str, bytes] = {
     "vp9": b"VP90",
@@ -443,7 +464,8 @@ def _codec_family(codec_name: str) -> str:
 
 
 @lru_cache(maxsize=4)
-def _frame_sync_args(ffmpeg: str) -> list[str]:
+def frame_sync_args(ffmpeg: str) -> list[str]:
+    """Arguments that keep every frame as it is; ffmpeg 5.1 renamed the option."""
     try:
         result = subprocess.run(  # noqa: S603
             [ffmpeg, "-hide_banner", "-h", "full"],
@@ -473,7 +495,7 @@ def _build_output_args(
 ) -> list[str]:
     """Build the shared encoder output arguments."""
     cmd: list[str] = [
-        *_frame_sync_args(ffmpeg),
+        *frame_sync_args(ffmpeg),
         "-c:v",
         codec_name,
         "-g",
@@ -494,21 +516,64 @@ def _build_output_args(
         cmd.extend([f"-{key}", value])
     cmd.extend(extra_args)
 
-    output_fmt = _CODEC_TO_FORMAT.get(codec_fam, "h264")
-    cmd.extend(["-f", output_fmt, "pipe:1"])
+    cmd.extend(["-f", _CODEC_TO_FORMAT[codec_fam], "pipe:1"])
     return cmd
 
 
 def _require_ffmpeg() -> str:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise VideoEncoderError("ffmpeg not found on PATH")
+        raise VideoEncoderError(FFMPEG_MISSING)
     return ffmpeg
 
 
+class _FrameWait:
+    """How long to wait for the frame that belongs to the packet just written.
+
+    A codec that returns one frame per packet answers every wait. One that buffers
+    leaves the first few unanswered and then keeps pace, so stop waiting after a few
+    misses instead of paying the timeout for every packet.
+    """
+
+    _FIRST_TIMEOUT_S = 1.0
+    _TIMEOUT_S = 0.5
+    _MAX_MISSES = 3
+
+    def __init__(self) -> None:
+        self._timeout_s = self._FIRST_TIMEOUT_S
+        self._misses = 0
+
+    def get(self, queue: Queue[_T]) -> _T | None:
+        """Return the next item, or None if there is none (yet)."""
+        try:
+            if self._misses < self._MAX_MISSES:
+                item = queue.get(timeout=self._timeout_s)
+            else:
+                item = queue.get_nowait()
+        except Empty:
+            self._misses += 1
+            return None
+        self._misses = 0
+        self._timeout_s = self._TIMEOUT_S
+        return item
+
+
 # ---------------------------------------------------------------------------
-# FFmpegVideoEncoder (unified: rawvideo or image2pipe → H.264/H.265)
+# FFmpegVideoEncoder (unified: rawvideo, JPEG or image2pipe → video)
 # ---------------------------------------------------------------------------
+
+# Value for *input_pix_fmt* when every frame is a complete JPEG.
+JPEG_INPUT = "mjpeg"
+
+# Options that make an encoder return each frame's packet right away.
+_LOW_LATENCY_OPTIONS: dict[str, dict[str, str]] = {
+    "libx264": {"tune": "zerolatency"},
+    "libx265": {"tune": "zerolatency"},
+    "h264_nvenc": {"delay": "0"},
+    "hevc_nvenc": {"delay": "0"},
+    "libvpx-vp9": {"lag-in-frames": "0"},
+    "libaom-av1": {"lag-in-frames": "0"},
+}
 
 # JPEG magic bytes.
 _JPEG_MAGIC = b"\xff\xd8"
@@ -638,7 +703,12 @@ class FFmpegVideoEncoder:
 
     When *input_pix_fmt* is ``None`` (the default), the encoder accepts
     JPEG/PNG bytes via ``image2pipe``. When set (e.g. ``"rgb24"``), it
-    accepts raw pixel data of that format via ``rawvideo``.
+    accepts raw pixel data of that format via ``rawvideo``; ``JPEG_INPUT``
+    accepts one complete JPEG per frame.
+
+    With *is_low_latency*, :meth:`encode` waits for the frame it was given, for live
+    streams. Otherwise it returns whatever is ready, which keeps the caller and
+    the encoder working in parallel.
 
     *decode_codec* (JPEG path only) forces the input decoder — pass a hardware
     MJPEG decoder from :func:`probe_hw_mjpeg_decoder` to offload JPEG decode off
@@ -661,20 +731,35 @@ class FFmpegVideoEncoder:
         scale: tuple[int, int] | None = None,
         decode_codec: str | None = None,
         extra_args: tuple[str, ...] = (),
+        is_low_latency: bool = False,
     ) -> None:
         ffmpeg = _require_ffmpeg()
         codec_fam = _codec_family(codec_name)
         fps_int = max(round(target_fps), 1)
         options, bit_rate = build_encoder_options(codec_name, quality, width, height, preset=preset)
+        if is_low_latency:
+            options = {**options, **_LOW_LATENCY_OPTIONS.get(codec_name, {})}
         use_cuda = _use_cuda_mjpeg_path(
             codec_name=codec_name,
             decode_codec=decode_codec,
             input_pix_fmt=input_pix_fmt,
         )
 
-        if input_pix_fmt is not None:
-            # Raw pixel data (rgb24, bgr24, gray, etc.).
+        if input_pix_fmt == JPEG_INPUT:
             cmd: list[str] = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *_AVI_INPUT_ARGS,
+                "-r",
+                str(fps_int),
+                "-i",
+                "pipe:0",
+            ]
+        elif input_pix_fmt is not None:
+            # Raw pixel data (rgb24, bgr24, gray, etc.).
+            cmd = [
                 ffmpeg,
                 "-hide_banner",
                 "-loglevel",
@@ -743,8 +828,8 @@ class FFmpegVideoEncoder:
         except OSError as exc:
             raise VideoEncoderError(f"Failed to start ffmpeg: {exc}") from exc
 
-        self._parser: AnnexBParser | IVFParser = (
-            IVFParser() if codec_fam in _IVF_FAMILIES else AnnexBParser(codec_fam)
+        self._parser: AVIParser | IVFParser = (
+            IVFParser() if codec_fam in _IVF_FAMILIES else AVIParser()
         )
         self._output_queue: Queue[bytes | None] = Queue()
         self._stderr_lines: list[str] = []
@@ -754,7 +839,13 @@ class FFmpegVideoEncoder:
         self._stdout_thread.start()
         self._stderr_thread.start()
 
-        self._is_image_pipe = input_pix_fmt is None
+        self._is_jpeg_input = input_pix_fmt == JPEG_INPUT
+        # ffmpeg's MJPEG decoder takes a frame much lower than the stream for one
+        # field of an interlaced picture, so the header needs the real size.
+        self._stream_header = (
+            avi_stream_header(b"MJPG", width, height) if self._is_jpeg_input else b""
+        )
+        self._frame_wait = _FrameWait() if is_low_latency else None
 
     def _read_stdout(self) -> None:
         if self._process.stdout is None:
@@ -789,12 +880,16 @@ class FFmpegVideoEncoder:
     def encode(self, frame: bytes) -> bytes | None:
         """Write *frame* bytes to ffmpeg stdin and return one access unit (or None).
 
-        The output queue is drained non-blocking: waiting here would serialize
-        Python with the encoder, so a frame's access unit is typically returned
-        by a later ``encode`` call and the tail by ``flush_packets``.
+        Unless the encoder is low-latency, the output queue is drained
+        non-blocking: waiting here would serialize Python with the encoder, so a
+        frame's access unit is typically returned by a later ``encode`` call and
+        the tail by ``flush_packets``.
         """
         if self._process.stdin is None:
             raise VideoEncoderError("ffmpeg stdin is not available")
+        if self._is_jpeg_input:
+            frame = self._stream_header + avi_frame(frame)
+            self._stream_header = b""
         try:
             self._process.stdin.write(frame)
             self._process.stdin.flush()
@@ -802,10 +897,15 @@ class FFmpegVideoEncoder:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
             raise VideoEncoderError(f"ffmpeg process died unexpectedly:\n{stderr_tail}") from exc
 
-        try:
-            au = self._output_queue.get_nowait()
-        except Empty:
-            return None
+        if self._frame_wait is not None:
+            au = self._frame_wait.get(self._output_queue)
+            if au is None and self._process.poll() is None:
+                return None
+        else:
+            try:
+                au = self._output_queue.get_nowait()
+            except Empty:
+                return None
 
         if au is None:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
@@ -861,17 +961,81 @@ class FFmpegVideoEncoder:
 
 
 # ---------------------------------------------------------------------------
-# FFmpegVideoDecompressor (H.264/H.265 → Image)
+# FFmpegVideoDecompressor (H.264/H.265/VP9/AV1 → Image)
 # ---------------------------------------------------------------------------
 
-_JPEG_SOI = b"\xff\xd8"
 _JPEG_EOI = b"\xff\xd9"
+_SPS_NAL_TYPES: dict[str, int] = {"h264": 7, "h265": 33}
+
+
+@dataclass(frozen=True, slots=True)
+class _PacketContent:
+    sps: bytes | None
+    """Sequence parameter set, without its start code."""
+    has_slice: bool
+
+
+def _inspect_packet(packet: bytes, codec_family: str) -> _PacketContent:
+    """Look at the NAL units of an H.264/H.265 packet up to its first coded slice."""
+    sps: bytes | None = None
+    start = packet.find(_START_CODE_3)
+    while start != -1:
+        header_pos = start + len(_START_CODE_3)
+        if header_pos >= len(packet):
+            break
+        header = packet[header_pos]
+        nal_type = (header >> 1) & 0x3F if codec_family == "h265" else header & 0x1F
+        is_slice = (
+            nal_type <= _H265_MAX_VCL_TYPE
+            if codec_family == "h265"
+            else nal_type in _H264_VCL_TYPES
+        )
+        if is_slice:
+            return _PacketContent(sps, has_slice=True)
+        end = packet.find(_START_CODE_3, header_pos)
+        if nal_type == _SPS_NAL_TYPES[codec_family]:
+            # A longer start code leaves its first zero on the previous unit.
+            sps = packet[header_pos : end if end != -1 else None].rstrip(b"\0")
+        start = end
+    return _PacketContent(sps, has_slice=False)
+
+
+_FRAME_INDEX_PATTERN = re.compile(rb"frame:\d+ +pts:(\d+)")
+
+
+@lru_cache(maxsize=4)
+def _frame_index_args(ffmpeg: str) -> tuple[str, ...]:
+    """Arguments that print each decoded frame's packet index on stderr.
+
+    Needs the ``direct`` option of ffmpeg 4.4; empty for older versions, which would
+    hold the lines back.
+    """
+    try:
+        result = subprocess.run(  # noqa: S603
+            [ffmpeg, "-hide_banner", "-h", "filter=metadata"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ()
+    if b" direct " not in result.stdout:
+        return ()
+    # The filter only prints frames that have metadata, so add some.
+    return ("-vf", r"metadata=add:key=i:value=0,metadata=print:file=pipe\\:2:direct=1")
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodedFrame:
+    frame: DecompressedFrame
+    packet_index: int | None
 
 
 class FFmpegVideoDecompressor:
-    """Decompresses H.264/H.265 video to JPEG or raw RGB using ffmpeg subprocess.
+    """Decompresses video to JPEG or raw RGB using an ffmpeg subprocess.
 
-    Implements ``VideoDecompressorProtocol``. **No PyAV dependency.**
+    Implements ``VideoDecompressorProtocol``. Frames come back in packet order;
+    ``DecompressedFrame.skipped_packets`` tells callers which packets gave none.
     """
 
     def __init__(
@@ -882,63 +1046,48 @@ class FFmpegVideoDecompressor:
         self._video_format = video_format
         self._jpeg_quality = jpeg_quality
         self._process: subprocess.Popen[bytes] | None = None
-        self._output_queue: Queue[DecompressedFrame | None] = Queue()
         self._stderr_lines: list[str] = []
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
-        # For raw mode: need dimensions to know frame size
-        self._width: int | None = None
-        self._height: int | None = None
-        self._probe_buffer = bytearray()
-        self._codec_family: str | None = None
-        self._ivf_header_written = False
-        self._is_ivf_input = False
-        self._ivf_frame_index = 0
         self._pending_frames: deque[DecompressedFrame] = deque()
+        self._unreported_packets = 0
+        self._reset_process_state()
 
-    def _start_process(self, codec: str) -> None:
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
-            raise VideoEncoderError("ffmpeg not found on PATH")
+    def _start_process(self, codec_family: str) -> None:
+        ffmpeg = _require_ffmpeg()
+        # Decoding frames in parallel holds each one back until later packets arrive.
+        # AV1 decoders have no slice threads, so they get a single one.
+        threading_args = ("-threads", "1") if codec_family == "av1" else ("-thread_type", "slice")
+        input_args = (
+            (*_NO_PROBE_ARGS, "-f", "ivf") if codec_family in _IVF_FAMILIES else _AVI_INPUT_ARGS
+        )
+        if self._video_format == "compressed":
+            q = max(1, 31 - self._jpeg_quality * 31 // 100)
+            output_args = ("-c:v", "mjpeg", "-thread_type", "slice", "-q:v", str(q))
+        else:
+            # PPM: rgb24 pixels behind a header that carries the dimensions.
+            output_args = ("-c:v", "ppm", "-pix_fmt", "rgb24")
 
-        input_format = _CODEC_TO_FORMAT.get(_codec_family(codec), "h264")
-
+        index_args = _frame_index_args(ffmpeg)
+        self._has_frame_index = bool(index_args)
         cmd: list[str] = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "error",
-            "-f",
-            input_format,
+            *threading_args,
+            *input_args,
             "-i",
             "pipe:0",
+            *frame_sync_args(ffmpeg),
+            *index_args,
+            *output_args,
+            "-f",
+            "image2pipe",
+            "-flush_packets",
+            "1",
+            "pipe:1",
         ]
-
-        if self._video_format == "compressed":
-            # Output JPEG stream — one JPEG per frame.
-            q = max(1, 31 - self._jpeg_quality * 31 // 100)
-            cmd.extend(
-                [
-                    "-c:v",
-                    "mjpeg",
-                    "-q:v",
-                    str(q),
-                    "-f",
-                    "image2pipe",
-                    "pipe:1",
-                ]
-            )
-        else:
-            # Output raw RGB24 frames.
-            cmd.extend(
-                [
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "pipe:1",
-                ]
-            )
 
         try:
             self._process = subprocess.Popen(  # noqa: S603
@@ -954,194 +1103,142 @@ class FFmpegVideoDecompressor:
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
         self._stdout_thread.start()
         self._stderr_thread.start()
-        self._codec_family = _codec_family(codec)
 
     def _reset_process_state(self) -> None:
-        """Forget a completed decoder before starting a different codec."""
+        """Forget a completed decoder before starting another."""
         self._process = None
         self._stdout_thread = None
         self._stderr_thread = None
-        self._output_queue = Queue()
+        self._output_queue: Queue[_DecodedFrame | None] = Queue()
+        self._frame_index_queue: Queue[int] = Queue()
+        self._has_frame_index = False
+        self._frame_wait = _FrameWait()
         self._stderr_lines.clear()
-        self._width = None
-        self._height = None
-        self._probe_buffer.clear()
-        self._codec_family = None
-        self._ivf_header_written = False
+        self._codec_family: str | None = None
+        self._sps: bytes | None = None
+        self._is_header_written = False
         self._is_ivf_input = False
-        self._ivf_frame_index = 0
+        self._packets_written = 0
+        self._packets_answered = 0
+        # Images leave a decoder that reorders frames this many packets late.
+        self._reorder_delay: int | None = None
+        self._first_image_packet: int | None = None
 
     def _format_packet(self, video_data: bytes, codec_family: str) -> bytes:
-        """Wrap raw VP9/AV1 packets in IVF framing expected by ``ffmpeg -f ivf``."""
-        if not self._ivf_header_written and video_data.startswith(b"DKIF"):
+        """Frame a packet so that ffmpeg knows where it ends."""
+        if not self._is_header_written and video_data.startswith(b"DKIF"):
             self._is_ivf_input = True
-        if codec_family not in _IVF_FAMILIES or self._is_ivf_input:
+        if self._is_ivf_input:
             return video_data
-        prefix = b""
-        if not self._ivf_header_written:
-            prefix = _ivf_file_header(codec_family)
-            self._ivf_header_written = True
-        framed = prefix + _ivf_frame(video_data, self._ivf_frame_index)
-        self._ivf_frame_index += 1
-        return framed
-
-    def _detect_dimensions(self, data: bytes, codec: str) -> tuple[int, int]:
-        """Detect video dimensions via ffprobe."""
-        ffprobe = find_ffprobe()
-        if not ffprobe:
-            raise VideoEncoderError("ffprobe not found on PATH")
-
-        input_format = _CODEC_TO_FORMAT.get(_codec_family(codec), "h264")
-        cmd = [
-            ffprobe,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            input_format,
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=p=0",
-            "-i",
-            "pipe:0",
-        ]
-        try:
-            result = subprocess.run(  # noqa: S603
-                cmd, input=data, capture_output=True, timeout=10, check=False
-            )
-            parts = result.stdout.decode().strip().split(",")
-            if len(parts) == 2:
-                return int(parts[0]), int(parts[1])
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            pass
-        raise VideoEncoderError("Could not detect video dimensions from bitstream")
+        header = b""
+        if codec_family in _IVF_FAMILIES:
+            if not self._is_header_written:
+                header = _ivf_file_header(codec_family)
+            framed = _ivf_frame(video_data, self._packets_written)
+        else:
+            if not self._is_header_written:
+                # The decoder takes the real dimensions from the stream itself.
+                header = avi_stream_header(_AVI_FOURCC[codec_family], 640, 480)
+            framed = avi_frame(video_data)
+        self._is_header_written = True
+        return header + framed
 
     def _read_stdout(self) -> None:
         if self._process is None or self._process.stdout is None:
             return
-
-        if self._video_format == "compressed":
-            self._read_jpeg_stream()
-        else:
-            self._read_raw_stream()
-
-        self._output_queue.put(None)  # sentinel
-
-    def _read_jpeg_stream(self) -> None:
-        """Read a stream of concatenated JPEGs, split on SOI/EOI markers."""
-        if self._process is None or self._process.stdout is None:
-            return
-        buf = bytearray()
-        while True:
-            chunk = self._process.stdout.read(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-
-            while True:
-                soi = buf.find(_JPEG_SOI)
-                if soi == -1:
-                    break
-                eoi = buf.find(_JPEG_EOI, soi + 2)
-                if eoi == -1:
-                    break
-                jpeg_data = bytes(buf[soi : eoi + 2])
-                del buf[: eoi + 2]
-                dims = parse_jpeg_dimensions(jpeg_data)
-                w, h = dims or (0, 0)
-                self._output_queue.put(
-                    DecompressedFrame(data=jpeg_data, width=w, height=h, is_jpeg=True)
-                )
-
-    def _read_raw_stream(self) -> None:
-        """Read raw RGB24 frames of known size."""
-        if self._process is None or self._process.stdout is None:
-            return
-
-        if self._width is None or self._height is None:
-            import logging  # noqa: PLC0415
-
-            logging.getLogger(__name__).warning(
-                "FFmpegVideoDecompressor: dimensions unknown, discarding raw output"
-            )
-            self._process.stdout.read()
-            return
-
-        frame_size = self._width * self._height * 3
-        buf = bytearray()
-        while True:
-            chunk = self._process.stdout.read(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            while len(buf) >= frame_size:
-                frame_bytes = bytes(buf[:frame_size])
-                del buf[:frame_size]
-                self._output_queue.put(
-                    DecompressedFrame(
-                        data=frame_bytes,
-                        width=self._width,
-                        height=self._height,
-                        is_jpeg=False,
-                    )
-                )
+        output_queue = self._output_queue
+        frames = (
+            _read_jpeg_frames(self._process.stdout)
+            if self._video_format == "compressed"
+            else _read_ppm_frames(self._process.stdout)
+        )
+        try:
+            for frame in frames:
+                output_queue.put(_DecodedFrame(frame, self._next_frame_index()))
+        finally:
+            output_queue.put(None)  # sentinel
 
     def _read_stderr(self) -> None:
         if self._process is None or self._process.stderr is None:
             return
         for line in self._process.stderr:
-            self._stderr_lines.append(line.decode(errors="replace").rstrip())
+            if match := _FRAME_INDEX_PATTERN.search(line):
+                self._frame_index_queue.put(int(match[1]))
+            elif line != b"i=0\n":
+                self._stderr_lines.append(line.decode(errors="replace").rstrip())
+
+    def _next_frame_index(self) -> int | None:
+        if not self._has_frame_index or self._is_ivf_input:
+            return None
+        try:
+            # ffmpeg prints the index before it encodes the image.
+            return self._frame_index_queue.get(timeout=1.0)
+        except Empty:
+            return None
+
+    def _with_skipped_packets(self, decoded: _DecodedFrame) -> DecompressedFrame:
+        position = self._packets_answered
+        if decoded.packet_index is not None:
+            if self._reorder_delay is None:
+                self._reorder_delay = (
+                    max(0, decoded.packet_index - (self._first_image_packet or 0))
+                    if self._codec_family in _SPS_NAL_TYPES
+                    else 0
+                )
+            position = max(position, decoded.packet_index - self._reorder_delay)
+        skipped = self._unreported_packets + position - self._packets_answered
+        self._unreported_packets = 0
+        self._packets_answered = position + 1
+        return replace(decoded.frame, skipped_packets=skipped)
 
     def decompress(self, video_data: bytes, codec: str) -> DecompressedFrame | None:
         codec_family = _codec_family(codec)
+        sps: bytes | None = None
+        has_slice = True
+        if codec_family in _SPS_NAL_TYPES:
+            content = _inspect_packet(video_data, codec_family)
+            sps, has_slice = content.sps, content.has_slice
 
-        if self._process is not None and self._codec_family != codec_family:
-            # ffmpeg fixes the input demuxer/decoder at process start.  A
-            # channel may nevertheless switch formats after a camera
-            # reconfiguration, so drain the old process instead of silently
-            # feeding the new packets to the wrong decoder.
+        if self._process is not None and (
+            self._codec_family != codec_family
+            or (sps is not None and self._sps is not None and sps != self._sps)
+        ):
+            # ffmpeg fixes the input codec and the output size at process start, but
+            # a channel may switch either after a camera reconfiguration. Drain the
+            # old process instead of losing its frames or rescaling the new ones.
             self._pending_frames.extend(self.flush())
-            self._reset_process_state()
 
-        data_to_write = self._format_packet(video_data, codec_family)
-
-        # Start process on first call.
         if self._process is None:
-            # For raw mode, detect dimensions before starting.
-            if self._video_format != "compressed" and self._width is None:
-                self._probe_buffer.extend(data_to_write)
-                try:
-                    self._width, self._height = self._detect_dimensions(
-                        bytes(self._probe_buffer), codec
-                    )
-                except VideoEncoderError:
-                    return None
-                data_to_write = bytes(self._probe_buffer)
-                self._probe_buffer.clear()
-            self._start_process(codec)
+            if sps is None and codec_family in _SPS_NAL_TYPES:
+                # A recording can start between keyframes; nothing decodes until one.
+                self._unreported_packets += 1
+                return self._pending_frames.popleft() if self._pending_frames else None
+            self._codec_family = codec_family
+            self._start_process(codec_family)
+        if sps is not None:
+            self._sps = sps
 
         if self._process is None or self._process.stdin is None:
             raise VideoEncoderError("ffmpeg process not started")
 
         try:
-            self._process.stdin.write(data_to_write)
+            self._process.stdin.write(self._format_packet(video_data, codec_family))
             self._process.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
             raise VideoEncoderError(
                 f"ffmpeg decoder process died unexpectedly:\n{stderr_tail}"
             ) from exc
+        if has_slice and self._first_image_packet is None:
+            self._first_image_packet = self._packets_written
+        self._packets_written += 1
 
         if self._pending_frames:
             return self._pending_frames.popleft()
-
-        try:
-            return self._output_queue.get(timeout=0.2)
-        except Empty:
+        if not has_slice:
             return None
+        decoded = self._frame_wait.get(self._output_queue)
+        return None if decoded is None else self._with_skipped_packets(decoded)
 
     def flush(self) -> list[DecompressedFrame]:
         frames: list[DecompressedFrame] = list(self._pending_frames)
@@ -1150,14 +1247,15 @@ class FFmpegVideoDecompressor:
             return frames
 
         if self._process.stdin and not self._process.stdin.closed:
-            self._process.stdin.close()
+            with contextlib.suppress(BrokenPipeError):
+                self._process.stdin.close()
 
         while True:
             try:
-                frame = self._output_queue.get(timeout=5.0)
-                if frame is None:
+                decoded = self._output_queue.get(timeout=5.0)
+                if decoded is None:
                     break
-                frames.append(frame)
+                frames.append(self._with_skipped_packets(decoded))
             except Empty:
                 break
 
@@ -1166,6 +1264,7 @@ class FFmpegVideoDecompressor:
             self._stdout_thread.join(timeout=5)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=5)
+        self._unreported_packets += max(0, self._packets_written - self._packets_answered)
         self._reset_process_state()
         return frames
 
@@ -1176,3 +1275,30 @@ class FFmpegVideoDecompressor:
                 self._process.wait(timeout=2)
         except Exception:  # noqa: BLE001, S110
             pass
+
+
+def _read_jpeg_frames(stream: IO[bytes]) -> Iterator[DecompressedFrame]:
+    """Split concatenated JPEGs; ffmpeg's encoder writes no markers inside the scan."""
+    fd = stream.fileno()
+    buf = bytearray()
+    while chunk := os.read(fd, 1 << 20):
+        scan_pos = max(0, len(buf) - 1)
+        buf.extend(chunk)
+        while (eoi := buf.find(_JPEG_EOI, scan_pos)) != -1:
+            jpeg = bytes(buf[: eoi + 2])
+            del buf[: eoi + 2]
+            scan_pos = 0
+            width, height = parse_jpeg_dimensions(jpeg) or (0, 0)
+            yield DecompressedFrame(data=jpeg, width=width, height=height, is_jpeg=True)
+
+
+def _read_ppm_frames(stream: IO[bytes]) -> Iterator[DecompressedFrame]:
+    """Read ``P6\\n<width> <height>\\n255\\n<rgb24>`` images."""
+    while stream.readline():
+        width, height = map(int, stream.readline().split())
+        stream.readline()
+        size = width * height * 3
+        data = stream.read(size)
+        if len(data) < size:
+            return
+        yield DecompressedFrame(data=data, width=width, height=height, is_jpeg=False)

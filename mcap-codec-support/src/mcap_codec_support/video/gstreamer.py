@@ -10,11 +10,11 @@ through the stock L4T GStreamer ``nv*`` elements — ``nvjpegdec`` (hardware JPE
 decode), ``nvv4l2h264enc`` / ``nvv4l2h265enc`` (hardware H.264/H.265 encode), and
 ``nvvidconv`` (hardware colourspace/scale). This is the Jetson Multimedia API
 surface exposed via GStreamer, distinct from the desktop CUDA NVENC/NVDEC SDK
-that PyAV and ffmpeg's ``h264_nvenc`` / ``mjpeg_cuvid`` use — the latter's JPEG
+that ffmpeg's ``h264_nvenc`` / ``mjpeg_cuvid`` use — the latter's JPEG
 decode (CUVID) hangs on Jetson Thor, whereas ``nvjpegdec`` runs on the separate
 JPEG silicon and works.
 
-The differentiator vs the ffmpeg-cli / PyAV backends: JPEG decode is offloaded to
+The differentiator vs the ffmpeg-cli backend: JPEG decode is offloaded to
 hardware inside the same pipeline as the encode, so the whole camera transcode is
 fixed-function (no CPU JPEG decode, no CUDA compute).
 
@@ -28,13 +28,13 @@ status chatter ("Opening in BLOCKING MODE") straight to stdout.
 they were limited/studio-range and expands the levels (measured affine, per
 channel: decoded ~= 1.16 * libjpeg - 18.5), which crushes shadow detail toward
 black and clips highlights. On bright footage the shift is small; on dark/low-light footage it is
-pronounced. libjpeg (PyAV/Pillow) and ffmpeg's ``mjpeg`` decoder both agree on
-full-range and do not exhibit this, so the Jetson output can look darker than the
-other backends. The nv GStreamer elements expose no range override that fixes it
+pronounced. libjpeg and ffmpeg's ``mjpeg`` decoder both agree on
+full-range and do not exhibit this, so the Jetson output can look darker than
+ffmpeg's. The nv GStreamer elements expose no range override that fixes it
 (the encoder rejects full-range NV12 input, and ``nvjpegdec`` will not renegotiate
 its output colorimetry). AUTO may select this backend when the hardware pipeline
 probe succeeds because throughput is the priority for roscompress; use explicit
-``pyav`` or ``ffmpeg-cli`` when exact shadow fidelity matters more than speed.
+``ffmpeg-cli`` when exact shadow fidelity matters more than speed.
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ from mcap_codec_support.video.ffmpeg import (
     FFmpegVideoEncoder,
     probe_image_dimensions,
 )
+from mcap_codec_support.video.jpeg import validate_jpeg
 from mcap_codec_support.video.schemas import COMPRESSED_SCHEMAS
 
 if TYPE_CHECKING:
@@ -544,15 +545,7 @@ class GStreamerCompressionBackend:
 
     def decode_compressed(self, data: bytes) -> tuple[bytes, int, int]:
         if data.startswith(b"\xff\xd8"):
-            try:
-                from mcap_codec_support.video.pyav import decode_jpeg_frame  # noqa: PLC0415
-            except ImportError as exc:
-                raise VideoEncoderError(
-                    "PyAV is required for safe JPEG decoding with gstreamer. "
-                    "Install with: uv add 'mcap-codec-support[video]'"
-                ) from exc
-            frame = decode_jpeg_frame(data)
-            return data, frame.width, frame.height
+            return data, *validate_jpeg(data)
         width, height = probe_image_dimensions(data, use_ffprobe=False)
         return data, width, height
 
@@ -592,6 +585,7 @@ class GStreamerCompressionBackend:
         input_pix_fmt: str | None = None,
         scale: tuple[int, int] | None = None,
         extra_args: tuple[str, ...] = (),
+        is_low_latency: bool = False,
     ) -> GStreamerVideoEncoder | FFmpegVideoEncoder:
         if extra_args:
             raise VideoEncoderError("extra FFmpeg arguments require the ffmpeg-cli backend")
@@ -606,6 +600,7 @@ class GStreamerCompressionBackend:
                 gop_size=DEFAULT_GOP_SIZE,
                 input_pix_fmt=input_pix_fmt,
                 scale=scale,
+                is_low_latency=is_low_latency,
             )
         return GStreamerVideoEncoder(
             width=width,

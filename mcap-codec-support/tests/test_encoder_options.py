@@ -43,10 +43,10 @@ def test_build_encoder_options_nvenc_honors_preset() -> None:
 def test_ffmpeg_hevc_nvenc_output_args_include_constant_qp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ffmpeg_module, "_frame_sync_args", lambda _: [])
+    monkeypatch.setattr(ffmpeg_module, "frame_sync_args", lambda _: [])
     options, bit_rate = build_encoder_options("hevc_nvenc", 20, 1920, 1080)
 
-    args = ffmpeg_module._build_output_args("ffmpeg", "hevc", "hevc_nvenc", 30, options, bit_rate)
+    args = ffmpeg_module._build_output_args("ffmpeg", "h265", "hevc_nvenc", 30, options, bit_rate)
 
     assert "-b:v" not in args
     assert args[args.index("-rc") : args.index("-rc") + 2] == ["-rc", "constqp"]
@@ -73,6 +73,6 @@ def test_ffmpeg_output_args_put_user_arguments_before_the_output() -> None:
         "-tune",
         "film",
         "-f",
-        "h264",
+        "avi",
         "pipe:1",
     ]

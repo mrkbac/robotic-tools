@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 import pytest
-from mcap_codec_support.video import EncoderMode
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from pymcap_cli.cmd.roscompress_cmd import roscompress
 from pymcap_cli.cmd.rosdecompress_cmd import rosdecompress
@@ -73,7 +72,6 @@ def _get_topic_counts(path: Path) -> dict[str, int]:
 def _roundtrip(
     input_path: Path,
     tmp_path: Path,
-    backend: EncoderMode,
 ) -> tuple[Path, Path]:
     """Compress then decompress, return (compressed_path, decompressed_path)."""
     compressed = tmp_path / "compressed.mcap"
@@ -84,7 +82,6 @@ def _roundtrip(
         output=compressed,
         force=True,
         encoder="libx264",
-        backend=backend,
         pointcloud=False,
     )
     assert rc == 0, f"roscompress failed with exit code {rc}"
@@ -93,7 +90,6 @@ def _roundtrip(
         output=decompressed,
         force=True,
         video_format="raw",
-        backend=backend,
         pointcloud=False,
     )
     assert rc == 0, f"rosdecompress failed with exit code {rc}"
@@ -200,30 +196,23 @@ def mixed_mcap(tmp_path: Path) -> Path:
 class TestRoscompressRoundtrip:
     """Test that roscompress → rosdecompress preserves message count and timing."""
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_compressed_image_roundtrip(
-        self, image_compressed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_compressed_image_roundtrip(self, image_compressed_mcap: Path, tmp_path: Path):
         input_count = _get_message_count(image_compressed_mcap)
-        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path)
 
         assert _get_message_count(compressed) == input_count
         assert _get_message_count(decompressed) == input_count
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_raw_image_roundtrip(self, image_rgb_mcap: Path, tmp_path: Path, backend: EncoderMode):
+    def test_raw_image_roundtrip(self, image_rgb_mcap: Path, tmp_path: Path):
         input_count = _get_message_count(image_rgb_mcap)
-        compressed, decompressed = _roundtrip(image_rgb_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(image_rgb_mcap, tmp_path)
 
         assert _get_message_count(compressed) == input_count
         assert _get_message_count(decompressed) == input_count
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_timestamps_match_input(
-        self, image_compressed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_timestamps_match_input(self, image_compressed_mcap: Path, tmp_path: Path):
         input_times = [m["log_time"] for m in _read_messages(image_compressed_mcap)]
-        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path)
 
         compressed_times = [m["log_time"] for m in _read_messages(compressed)]
         assert compressed_times == input_times
@@ -231,20 +220,14 @@ class TestRoscompressRoundtrip:
         decompressed_times = [m["log_time"] for m in _read_messages(decompressed)]
         assert decompressed_times == input_times
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_timestamps_monotonic(
-        self, image_compressed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
-        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path, backend)
+    def test_timestamps_monotonic(self, image_compressed_mcap: Path, tmp_path: Path):
+        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path)
         _assert_timestamps_monotonic(_read_messages(compressed))
         _assert_timestamps_monotonic(_read_messages(decompressed))
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_topic_preserved(
-        self, image_compressed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_topic_preserved(self, image_compressed_mcap: Path, tmp_path: Path):
         input_topics = {m["topic"] for m in _read_messages(image_compressed_mcap)}
-        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(image_compressed_mcap, tmp_path)
 
         assert {m["topic"] for m in _read_messages(compressed)} == input_topics
         assert {m["topic"] for m in _read_messages(decompressed)} == input_topics
@@ -259,24 +242,18 @@ class TestRoscompressRoundtrip:
 class TestRoscompressMixedInput:
     """Test with multiple image topics + non-image pass-through."""
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_mixed_total_message_count(
-        self, mixed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_mixed_total_message_count(self, mixed_mcap: Path, tmp_path: Path):
         """Total message count must be preserved through roundtrip."""
         input_count = _get_message_count(mixed_mcap)
-        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path)
 
         assert _get_message_count(compressed) == input_count
         assert _get_message_count(decompressed) == input_count
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_mixed_per_topic_message_count(
-        self, mixed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_mixed_per_topic_message_count(self, mixed_mcap: Path, tmp_path: Path):
         """Per-topic message count must be preserved."""
         input_counts = _get_topic_counts(mixed_mcap)
-        compressed, _ = _roundtrip(mixed_mcap, tmp_path, backend)
+        compressed, _ = _roundtrip(mixed_mcap, tmp_path)
         compressed_counts = _get_topic_counts(compressed)
 
         for topic, expected in input_counts.items():
@@ -284,31 +261,24 @@ class TestRoscompressMixedInput:
                 f"Topic {topic}: {compressed_counts.get(topic, 0)} != {expected}"
             )
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_mixed_passthrough_preserved(
-        self, mixed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
+    def test_mixed_passthrough_preserved(self, mixed_mcap: Path, tmp_path: Path):
         """Non-image messages must be passed through unchanged."""
-        compressed, _ = _roundtrip(mixed_mcap, tmp_path, backend)
+        compressed, _ = _roundtrip(mixed_mcap, tmp_path)
         compressed_msgs = _read_messages(compressed)
 
         status_msgs = [m for m in compressed_msgs if m["topic"] == "/status"]
         # 20 frames, string every 5 = 4 messages
         assert len(status_msgs) == 4
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_mixed_timestamps_monotonic(
-        self, mixed_mcap: Path, tmp_path: Path, backend: EncoderMode
-    ):
-        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path, backend)
+    def test_mixed_timestamps_monotonic(self, mixed_mcap: Path, tmp_path: Path):
+        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path)
         _assert_timestamps_monotonic(_read_messages(compressed))
         _assert_timestamps_monotonic(_read_messages(decompressed))
 
-    @pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
-    def test_mixed_all_topics_present(self, mixed_mcap: Path, tmp_path: Path, backend: EncoderMode):
+    def test_mixed_all_topics_present(self, mixed_mcap: Path, tmp_path: Path):
         """All topics from input must appear in output."""
         input_topics = {m["topic"] for m in _read_messages(mixed_mcap)}
-        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path, backend)
+        compressed, decompressed = _roundtrip(mixed_mcap, tmp_path)
 
         assert {m["topic"] for m in _read_messages(compressed)} == input_topics
         assert {m["topic"] for m in _read_messages(decompressed)} == input_topics
@@ -328,7 +298,6 @@ class TestRoscompressChunkCompression:
             output=out,
             force=True,
             encoder="libx264",
-            backend=EncoderMode.FFMPEG_CLI,
             pointcloud=False,
         )
         assert rc == 0

@@ -8,6 +8,7 @@ composition with topic-drop, and that the emitted H.264 decodes back.
 from __future__ import annotations
 
 import io
+import subprocess
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from pymcap_cli.core.mcap_processor import (
     OverwriteCollisionPolicy,
 )
 from pymcap_cli.core.message_filter import TopicSelection
+from pymcap_cli.core.processors.decompress import VideoDecompressProcessor
 from pymcap_cli.core.processors.video_compress import (
     VideoCompressProcessor,
     VideoEncoderSession,
@@ -39,6 +41,7 @@ from small_mcap import McapWriter, get_summary, read_message, read_message_decod
 
 from tests.fixtures.image_mcap_generator import (
     SENSOR_MSGS_COMPRESSED_IMAGE_SCHEMA,
+    create_jpeg_frame,
     write_camera_mcap,
 )
 
@@ -52,6 +55,18 @@ _VIDEO_SCHEMA = "foxglove_msgs/msg/CompressedVideo"
 
 def _write_cameras(path: Path, topics: list[str], n: int) -> None:
     write_camera_mcap(path, topics, n, width=_W, height=_H)
+
+
+def _count_h264_frames(packets: list[bytes]) -> int:
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None
+    result = subprocess.run(
+        [ffmpeg, "-v", "error", "-xerror", "-f", "h264", "-i", "-", "-f", "framecrc", "-"],
+        input=b"".join(packets),
+        capture_output=True,
+        check=True,
+    )
+    return sum(not line.startswith(b"#") for line in result.stdout.splitlines())
 
 
 def _pillow_frame(
@@ -245,12 +260,8 @@ def test_video_processor_rejects_non_positive_decode_workers() -> None:
 def test_video_processor_output_is_a_valid_bitstream(tmp_path: Path):
     """The emitted H.264 packets decode cleanly back to the original frame count.
 
-    Decodes the raw bitstream directly with PyAV's h264 decoder — the true
-    correctness check for the encoder output, independent of the higher-level
-    decompressor's (separately buggy) MJPEG re-encode path.
+    Decodes the raw bitstream directly, independent of our own decompressor.
     """
-    av = pytest.importorskip("av")
-
     src, out = tmp_path / "in.mcap", tmp_path / "out.mcap"
     _write_cameras(src, ["/cam/front"], n=10)
 
@@ -264,14 +275,7 @@ def test_video_processor_output_is_a_valid_bitstream(tmp_path: Path):
         ]
     assert len(packets) == 10
 
-    ctx = av.CodecContext.create("h264", "r")
-    decoded = 0
-    for data in packets:
-        for _frame in ctx.decode(av.Packet(data)):
-            decoded += 1
-    for _frame in ctx.decode(None):  # flush
-        decoded += 1
-    assert decoded == 10
+    assert _count_h264_frames(packets) == 10
 
 
 @pytest.mark.skipif(
@@ -541,17 +545,15 @@ def test_video_processor_corrupt_frames_preserve_buffered_frame_metadata(
     ]
 
 
-@pytest.mark.parametrize("backend", [EncoderMode.PYAV, EncoderMode.FFMPEG_CLI])
+@pytest.mark.skipif(
+    find_ffmpeg() is None or not check_encoder_cli("libx264"),
+    reason="ffmpeg/libx264 not available",
+)
 @pytest.mark.parametrize("damage", ["entropy", "quantization"])
 def test_video_processor_corrupt_jpeg_between_healthy_images_is_audited_and_dropped(
-    tmp_path: Path, backend: EncoderMode, damage: str
+    tmp_path: Path, damage: str
 ) -> None:
-    av = pytest.importorskip("av")
     image_module = pytest.importorskip("PIL.Image")
-    if backend is EncoderMode.FFMPEG_CLI and (
-        find_ffmpeg() is None or not check_encoder_cli("libx264")
-    ):
-        pytest.skip("ffmpeg/libx264 not available")
     images = [_pillow_frame(image_module, _W, _H, index, "JPEG") for index in range(3)]
     if damage == "entropy":
         scan = images[1].index(b"\xff\xda")
@@ -563,7 +565,7 @@ def test_video_processor_corrupt_jpeg_between_healthy_images_is_audited_and_drop
         images[1] = images[1][:table] + images[1][end:]
     src, out = tmp_path / "in.mcap", tmp_path / "out.mcap"
     _write_timestamped_camera(src, n=3, images=images)
-    processor = VideoCompressProcessor(encoder="libx264", backend=backend)
+    processor = VideoCompressProcessor(encoder="libx264")
 
     _run(src, out, extra_processors=[processor])
 
@@ -578,12 +580,8 @@ def test_video_processor_corrupt_jpeg_between_healthy_images_is_audited_and_drop
     assert processor.dropped_frames[0].sha256 == sha256(images[1]).hexdigest()
     assert processor.dropped_frames[0].log_time == 1_000_100
     assert processor.dropped_frames[0].reason
-    decoder = av.CodecContext.create("h264", "r")
-    decoded_frames = sum(
-        len(decoder.decode(av.Packet(bytes(message.decoded_message.data)))) for message in messages
-    )
-    decoded_frames += len(decoder.decode(None))
-    assert decoded_frames == 2
+    packets = [bytes(message.decoded_message.data) for message in messages]
+    assert _count_h264_frames(packets) == 2
 
 
 class _LostFlushEncoder(_BufferedImageEncoder):
@@ -762,3 +760,54 @@ def test_video_session_reports_terminal_failure_once(monkeypatch):
     assert len(calls) == 2
     assert len(errors) == 1
     assert "ffmpeg not found" in str(errors[0])
+
+
+@pytest.mark.skipif(
+    find_ffmpeg() is None or not check_encoder_cli("libx264"),
+    reason="ffmpeg/libx264 not available",
+)
+def test_video_decompress_processor_keeps_timestamps_around_undecodable_packets(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    src, video, damaged, out = (
+        tmp_path / name for name in ("in.mcap", "video.mcap", "damaged.mcap", "out.mcap")
+    )
+    images = [create_jpeg_frame(_W, _H, index) for index in range(70)]
+    _write_timestamped_camera(src, n=70, images=images)
+    _run(src, video, extra_processors=[VideoCompressProcessor(encoder="libx264")])
+    # Keyframes are packets 0, 30 and 60: start late and damage packet 40.
+    with video.open("rb") as stream, damaged.open("wb") as target:
+        writer = McapWriter(target, encoder_factory=ROS2EncoderFactory())
+        writer.start(profile="ros2")
+        for index, item in enumerate(
+            read_message_decoded(stream, decoder_factories=[DecoderFactory()])
+        ):
+            assert item.schema is not None
+            if index == 0:
+                writer.add_schema(1, item.schema.name, item.schema.encoding, item.schema.data)
+                writer.add_channel(1, item.channel.topic, "cdr", 1)
+                continue
+            data = bytes(item.decoded_message.data)
+            writer.add_message_encode(
+                1,
+                item.message.log_time,
+                {
+                    "timestamp": {"sec": index, "nanosec": 0},
+                    "frame_id": "CAM_FRONT",
+                    "data": data[:6] if index == 40 else data,
+                    "format": "h264",
+                },
+                item.message.publish_time,
+            )
+        writer.finish()
+
+    _run(damaged, out, extra_processors=[VideoDecompressProcessor()])
+
+    with out.open("rb") as stream:
+        images = list(read_message_decoded(stream, decoder_factories=[DecoderFactory()]))
+    expected = [index for index in range(30, 70) if index != 40]
+    assert [image.decoded_message.header.stamp.sec for image in images] == expected
+    assert [image.message.log_time for image in images] == [
+        1_000_000 + index * 100 for index in expected
+    ]
+    assert "30 video packet(s) of" in caplog.text

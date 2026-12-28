@@ -38,7 +38,7 @@ binary and web stacks remain optional:
 | `webtransport` | WebTransport (`https://`) clients, and `bridge proxy` serving over WebTransport | Native QUIC wheels for a few platforms only |
 | `bridge-codecs` | JIT video and point-cloud bridge presets | Composes `bridge`, `video`, and `pointcloud` |
 | `bridge-proxy` | Live video and point-cloud transforming proxy | Reuses `bridge-codecs` |
-| `video` | Video export, compression, and decompression | PyAV and Pillow binary wheels |
+| `video` | Video export, compression, and decompression | Pillow and libjpeg-turbo wheels; downloads ffmpeg if none is installed |
 | `pointcloud` | PCD export and CloudINI processing | Native CloudINI codec |
 | `draco` | Draco point-cloud processing | DracoPy and NumPy binary wheels |
 | `image` | Image export | Pillow is only needed by image workflows |
@@ -853,7 +853,7 @@ pymcap-cli topic-chunks data.mcap
 ### `video` — Video Generation
 
 Generate one MP4 per image topic using hardware-accelerated encoding. Requires
-the `video` extra.
+the `video` extra. Frames keep the timing of the recorded messages.
 
 ```bash
 # Basic video generation
@@ -984,10 +984,9 @@ The source is retained by default. Pass `delete_source=True` to apply the CLI's
 existing output validation and source-deletion policy; failed validation preserves
 both source and output. Batch processing remains a CLI policy.
 
-The FFmpeg backend sends validated JPEG pixels as raw video instead of joining
-JPEG byte streams. This requires the `video` extra's PyAV decoder and increases
-pipe traffic; benchmark throughput on the target hardware. GStreamer validates
-each JPEG before handing its original bytes to the hardware decoder.
+Both backends check each JPEG before handing its original bytes to the FFmpeg or
+hardware decoder. FFmpeg receives them one by one with their sizes, so a damaged
+image cannot affect the next.
 
 Only malformed JPEGs are intentionally discarded. Decoder infrastructure errors,
 unexplained missing or extra encoded frames, and failed encoder flushes fail the
@@ -1014,6 +1013,10 @@ pymcap-cli rosdecompress input.mcap output.mcap --no-pointcloud
 # Delete the local source only after validating the completed output
 pymcap-cli rosdecompress input.mcap output.mcap --delete-source
 ```
+
+FFmpeg decodes the video. Packets that cannot be decoded, because they are damaged
+or come before the first keyframe, give no image; a warning reports how many, and
+the other images keep their own timestamps.
 
 ### `export-images` — Image Files
 

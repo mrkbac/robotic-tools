@@ -846,6 +846,9 @@ class _CompressedVideoMessage(Protocol):
 
 class _DecodedFrame(Protocol):
     @property
+    def skipped_packets(self) -> int: ...
+
+    @property
     def is_jpeg(self) -> bool: ...
 
     @property
@@ -939,6 +942,7 @@ class _VideoCompressTransform:
                     height=height,
                     scale_factor=self._scale_factor,
                 ),
+                is_low_latency=True,
             )
             self._session = session
         outcome = session.encode_with_fallback(frame, width, height)
@@ -1029,21 +1033,26 @@ class _VideoDecompressTransform:
         frame = self._decompressor.decompress(bytes(decoded.data), decoded.format)
         if frame is None:
             return ()
-        return (self._output_for(self._pending.popleft(), frame),)
+        return (self._output_for(frame),)
 
     def finish(self) -> tuple[PlaybackOutput, ...]:
-        outputs = [
-            self._output_for(self._pending.popleft(), frame)
-            for frame in self._decompressor.flush()
-            if self._pending
-        ]
+        outputs = tuple(
+            self._output_for(frame) for frame in self._decompressor.flush() if self._pending
+        )
         if self._pending:
-            raise PlaybackError(
-                f"Video decoder did not flush every frame for {self._source.topic!r}"
+            logger.warning(
+                "%d video packet(s) of %s could not be decoded, because they are damaged or "
+                "come before the first keyframe",
+                len(self._pending),
+                self._source.topic,
             )
-        return tuple(outputs)
+            self._pending.clear()
+        return outputs
 
-    def _output_for(self, meta: _VideoMeta, frame: _DecodedFrame) -> PlaybackOutput:
+    def _output_for(self, frame: _DecodedFrame) -> PlaybackOutput:
+        for _ in range(min(frame.skipped_packets, len(self._pending) - 1)):
+            self._pending.popleft()
+        meta = self._pending.popleft()
         header = {
             "stamp": {"sec": meta.stamp_sec, "nanosec": meta.stamp_nanosec},
             "frame_id": meta.frame_id,

@@ -11,18 +11,8 @@ is intentionally not supported — it requires a shared cross-topic writer
 that the per-topic :class:`Exporter` protocol does not model. Re-add when
 the protocol grows a cross-topic shape.
 
-Two encoder paths, selected by ``mode`` (:class:`EncoderMode`):
-
-* ``PYAV`` — in-process via PyAV bindings to libav/ffmpeg. Default.
-* ``FFMPEG_CLI`` — spawns ``ffmpeg`` as a subprocess and pipes raw RGB
-  frames to it. Useful when PyAV's encoder open fails (e.g. videotoolbox
-  on small streams) or when you want the system's newer ffmpeg build.
-* ``AUTO`` — try PyAV; on first-frame open failure, fall back transparently
-  to ``FFMPEG_CLI``.
-
-The underlying ffmpeg encoder name (``libx264`` / ``h264_videotoolbox`` /
-``h264_nvenc`` / …) is still chosen by ``--encoder`` (:class:`EncoderBackend`)
-and applies to both modes.
+Frames are encoded by an ``ffmpeg`` subprocess. ``--encoder``
+(:class:`EncoderBackend`) selects between its software and hardware encoders.
 """
 
 from __future__ import annotations
@@ -33,7 +23,6 @@ from typing import TYPE_CHECKING, ClassVar
 from mcap_codec_support.video import (
     IMAGE_SCHEMAS,
     EncoderBackend,
-    EncoderMode,
     VideoCodec,
     VideoEncoderError,
 )
@@ -45,10 +34,7 @@ from pymcap_cli.exporters._common import (
     schema_name_in,
 )
 from pymcap_cli.exporters.base import Exporter
-from pymcap_cli.exporters.video_file_writer import (
-    VideoFileWriterSession,
-    create_video_file_writer,
-)
+from pymcap_cli.exporters.video_file_writer import VideoFileWriterSession
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,7 +54,7 @@ _CANONICAL_IMAGE_SCHEMAS = frozenset(normalize_schema_name(s) for s in IMAGE_SCH
 
 
 class _VideoTopicWriter:
-    """Encodes one image topic to one MP4 file via the chosen strategy."""
+    """Encodes one image topic to one MP4 file."""
 
     def __init__(
         self,
@@ -77,20 +63,13 @@ class _VideoTopicWriter:
         codec: VideoCodec,
         encoder_backend: EncoderBackend,
         quality: int,
-        mode: EncoderMode,
     ) -> None:
         self.path = path
-        self._codec = codec
-        self._encoder_backend = encoder_backend
-        self._quality = quality
-        self._mode = mode
-        self._writer: VideoFileWriterSession = create_video_file_writer(
+        self._writer = VideoFileWriterSession(
             path,
             codec=codec,
             encoder_backend=encoder_backend,
             quality=quality,
-            mode=mode,
-            on_fallback=logger.warning,
         )
         self._closed = False
 
@@ -130,12 +109,10 @@ class VideoExporter(Exporter):
         codec: VideoCodec,
         encoder_backend: EncoderBackend,
         quality: int,
-        mode: EncoderMode = EncoderMode.AUTO,
     ) -> None:
         self._codec = codec
         self._encoder_backend = encoder_backend
         self._quality = quality
-        self._mode = mode
 
     def accepts(self, channel: Channel, schema: Schema | None) -> bool:  # noqa: ARG002
         return schema_name_in(schema, _CANONICAL_IMAGE_SCHEMAS)
@@ -147,5 +124,4 @@ class VideoExporter(Exporter):
             codec=self._codec,
             encoder_backend=self._encoder_backend,
             quality=self._quality,
-            mode=self._mode,
         )

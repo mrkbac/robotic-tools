@@ -133,7 +133,7 @@ def _load_optional_app(
 # Modules that go missing together when a given extra is absent. Used by the
 # optional-command loader to suppress ImportError for the *expected* shape of
 # "extra not installed."
-_VIDEO_MODULES: tuple[str, ...] = ("av", "mcap_codec_support")
+_VIDEO_MODULES: tuple[str, ...] = ("mcap_codec_support",)
 _POINTCLOUD_MODULES: tuple[str, ...] = (
     "mcap_codec_support",
     "pureini",

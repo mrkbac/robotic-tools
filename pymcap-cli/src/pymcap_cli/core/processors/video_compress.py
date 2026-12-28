@@ -65,8 +65,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from mcap_codec_support._protocols import (
-        AnyVideoBackend,
         DecodableImageMessage,
+        VideoCompressionBackend,
         VideoEncoderProtocol,
     )
     from small_mcap import Channel
@@ -155,7 +155,7 @@ class _TopicState:
 class ResolvedVideoCompressionBackend:
     """Backend plus encoder name selected with roscompress semantics."""
 
-    backend: AnyVideoBackend
+    backend: VideoCompressionBackend
     encoder_name: str
 
 
@@ -182,7 +182,6 @@ def resolve_video_compression_backend(
     """Resolve the video backend and encoder exactly like roscompress."""
     if encoder is not None and backend is EncoderMode.AUTO:
         for candidate_mode in (
-            EncoderMode.PYAV,
             EncoderMode.FFMPEG_CLI,
             EncoderMode.GSTREAMER,
         ):
@@ -287,13 +286,14 @@ class VideoEncoderSession:
     def __init__(
         self,
         *,
-        backend: AnyVideoBackend,
+        backend: VideoCompressionBackend,
         encoder_name: str,
         codec: str,
         quality: int,
         topic: str,
         scale: int | None = None,
         ffmpeg_args: tuple[str, ...] = (),
+        is_low_latency: bool = False,
     ) -> None:
         self._backend = backend
         self._encoder_name = encoder_name
@@ -302,17 +302,18 @@ class VideoEncoderSession:
         self._topic = topic
         self._scale = scale
         self._ffmpeg_args = ffmpeg_args
-        self._encoder: VideoEncoderProtocol[Any] | None = None
+        self._is_low_latency = is_low_latency
+        self._encoder: VideoEncoderProtocol | None = None
         self._settings: VideoEncoderSettings | None = None
         self._is_aborting = Event()
         self._has_failed = False
 
     @property
-    def backend(self) -> AnyVideoBackend:
+    def backend(self) -> VideoCompressionBackend:
         return self._backend
 
     @property
-    def encoder(self) -> VideoEncoderProtocol[Any] | None:
+    def encoder(self) -> VideoEncoderProtocol | None:
         return self._encoder
 
     @property
@@ -336,7 +337,7 @@ class VideoEncoderSession:
         """Decode an image message to ``(frame, width, height)``."""
         return self._backend.decode_image(message, schema_name)
 
-    def ensure_encoder(self, width: int, height: int) -> VideoEncoderProtocol[Any]:
+    def ensure_encoder(self, width: int, height: int) -> VideoEncoderProtocol:
         """Return an encoder sized for ``width``x``height``, (re)creating on change."""
         settings = resolve_video_encoder_settings(
             backend=self._backend,
@@ -362,6 +363,7 @@ class VideoEncoderSession:
             input_pix_fmt=settings.pix_fmt,
             scale=settings.scale_dims,
             extra_args=self._ffmpeg_args,
+            is_low_latency=self._is_low_latency,
         )
         logger.info(
             "%s %s: %dx%d using %s",
@@ -401,6 +403,7 @@ class VideoEncoderSession:
             input_pix_fmt=settings.pix_fmt,
             scale=settings.scale_dims,
             extra_args=self._ffmpeg_args,
+            is_low_latency=self._is_low_latency,
         )
         self._settings = settings
         logger.warning("Encoder failed for %s, falling back to %s", self._topic, software)

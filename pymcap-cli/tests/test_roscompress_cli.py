@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import inspect
 import shutil
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from mcap_codec_support.video.common import VideoEncoderError
+from mcap_codec_support.video.ffmpeg import FFmpegVideoEncoder
 from pymcap_cli.cli import app
 from pymcap_cli.cmd import roscompress_cmd
 from pymcap_cli.cmd.roscompress_cmd import roscompress
@@ -18,7 +19,6 @@ from tests.fixtures.mcap_generator import create_multi_topic_mcap
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from av import Packet, VideoFrame
     from pymcap_cli.core.batch import JsonValue
 
 
@@ -35,37 +35,23 @@ def test_roscompress_defaults_to_auto_backend() -> None:
     assert backend.default == "auto"
 
 
-def test_roscompress_cli_pyav_flush_error_preserves_source_and_removes_output(
+def test_roscompress_cli_flush_error_preserves_source_and_removes_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A delayed encoder flush failure fails the CLI and preserves the original source."""
-    av = pytest.importorskip("av")
-    from mcap_codec_support.video.pyav import VideoEncoder  # noqa: PLC0415 - optional video extra
-
     source, output = tmp_path / "source.mcap", tmp_path / "output.mcap"
     write_camera_mcap(source, ["/CAM_FRONT/image"], 3, width=64, height=48)
     original = source.read_bytes()
-    require_context = VideoEncoder._require_context
-    packets_emitted = 0
-    flush_attempted = False
+    flush_packets = FFmpegVideoEncoder.flush_packets
+    was_flushed = False
 
-    def context_with_failed_flush(encoder: VideoEncoder) -> SimpleNamespace:
-        """Keep normal frame encoding while injecting a failure at final flush."""
-        context = require_context(encoder)
+    def fail_after_flush(encoder: FFmpegVideoEncoder) -> list[bytes]:
+        nonlocal was_flushed
+        flush_packets(encoder)
+        was_flushed = True
+        raise VideoEncoderError("injected flush failure")
 
-        def encode(frame: VideoFrame | None) -> list[Packet]:
-            """Encode input frames normally and fail when asked to flush delayed packets."""
-            nonlocal packets_emitted, flush_attempted
-            if frame is None:
-                flush_attempted = True
-                raise av.error.InvalidDataError(1, "injected flush failure")
-            packets = context.encode(frame)
-            packets_emitted += len(packets)
-            return packets
-
-        return SimpleNamespace(pix_fmt=context.pix_fmt, encode=encode)
-
-    monkeypatch.setattr(VideoEncoder, "_require_context", context_with_failed_flush)
+    monkeypatch.setattr(FFmpegVideoEncoder, "flush_packets", fail_after_flush)
     with pytest.raises(SystemExit) as error:
         app(
             [
@@ -75,19 +61,38 @@ def test_roscompress_cli_pyav_flush_error_preserves_source_and_removes_output(
                 str(output),
                 "--force",
                 "--no-pointcloud",
-                "--backend",
-                "pyav",
                 "--encoder",
                 "libx264",
                 "--delete-source",
             ]
         )
 
-    assert flush_attempted
-    assert packets_emitted == 3
+    assert was_flushed
     assert error.value.code == 1
     assert source.read_bytes() == original
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "option"),
+    [
+        ("roscompress", "--backend"),
+        ("rosdecompress", "--backend"),
+        ("process", "--video-backend"),
+        ("video", "--mode"),
+    ],
+)
+def test_removed_pyav_backend_error_names_the_alternatives(
+    command: str, option: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        app([command, "input.mcap", "-o", "output", option, "pyav"])
+
+    assert error.value.code != 0
+    printed = capsys.readouterr()
+    message = printed.out + printed.err
+    assert "pyav" in message
+    assert "ffmpeg-cli" in message
 
 
 def test_roscompress_propagates_worker_configuration(

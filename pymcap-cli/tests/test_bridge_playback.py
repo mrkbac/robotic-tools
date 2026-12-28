@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 import small_mcap.mcap_file as mcap_file_module
 from mcap_codec_support.pointcloud import POINTCLOUD2
+from mcap_codec_support.video.ffmpeg import FFmpegVideoDecompressor
 from mcap_ros2_support_fast.decoder import DecoderFactory
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from pymcap_cli.cmd.bridge import _playback, _playback_transforms
@@ -1185,13 +1186,11 @@ def test_jit_transform_skips_inactive_channels_before_decoding(
 def test_jit_video_compress_then_decompress_preserves_every_frame(
     image_small_mcap: Path,
 ) -> None:
-    pytest.importorskip("av")
     prepared = prepare_playback([str(image_small_mcap)], MessageFilterOptions.from_args())
     compress_plan = create_playback_transform_plan(
         RoscompressConfig(
             image_format="video",
             encoder="libx264",
-            backend="pyav",
             pointcloud=False,
         ),
         prepared.channels,
@@ -1212,7 +1211,7 @@ def test_jit_video_compress_then_decompress_preserves_every_frame(
     assert compressed_sink.messages
     assert compressed_sink.channels[0].schema_name == "foxglove_msgs/msg/CompressedVideo"
     decompress_plan = create_playback_transform_plan(
-        RosdecompressConfig(backend="pyav", pointcloud=False),
+        RosdecompressConfig(pointcloud=False),
         compressed_sink.channels,
     )
     assert decompress_plan is not None
@@ -1236,16 +1235,63 @@ def test_jit_video_compress_then_decompress_preserves_every_frame(
     assert decompress_plan.channels[0].schema_name == "sensor_msgs/msg/CompressedImage"
 
 
+def test_jit_video_decompress_starts_between_keyframes(
+    image_small_mcap: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    prepared = prepare_playback([str(image_small_mcap)], MessageFilterOptions.from_args())
+    compress_plan = create_playback_transform_plan(
+        RoscompressConfig(image_format="video", encoder="libx264", pointcloud=False),
+        prepared.channels,
+    )
+    assert compress_plan is not None
+    with open_playback_messages(prepared) as messages:
+        inputs = [(message.log_time, bytes(message.data)) for _, _, message in messages]
+
+    async def run() -> tuple[list[PlaybackOutput], list[PlaybackOutput]]:
+        compress_session = compress_plan.create_session()
+        packets: list[PlaybackOutput] = []
+        for _ in range(2):
+            for timestamp_ns, payload in inputs[:3]:
+                packets.extend(
+                    await compress_session.transform(prepared.channels[0], timestamp_ns, payload)
+                )
+            packets.extend(await compress_session.restart() or ())
+        await compress_session.close()
+
+        decompress_plan = create_playback_transform_plan(
+            RosdecompressConfig(pointcloud=False), compress_plan.channels
+        )
+        assert decompress_plan is not None
+        session = decompress_plan.create_session()
+        images: list[PlaybackOutput] = []
+        for index, packet in enumerate(packets[1:]):
+            images.extend(await session.transform(packet.channel, index, packet.payload))
+        images.extend(await session.finish())
+        await session.close()
+
+        only_deltas = decompress_plan.create_session()
+        for index, packet in enumerate(packets[1:3]):
+            await only_deltas.transform(packet.channel, index, packet.payload)
+        assert await only_deltas.finish() == ()
+        await only_deltas.close()
+        return packets, images
+
+    packets, images = asyncio.run(run())
+
+    assert len(packets) == 6
+    # Packets 0 and 1 precede the keyframe, so the first image belongs to packet 2.
+    assert [image.timestamp_ns for image in images] == [2, 3, 4]
+    assert "2 video packet(s)" in caplog.text
+
+
 def test_adaptive_video_encoder_restart_produces_decodable_segment(
     image_small_mcap: Path,
 ) -> None:
-    pytest.importorskip("av")
     prepared = prepare_playback([str(image_small_mcap)], MessageFilterOptions.from_args())
     compress_plan = create_playback_transform_plan(
         RoscompressConfig(
             image_format="video",
             encoder="libx264",
-            backend="pyav",
             pointcloud=False,
             adaptive_quality=True,
         ),
@@ -1261,18 +1307,9 @@ def test_adaptive_video_encoder_restart_produces_decodable_segment(
         channel = prepared.channels[0]
         try:
             await session.transform(channel, *inputs[0])
-            for now, is_congested in (
-                (0.0, False),
-                (0.5, True),
-                (1.0, True),
-                (1.5, False),
-                (2.0, True),
-            ):
-                await session.observe_congestion(
-                    channel,
-                    is_congested=is_congested,
-                    now=now,
-                )
+            # Only a resolution step restarts the encoder; frame rate steps come first.
+            for now in (0.0, 2.0, 5.0, 8.0, 11.0, 14.0):
+                await session.observe_congestion(channel, is_congested=True, now=now)
             outputs = []
             for timestamp_ns, payload in inputs[1:]:
                 outputs.extend(await session.transform(channel, timestamp_ns, payload))
@@ -1284,7 +1321,7 @@ def test_adaptive_video_encoder_restart_produces_decodable_segment(
     restarted_segment = asyncio.run(compress_after_restart())
     assert restarted_segment
     decompress_plan = create_playback_transform_plan(
-        RosdecompressConfig(backend="pyav", pointcloud=False),
+        RosdecompressConfig(pointcloud=False),
         compress_plan.channels,
     )
     assert decompress_plan is not None
@@ -1313,13 +1350,11 @@ def test_adaptive_video_encoder_restart_produces_decodable_segment(
 def test_adaptive_video_resolution_switch_is_decodable_in_one_stream(
     image_small_mcap: Path,
 ) -> None:
-    av = pytest.importorskip("av")
     prepared = prepare_playback([str(image_small_mcap)], MessageFilterOptions.from_args())
     compress_plan = create_playback_transform_plan(
         RoscompressConfig(
             image_format="video",
             encoder="libx264",
-            backend="pyav",
             pointcloud=False,
             adaptive_quality=True,
         ),
@@ -1360,13 +1395,15 @@ def test_adaptive_video_resolution_switch_is_decodable_in_one_stream(
     )
     decode_cdr = DecoderFactory().decoder_for(output_channel.message_encoding, schema)
     assert decode_cdr is not None
-    decoder = av.CodecContext.create("h264", "r")
-    decoded_sizes = {
-        (frame.width, frame.height)
+    decoder = FFmpegVideoDecompressor("raw")
+    decoded = [
+        decoder.decompress(bytes(decode_cdr(output.payload).data), "h264")
         for output in scaled_segment
-        for frame in decoder.decode(av.Packet(bytes(decode_cdr(output.payload).data)))
-    }
-    assert decoded_sizes == {(160, 120), (120, 90)}
+    ]
+    decoded.extend(decoder.flush())
+    decoded_sizes = [(frame.width, frame.height) for frame in decoded if frame is not None]
+    assert len(decoded_sizes) == len(scaled_segment)
+    assert set(decoded_sizes) == {(160, 120), (120, 90)}
 
 
 def test_video_session_restart_starts_a_self_contained_segment(
@@ -1376,13 +1413,11 @@ def test_video_session_restart_starts_a_self_contained_segment(
     # must then open a fresh GOP whose first packet is a keyframe, so the
     # post-restart frames decode on their own without the pre-restart stream.
     # Otherwise Foxglove shows a red cross after every loop.
-    pytest.importorskip("av")
     prepared = prepare_playback([str(image_small_mcap)], MessageFilterOptions.from_args())
     compress_plan = create_playback_transform_plan(
         RoscompressConfig(
             image_format="video",
             encoder="libx264",
-            backend="pyav",
             pointcloud=False,
         ),
         prepared.channels,
@@ -1412,7 +1447,7 @@ def test_video_session_restart_starts_a_self_contained_segment(
     assert second_pass
 
     decompress_plan = create_playback_transform_plan(
-        RosdecompressConfig(backend="pyav", pointcloud=False),
+        RosdecompressConfig(pointcloud=False),
         compress_plan.channels,
     )
     assert decompress_plan is not None

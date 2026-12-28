@@ -1,5 +1,6 @@
 """Hermetic tests for the optional Jetson GStreamer backend."""
 
+from io import BytesIO
 from queue import Queue
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import mcap_codec_support.video.gstreamer as gst
 import portable_ffmpeg
 import pytest
 from mcap_codec_support.video.common import VideoEncoderError
+from PIL import Image
 
 
 class _Thread:
@@ -557,7 +559,9 @@ def test_gstreamer_decode_and_hardware_encode_do_not_need_ffmpeg(monkeypatch):
     encoder = SimpleNamespace()
     monkeypatch.setattr(gst, "GStreamerVideoEncoder", lambda **_kwargs: encoder)
     backend = gst.GStreamerCompressionBackend()
-    assert backend.decode_compressed(gst.GSTREAMER_PROBE_JPEG)[1:] == (256, 256)
+    jpeg = BytesIO()
+    Image.new("RGB", (256, 192)).save(jpeg, format="JPEG")
+    assert backend.decode_compressed(jpeg.getvalue())[1:] == (256, 192)
     assert backend.create_encoder(256, 256, "nvv4l2h264enc", 28) is encoder
     with pytest.raises(VideoEncoderError, match="image dimensions"):
         backend.decode_compressed(b"invalid")

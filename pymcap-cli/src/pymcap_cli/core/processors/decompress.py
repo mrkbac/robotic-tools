@@ -13,6 +13,7 @@ re-encode the recovered ROS message on a new channel/schema.
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from mcap_codec_support._protocols import VideoDecompressorProtocol
+    from mcap_codec_support.video.common import DecompressedFrame
+
+logger = logging.getLogger(__name__)
 
 _POINTCLOUD2_SCHEMA = "sensor_msgs/msg/PointCloud2"
 _IMAGE_SCHEMA = "sensor_msgs/msg/Image"
@@ -164,8 +168,17 @@ class _PendingVideo:
 @dataclass(slots=True)
 class _VideoChannelState:
     decompressor: VideoDecompressorProtocol
+    topic: str
     out_channel_id: int
     pending: deque[_PendingVideo]
+    skipped_packets: int = 0
+
+    def take_pending(self, frame: DecompressedFrame) -> _PendingVideo:
+        """Return the packet *frame* came from, dropping those that gave no image."""
+        for _ in range(min(frame.skipped_packets, len(self.pending) - 1)):
+            self.pending.popleft()
+            self.skipped_packets += 1
+        return self.pending.popleft()
 
 
 class VideoDecompressProcessor(InputProcessor, _OutputChannelMixin):
@@ -226,6 +239,7 @@ class VideoDecompressProcessor(InputProcessor, _OutputChannelMixin):
                     jpeg_quality=self._jpeg_quality,
                     mode=self._backend,
                 ),
+                topic=channel.topic,
                 out_channel_id=self._output_channel_id(context, channel),
                 pending=deque(),
             )
@@ -249,7 +263,7 @@ class VideoDecompressProcessor(InputProcessor, _OutputChannelMixin):
         )
         frame = state.decompressor.decompress(bytes(decoded.data), decoded.format)
         if frame is not None and state.pending:
-            yield self._emit(state, state.pending.popleft(), frame)
+            yield self._emit(state, state.take_pending(frame), frame)
 
     @override
     def finalize(self) -> Iterable[MessageWithContext]:
@@ -257,7 +271,15 @@ class VideoDecompressProcessor(InputProcessor, _OutputChannelMixin):
             for frame in state.decompressor.flush():
                 if not state.pending:
                     break
-                yield self._emit(state, state.pending.popleft(), frame)
+                yield self._emit(state, state.take_pending(frame), frame)
+            missing = state.skipped_packets + len(state.pending)
+            if missing:
+                logger.warning(
+                    "%d video packet(s) of %s could not be decoded, because they are damaged or "
+                    "come before the first keyframe",
+                    missing,
+                    state.topic,
+                )
 
     def _emit(
         self, state: _VideoChannelState, meta: _PendingVideo, frame: Any

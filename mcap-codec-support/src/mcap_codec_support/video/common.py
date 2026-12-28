@@ -1,4 +1,4 @@
-"""Shared encoder types, config, and option builders — no PyAV dependency."""
+"""Shared encoder types, config, and option builders."""
 
 from __future__ import annotations
 
@@ -51,7 +51,6 @@ class EncoderMode(str, Enum):
     """Which video encoder backend to use."""
 
     AUTO = "auto"
-    PYAV = "pyav"
     FFMPEG_CLI = "ffmpeg-cli"
     GSTREAMER = "gstreamer"
 
@@ -74,6 +73,8 @@ class DecompressedFrame:
     width: int
     height: int
     is_jpeg: bool
+    skipped_packets: int = 0
+    """Packets since the previous frame that produced no image, e.g. damaged ones."""
 
 
 DEFAULT_FPS: float = 30.0
@@ -233,7 +234,6 @@ def build_encoder_options(
         return {
             "crf": str(quality),
             "preset": preset or "superfast",
-            "tune": "zerolatency",
         }, None
     if codec_name == "libx265":
         return {
@@ -268,18 +268,6 @@ def build_encoder_options(
     if codec_name == "libsvtav1":
         return {"preset": preset or "8", "crf": str(quality)}, None
     return {}, None
-
-
-def get_encoder_options(codec: VideoCodec, encoder_name: str) -> dict[str, str]:
-    """Return encoder preset options for bitrate-mode encoding (e.g. file output)."""
-    options: dict[str, str] = {}
-    if "nvenc" in encoder_name:
-        options["preset"] = "p4"
-    elif (
-        codec in (VideoCodec.H264, VideoCodec.H265) and "libx264" in encoder_name
-    ) or "libx265" in encoder_name:
-        options["preset"] = "medium"
-    return options
 
 
 # ---------------------------------------------------------------------------
