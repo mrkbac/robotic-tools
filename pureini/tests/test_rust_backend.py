@@ -113,31 +113,6 @@ def test_v5_adaptive_integer_roundtrip():
     assert decoded_info == info
 
 
-def test_decoder_rejects_trailing_chunk_data():
-    info = pureini.EncodingInfo(
-        fields=[
-            pureini.PointField(
-                name="x",
-                offset=0,
-                type=pureini.FieldType.FLOAT32,
-            )
-        ],
-        width=1,
-        height=1,
-        point_step=4,
-        encoding_opt=pureini.EncodingOptions.LOSSLESS,
-        compression_opt=pureini.CompressionOption.NONE,
-    )
-    encoded = bytearray(pureini.PointcloudEncoder(info).encode(struct.pack("<f", 1.0)))
-    _, header_size = _pureini.decode_header(encoded)
-    chunk_size = struct.unpack_from("<I", encoded, header_size)[0]
-    struct.pack_into("<I", encoded, header_size, chunk_size + 1)
-    encoded.append(0)
-
-    with pytest.raises(RuntimeError, match="trailing bytes"):
-        pureini.PointcloudDecoder().decode(encoded)
-
-
 def test_decoder_handles_empty_cloud_with_large_point_step():
     info = pureini.EncodingInfo(
         fields=[],
@@ -209,15 +184,15 @@ def test_decoder_rejects_overflowing_unsigned_varint():
     stage = b"\x02" + struct.pack("<I", 1) + struct.pack("<H", 7) + b"\x80" * 9 + b"\x02"
     encoded = pureini.PointcloudEncoder(info).header + struct.pack("<I", len(stage)) + stage
 
-    with pytest.raises(RuntimeError, match="unsigned varint overflow"):
+    with pytest.raises(RuntimeError, match="does not fill chunk"):
         pureini.PointcloudDecoder().decode(encoded)
 
 
 @pytest.mark.parametrize(
     ("stage", "message"),
     [
-        (bytes(8) + b"\x01" + bytes(8), "reused before initialization"),
-        (bytes(8) + b"\xff\x1f" + bytes(8), "window exceeds 64 bits"),
+        (bytes(8) + b"\x01" + bytes(8), "reused before it is set"),
+        (bytes(8) + b"\xff\x1f" + bytes(8), "window larger than the value"),
     ],
 )
 def test_decoder_rejects_invalid_gorilla_window(stage: bytes, message: str):

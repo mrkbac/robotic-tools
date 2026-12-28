@@ -89,6 +89,25 @@ _CPP_V4_FLOAT64_VALUES = (
 
 # Generated with the CloudINI C++ 0.5.0 reference, commit
 # 8a5da14ae15367cc09e0ac8c5a66afb44f390110.
+# An 8 x 64 scan, see the test, encoded by Cloudini 1.6.0 with its lidar model.
+_CPP_V7_FIXTURE = (
+    "Q0xPVURJTklfVjA3CnZlcnNpb246IDcKd2lkdGg6IDY0CmhlaWdodDogOApwb2ludF9zdGVwOiAxMgpl"
+    "bmNvZGluZ19vcHQ6IExPU1NZCmNvbXByZXNzaW9uX29wdDogWlNURApmaWVsZHM6CiAgLSBuYW1lOiB4"
+    "CiAgICBvZmZzZXQ6IDAKICAgIHR5cGU6IEZMT0FUMzIKICAgIHJlc29sdXRpb246IDAuMDAxCiAgLSBu"
+    "YW1lOiB5CiAgICBvZmZzZXQ6IDQKICAgIHR5cGU6IEZMT0FUMzIKICAgIHJlc29sdXRpb246IDAuMDAx"
+    "CiAgLSBuYW1lOiB6CiAgICBvZmZzZXQ6IDgKICAgIHR5cGU6IEZMT0FUMzIKICAgIHJlc29sdXRpb246"
+    "IDAuMDAxCgAWAgAAKLUv/WCsAzAAAAIBQAAAAYQCACQEQAgMAAQGAQXd////fwHrovEPAeyV9QGF2/cP"
+    "AZCJuAGlqPwPAZrneoeK/w8Bkrc9gYCAEAEBk7c9m+d6kYm4Ab0EBABSyQjqBmK2ZQ2U9AgAQksnK4BH"
+    "6ZojBgARM0QGiIiIrAMSM1Do7r/BT10dMBJZ1oiMyMArpST7PnunlAPvb78pXSn/dd27r/+7dv3W9tv+"
+    "fd8aOVBkPY6JkgCTHAM9aZCZU2gVBWGFFyqiWW4hNXmAn2uwSRpI/LIcEAQ32ckObiDIcjyTSAVscg38"
+    "ZEJirqFZ1IMXViiHVjmGvCQCeo7BJIkgumY9oAhyMqAUgDsgYIJhrNYDgwmAB/ZCPEBg5ksisJxbGhR+"
+    "0d/AgIDyJjQNuCBkGljAqdxAxfGMjbnFhDc+odcGcxDY4EDfgOL0WjCx6oJfoC48r7RFzgFAGfYehwlc"
+    "/MS7RdgDrYSgLxz5iieQH76F6zRFK7Hxf22QhJGBieI8oNi+12LkDFwEACQDDQ0MDQ0KDQ0NDQ4QDQ0E"
+    "DRAMDQ0ODQ4NDA0MDRAQDQ4MCg0KDgwKDQ0QDRAOCgwN"
+    "DAopIMACG5J5H8yBXMPAQB7y4DQoFKADdsCJ"
+    "EuCQbQQLrr1HgUQS2FXgMQFNwabsyHAF2+riHd/IJQChl+mPKGDQPXIUuqEMkIKbYcWIdcDvCGqcbcTC"
+    "WgIJAAAA"
+)
 _CPP_V2_FIXTURE = (
     "Q0xPVURJTklfVjAyDAAAAAEAAAAOAAAAAQAEAAEAeAAAAAAHbxKDOgEAeQQAAAAHbxKDOgEA"
     "eggAAAAHbxKDOgQAcmluZwwAAAAEAACAvwEB0Q8BAwQDAwMEAwMDBAMDAwQDBgMEAwMDBAMD"
@@ -267,11 +286,11 @@ def test_decode_cpp_v2_reference_fixture():
         assert point[3] == expected[3]
 
 
-def test_encode_matches_cpp_v2_reference_fixture():
-    reference = base64.b64decode(_CPP_V2_FIXTURE)
-    _, info = PointcloudDecoder().decode(reference)
+def test_encode_v2_is_rejected():
+    _, info = PointcloudDecoder().decode(base64.b64decode(_CPP_V2_FIXTURE))
 
-    assert PointcloudEncoder(info).encode(_v2_source()) == reference
+    with pytest.raises(RuntimeError, match="Cannot write CloudINI version 2"):
+        PointcloudEncoder(info).encode(_v2_source())
 
 
 @pytest.mark.parametrize(("version", "fixture"), _CPP_ZSTD_FIXTURES.items())
@@ -287,15 +306,16 @@ def test_decode_cpp_reference_zstd_fixture(version: int, fixture: str):
 
 
 @pytest.mark.parametrize(("version", "fixture"), _CPP_ZSTD_FIXTURES.items())
-def test_encode_matches_cpp_reference_zstd_fixture(version: int, fixture: str):
-    reference = base64.b64decode(fixture)
-    _, info = PointcloudDecoder().decode(reference)
+def test_encode_decodes_like_cpp_reference_zstd_fixture(version: int, fixture: str):
+    expected, info = PointcloudDecoder().decode(base64.b64decode(fixture))
     source = b"".join(
         struct.pack("<fffhHiIqQ", *_expected_point(index)) for index in range(info.width)
     )
 
+    decoded, _ = PointcloudDecoder().decode(PointcloudEncoder(info).encode(source))
+
     assert info.version == version
-    assert PointcloudEncoder(info).encode(source) == reference
+    assert decoded == expected
 
 
 def test_decode_cpp_reference_v4_float64_fixture():
@@ -477,19 +497,44 @@ def test_decode_v6_values_beyond_int32():
     assert struct.unpack("<3f", decoded) == (residual * 0.5,) * 3
 
 
+def test_decode_cpp_reference_v7_fixture():
+    decoded, info = PointcloudDecoder().decode(base64.b64decode(_CPP_V7_FIXTURE))
+
+    assert info.version == 7
+    expected = []
+    for row in range(8):
+        for column in range(64):
+            azimuth, elevation = 2 * math.pi * column / 64, (row - 4) * 0.03
+            distance = 10 + 3 * math.sin(3 * azimuth)
+            horizontal = distance * math.cos(elevation)
+            expected += [
+                horizontal * math.cos(azimuth),
+                horizontal * math.sin(azimuth),
+                distance * math.sin(elevation),
+            ]
+    assert struct.unpack("<1536f", decoded) == pytest.approx(expected, rel=0, abs=0.000502)
+
+
+def test_encode_v7_is_rejected():
+    _, info = PointcloudDecoder().decode(base64.b64decode(_CPP_V7_FIXTURE))
+
+    with pytest.raises(RuntimeError, match="Cannot write CloudINI version 7"):
+        PointcloudEncoder(info).encode(bytes(8 * 64 * 12))
+
+
 @pytest.mark.parametrize(
     ("chunk", "message"),
     [
-        (b"", "V6 geometry mode"),
-        (b"\x02", "unknown geometry mode 2"),
-        (b"\x00" + bytes(47), "V6 raw column"),
-        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=4), "unknown predictor 4"),
-        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=_LAG, lag=0), "predictor lag is 0"),
-        (_v6_geometry(*[b"\x03" * 4] * 3, mask=b"\x03"), "unknown mask kind 3"),
+        (b"", "not enough input data"),
+        (b"\x02", "unknown geometry mode"),
+        (b"\x00" + bytes(47), "truncated raw column"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=4), "unknown predictor"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, predictor=_LAG, lag=0), "lag of 0"),
+        (_v6_geometry(*[b"\x03" * 4] * 3, mask=b"\x03"), "unknown mask kind"),
         (_v6_geometry(*[b"\x03" * 4] * 3, mask=b"\x01"), "content|x stream|y stream|varint"),
         (_v6_geometry(b"\x03" * 5, b"\x03" * 4, b"\x03" * 4), "stream sizes do not match"),
-        (_v6_geometry(b"\x03" * 3, b"\x03" * 4, b"\x03" * 4), "varint"),
-        (_v6_geometry(b"\x03" * 4, b"\x03" * 4, b"\x03" * 3), "varint"),
+        (_v6_geometry(b"\x03" * 3, b"\x03" * 4, b"\x03" * 4), "truncated geometry stream"),
+        (_v6_geometry(b"\x03" * 4, b"\x03" * 4, b"\x03" * 3), "truncated geometry stream"),
         (_v6_geometry(*[b"\x03" * 4] * 3) + b"\x03", "trailing bytes"),
     ],
 )

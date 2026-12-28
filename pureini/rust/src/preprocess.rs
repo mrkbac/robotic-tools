@@ -22,6 +22,7 @@ struct PreparedCloud<'a> {
 }
 
 pub fn encode(
+    encode: impl FnOnce(&EncodingInfo, &[u8], &[u8]) -> Result<Vec<u8>, String>,
     info: &EncodingInfo,
     cloud_data: &[u8],
     drop_invalid: bool,
@@ -39,7 +40,7 @@ pub fn encode(
         info
     };
     let header = codec::encode_header(output_info, HeaderEncoding::Yaml)?;
-    let data = codec::encode(output_info, &header, &prepared.data)?;
+    let data = encode(output_info, &header, &prepared.data)?;
     Ok(EncodeResult {
         data,
         transformed_point_count: prepared.transformed_point_count,

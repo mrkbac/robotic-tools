@@ -1,23 +1,17 @@
+mod cloudini;
 mod codec;
-mod field_codec;
 mod preprocess;
 mod types;
-mod v6;
-mod v6_encoder;
-mod varint;
-mod varint_block;
 
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule, PySlice};
-use std::sync::OnceLock;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule};
+use std::sync::{Mutex, OnceLock};
 
-use crate::types::{
-    CompressionOption, EncodingInfo, EncodingOptions, FieldType, POINTS_PER_CHUNK, PointField,
-};
+use crate::types::{CompressionOption, EncodingInfo, EncodingOptions, FieldType, PointField};
 
 #[pyclass(name = "PointField", module = "pureini", skip_from_py_object)]
 #[derive(Clone)]
@@ -270,6 +264,8 @@ struct PyPointcloudEncoder {
     info: Py<PyEncodingInfo>,
     core_info: EncodingInfo,
     header: OnceLock<Vec<u8>>,
+    // Kept between calls: it remembers the modes that suit the clouds of a stream.
+    native: Mutex<Option<cloudini::Encoder>>,
 }
 
 #[pymethods]
@@ -281,6 +277,7 @@ impl PyPointcloudEncoder {
             info,
             core_info,
             header: OnceLock::new(),
+            native: Mutex::new(None),
         })
     }
 
@@ -315,18 +312,28 @@ impl PyPointcloudEncoder {
         return_metadata: bool,
     ) -> PyResult<Py<PyAny>> {
         if drop_invalid || sort_field.is_some() {
+            let encode = |info: &EncodingInfo, header: &[u8], data: &[u8]| {
+                self.encode_core(info, header, data)
+            };
             let sort_field = sort_field.map(str::to_owned);
             let (_, result) = detach_with_input(py, cloud_data, |data| {
                 if is_bigendian {
                     let normalized = big_endian_to_little(&self.core_info, data)?;
                     preprocess::encode(
+                        encode,
                         &self.core_info,
                         &normalized,
                         drop_invalid,
                         sort_field.as_deref(),
                     )
                 } else {
-                    preprocess::encode(&self.core_info, data, drop_invalid, sort_field.as_deref())
+                    preprocess::encode(
+                        encode,
+                        &self.core_info,
+                        data,
+                        drop_invalid,
+                        sort_field.as_deref(),
+                    )
                 }
             })?;
             return encode_result_to_python(
@@ -353,7 +360,7 @@ impl PyPointcloudEncoder {
         let info = &self.core_info;
         let header = self.header_bytes().map_err(PyRuntimeError::new_err)?;
         let encoded = py
-            .detach(|| codec::encode(info, header, &data))
+            .detach(|| self.encode_core(info, header, &data))
             .map_err(PyRuntimeError::new_err)?;
         encode_result_to_python(
             py,
@@ -433,6 +440,25 @@ impl PyPointcloudEncoder {
 }
 
 impl PyPointcloudEncoder {
+    /// Encodes with the native encoder, or with a new one while another thread uses it.
+    fn encode_core(
+        &self,
+        info: &EncodingInfo,
+        header: &[u8],
+        cloud_data: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let kept = self.native.lock().map_or(None, |mut native| native.take());
+        let mut encoder = match kept {
+            Some(encoder) => encoder,
+            None => cloudini::Encoder::new(&self.core_info)?,
+        };
+        let encoded = encoder.encode(info, header, cloud_data)?;
+        if let Ok(mut native) = self.native.lock() {
+            *native = Some(encoder);
+        }
+        Ok(encoded)
+    }
+
     fn header_bytes(&self) -> Result<&[u8], String> {
         if self.header.get().is_none() {
             let header_encoding = if self.core_info.version == 2 {
@@ -532,34 +558,12 @@ fn encode_borrowed_input<'py>(
         Ok(header) => header,
         Err(error) => return Some(Err(PyRuntimeError::new_err(error))),
     };
-    if let Some(output_length) =
-        codec::direct_lossless_xyz_output_length(info, header.len(), length)
-    {
-        let (encoded, output_pointer) = match allocate_private_bytes(py, output_length, true) {
-            Ok(output) => output,
-            Err(error) => return Some(Err(error)),
-        };
-        let result = py
-            .detach(|| {
-                let _owner = &owner;
-                // Python bytes are immutable and `owner` keeps their allocation alive.
-                let data = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
-                // The output bytes is not observable until this encode succeeds.
-                let output = unsafe {
-                    std::slice::from_raw_parts_mut(output_pointer as *mut u8, output_length)
-                };
-                codec::encode_direct_lossless_xyz_into(info, header, data, output)
-            })
-            .map_err(PyRuntimeError::new_err);
-        drop(owner);
-        return Some(result.map(|()| encoded));
-    }
     let encoded = py
         .detach(|| {
             let _owner = &owner;
             // Python bytes are immutable and `owner` keeps their allocation alive.
             let data = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
-            codec::encode(info, header, data)
+            encoder.encode_core(info, header, data)
         })
         .map_err(PyRuntimeError::new_err);
     drop(owner);
@@ -658,7 +662,7 @@ fn decode_owned_bytes(
             .ok_or_else(|| "CloudINI header exceeds input size".to_string())?;
         // The Python bytes is not observable until this decode succeeds.
         let output = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, output_length) };
-        codec::decode_payload_into(&info, payload, output)
+        cloudini::decode(&info, payload, output)
     })
     .map_err(PyRuntimeError::new_err)?;
     Ok((
@@ -690,7 +694,7 @@ fn decode_borrowed_bytes(
         // The output bytes is not observable until this decode succeeds.
         let output =
             unsafe { std::slice::from_raw_parts_mut(output_pointer as *mut u8, output_length) };
-        let result = codec::decode_payload_into(decode_info, payload, output);
+        let result = cloudini::decode(decode_info, payload, output);
         drop(owner);
         result
     })
@@ -699,217 +703,6 @@ fn decode_borrowed_bytes(
         decoded.unbind(),
         Py::new(py, PyEncodingInfo::from_core(py, info)?)?,
     ))
-}
-
-#[pyclass(name = "BufferView", module = "pureini._pureini")]
-struct BufferView {
-    view: Py<PyAny>,
-    offset: usize,
-    length: usize,
-}
-
-#[pymethods]
-impl BufferView {
-    #[new]
-    fn new(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let view = py
-            .import("builtins")?
-            .getattr("memoryview")?
-            .call1((data,))?;
-        let length = view.len()?;
-        Ok(Self {
-            view: view.unbind(),
-            offset: 0,
-            length,
-        })
-    }
-
-    #[getter]
-    fn data(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.remaining_view(py)
-    }
-
-    fn size(&self) -> usize {
-        self.length - self.offset
-    }
-
-    fn empty(&self) -> bool {
-        self.size() == 0
-    }
-
-    fn trim_front(&mut self, count: usize) -> PyResult<()> {
-        if count > self.size() {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot trim {count} bytes, only {} available",
-                self.size()
-            )));
-        }
-        self.offset += count;
-        Ok(())
-    }
-
-    fn write_bytes(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let bytes = buffer_to_vec(py, data)?;
-        if bytes.len() > self.size() {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot write {} bytes, only {} available",
-                bytes.len(),
-                self.size()
-            )));
-        }
-        let slice = PySlice::new(
-            py,
-            self.offset as isize,
-            (self.offset + bytes.len()) as isize,
-            1,
-        );
-        self.view
-            .bind(py)
-            .set_item(slice, PyBytes::new(py, &bytes))?;
-        self.offset += bytes.len();
-        Ok(())
-    }
-
-    fn read_bytes<'py>(&mut self, py: Python<'py>, count: usize) -> PyResult<Bound<'py, PyBytes>> {
-        if count > self.size() {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot read {count} bytes, only {} available",
-                self.size()
-            )));
-        }
-        let slice = PySlice::new(py, self.offset as isize, (self.offset + count) as isize, 1);
-        let selected = self.view.bind(py).get_item(slice)?;
-        let bytes = buffer_to_vec(py, &selected)?;
-        self.offset += count;
-        Ok(PyBytes::new(py, &bytes))
-    }
-}
-
-impl BufferView {
-    fn remaining_view(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let slice = PySlice::new(py, self.offset as isize, self.length as isize, 1);
-        Ok(self.view.bind(py).get_item(slice)?.unbind())
-    }
-
-    fn write_raw(&mut self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
-        self.write_bytes(py, PyBytes::new(py, data).as_any())
-    }
-
-    fn read_raw(&mut self, py: Python<'_>, count: usize) -> PyResult<Vec<u8>> {
-        Ok(self.read_bytes(py, count)?.as_bytes().to_vec())
-    }
-}
-
-#[pyfunction]
-#[pyo3(signature = (value, buffer, offset=0))]
-fn encode_varint64_to_buffer(
-    py: Python<'_>,
-    value: i64,
-    buffer: &Bound<'_, PyAny>,
-    offset: usize,
-) -> PyResult<usize> {
-    if value == i64::MIN {
-        return Err(PyValueError::new_err(
-            "CloudINI varint cannot represent -9223372036854775808",
-        ));
-    }
-    let mut encoded = [0; 10];
-    let size = varint::encode(value, &mut encoded);
-    let view = py
-        .import("builtins")?
-        .getattr("memoryview")?
-        .call1((buffer,))?;
-    let slice = PySlice::new(py, offset as isize, (offset + size) as isize, 1);
-    view.set_item(slice, PyBytes::new(py, &encoded[..size]))?;
-    Ok(size)
-}
-
-#[pyfunction]
-#[pyo3(signature = (data, offset=0))]
-fn decode_varint(py: Python<'_>, data: &Bound<'_, PyAny>, offset: usize) -> PyResult<(i64, usize)> {
-    let bytes = buffer_to_vec(py, data)?;
-    varint::decode(
-        bytes
-            .get(offset..)
-            .ok_or_else(|| PyRuntimeError::new_err("Incomplete varint in buffer"))?,
-    )
-    .map_err(PyRuntimeError::new_err)
-}
-
-#[pyfunction]
-fn encode(
-    py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-    mut buffer: PyRefMut<'_, BufferView>,
-    format_char: &str,
-) -> PyResult<()> {
-    let bytes = encode_primitive(value, format_char)?;
-    buffer.write_raw(py, &bytes)
-}
-
-#[pyfunction]
-fn decode(
-    py: Python<'_>,
-    mut buffer: PyRefMut<'_, BufferView>,
-    format_char: &str,
-) -> PyResult<Py<PyAny>> {
-    let size = primitive_size(format_char)?;
-    let bytes = buffer.read_raw(py, size)?;
-    decode_primitive(py, &bytes, format_char)
-}
-
-#[pyfunction]
-fn encode_string(
-    py: Python<'_>,
-    value: &str,
-    mut buffer: PyRefMut<'_, BufferView>,
-) -> PyResult<()> {
-    let bytes = value.as_bytes();
-    let length = u16::try_from(bytes.len()).map_err(|_| {
-        PyValueError::new_err(format!(
-            "String too long: {} bytes (max 65535)",
-            bytes.len()
-        ))
-    })?;
-    buffer.write_raw(py, &length.to_le_bytes())?;
-    buffer.write_raw(py, bytes)
-}
-
-#[pyfunction]
-fn decode_string(py: Python<'_>, mut buffer: PyRefMut<'_, BufferView>) -> PyResult<String> {
-    let length = u16::from_le_bytes(buffer.read_raw(py, 2)?.try_into().unwrap()) as usize;
-    String::from_utf8(buffer.read_raw(py, length)?)
-        .map_err(|error| PyValueError::new_err(error.to_string()))
-}
-
-#[pyfunction]
-fn build_field_metadata(
-    py: Python<'_>,
-    info: PyRef<'_, PyEncodingInfo>,
-) -> PyResult<(Vec<u32>, Vec<u32>, Vec<f64>)> {
-    let core = info.to_core(py)?;
-    let offsets = core.fields.iter().map(|field| field.offset).collect();
-    let field_types = core
-        .fields
-        .iter()
-        .map(|field| field.field_type as u32)
-        .collect();
-    let resolutions = core
-        .fields
-        .iter()
-        .map(|field| {
-            if core.encoding_opt == EncodingOptions::Lossy
-                && let Some(resolution) = field.resolution
-            {
-                return f64::from(resolution);
-            }
-            match field.field_type {
-                FieldType::Float32 => -1.0,
-                _ => 0.0,
-            }
-        })
-        .collect();
-    Ok((offsets, field_types, resolutions))
 }
 
 #[pyfunction]
@@ -969,8 +762,6 @@ fn pureini(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("ENCODING_VERSION", codec::ENCODING_VERSION)?;
     module.add("MAGIC_HEADER", PyBytes::new(py, b"CLOUDINI_V"))?;
     module.add("MAGIC_HEADER_LENGTH", 10)?;
-    module.add("DECODE_BUT_SKIP_STORE", u32::MAX)?;
-    module.add("POINTS_PER_CHUNK", POINTS_PER_CHUNK)?;
 
     let field_type_class = create_int_enum(
         py,
@@ -1010,14 +801,6 @@ fn pureini(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyEncodingInfo>()?;
     module.add_class::<PyPointcloudEncoder>()?;
     module.add_class::<PyPointcloudDecoder>()?;
-    module.add_class::<BufferView>()?;
-    module.add_function(wrap_pyfunction!(encode_varint64_to_buffer, module)?)?;
-    module.add_function(wrap_pyfunction!(decode_varint, module)?)?;
-    module.add_function(wrap_pyfunction!(encode, module)?)?;
-    module.add_function(wrap_pyfunction!(decode, module)?)?;
-    module.add_function(wrap_pyfunction!(encode_string, module)?)?;
-    module.add_function(wrap_pyfunction!(decode_string, module)?)?;
-    module.add_function(wrap_pyfunction!(build_field_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(encoding_info_to_yaml, module)?)?;
     module.add_function(wrap_pyfunction!(encoding_info_from_yaml, module)?)?;
     module.add_function(wrap_pyfunction!(encode_header, module)?)?;
@@ -1128,78 +911,4 @@ fn iterable_to_list(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyL
         list.append(item?)?;
     }
     Ok(list.unbind())
-}
-
-fn primitive_size(format_char: &str) -> PyResult<usize> {
-    match format_char {
-        "b" | "B" => Ok(1),
-        "h" | "H" => Ok(2),
-        "i" | "I" | "f" => Ok(4),
-        "q" | "Q" | "d" => Ok(8),
-        _ => Err(PyValueError::new_err(format!(
-            "Unsupported struct format '{format_char}'"
-        ))),
-    }
-}
-
-fn encode_primitive(value: &Bound<'_, PyAny>, format_char: &str) -> PyResult<Vec<u8>> {
-    let bytes = match format_char {
-        "b" => value.extract::<i8>()?.to_le_bytes().to_vec(),
-        "B" => value.extract::<u8>()?.to_le_bytes().to_vec(),
-        "h" => value.extract::<i16>()?.to_le_bytes().to_vec(),
-        "H" => value.extract::<u16>()?.to_le_bytes().to_vec(),
-        "i" => value.extract::<i32>()?.to_le_bytes().to_vec(),
-        "I" => value.extract::<u32>()?.to_le_bytes().to_vec(),
-        "q" => value.extract::<i64>()?.to_le_bytes().to_vec(),
-        "Q" => value.extract::<u64>()?.to_le_bytes().to_vec(),
-        "f" => value.extract::<f32>()?.to_le_bytes().to_vec(),
-        "d" => value.extract::<f64>()?.to_le_bytes().to_vec(),
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "Unsupported struct format '{format_char}'"
-            )));
-        }
-    };
-    Ok(bytes)
-}
-
-fn decode_primitive(py: Python<'_>, bytes: &[u8], format_char: &str) -> PyResult<Py<PyAny>> {
-    let value = match format_char {
-        "b" => i8::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "B" => u8::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "h" => i16::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "H" => u16::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "i" => i32::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "I" => u32::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "q" => i64::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "Q" => u64::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "f" => f32::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        "d" => f64::from_le_bytes(bytes.try_into().unwrap())
-            .into_pyobject(py)?
-            .into_any(),
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "Unsupported struct format '{format_char}'"
-            )));
-        }
-    };
-    Ok(value.unbind())
 }

@@ -1,5 +1,3 @@
-pub const POINTS_PER_CHUNK: usize = 32 * 1024;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FieldType {

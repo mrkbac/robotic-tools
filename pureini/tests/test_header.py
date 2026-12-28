@@ -4,9 +4,6 @@ Test header encoding and decoding.
 Ported from cloudini_lib/test/test_header.cpp
 """
 
-import struct
-
-import pureini
 import pytest
 from pureini._pureini import (
     CompressionOption,
@@ -142,22 +139,6 @@ def test_header_binary_encoding_width_low_byte_newline(width: int):
     assert decoded.point_step == 4
     assert len(decoded.fields) == 1
     assert decoded.fields[0].name == "x"
-
-
-def test_v2_binary_roundtrip_with_width_10():
-    info = pureini.EncodingInfo(
-        fields=[pureini.PointField("x", 0, pureini.FieldType.FLOAT32, 0.01)],
-        width=10,
-        height=1,
-        point_step=4,
-        version=2,
-        compression_opt=pureini.CompressionOption.NONE,
-    )
-    raw = struct.pack("<10f", *[float(i) for i in range(10)])
-    encoded = pureini.PointcloudEncoder(info).encode(raw)
-    decoded, dec_info = pureini.PointcloudDecoder().decode(encoded)
-    assert dec_info.width == 10
-    assert len(decoded) == len(raw)
 
 
 if __name__ == "__main__":
