@@ -105,7 +105,7 @@ def repo(tmp_path: Path) -> Path:
             id="direct_dependents",
         ),
         pytest.param(
-            ["pureini/rust/src/codec.rs"],
+            ["pureini/src/cloudini_c.cpp"],
             ["mcap-codec-support", "pureini", "pymcap-cli"],
             ALL_WHEELS,
             True,

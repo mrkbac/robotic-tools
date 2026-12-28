@@ -1,4 +1,4 @@
-"""Point-cloud preprocessing backed by PureINI's native Rust implementation."""
+"""Point-cloud preprocessing with pureini."""
 
 from __future__ import annotations
 

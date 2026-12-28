@@ -95,7 +95,6 @@ jobs:
 
     name: test (${{ matrix.package }}, ${{ matrix.python-version }})
     env:
-      HAS_COVERAGE: ${{ matrix.package != 'pureini' }}
       NEEDS_SUBMODULES: ${{ contains(fromJSON('["small-mcap", "pymcap-cli", "mcap-ros2-support-fast"]'), matrix.package) }}
 
     steps:
@@ -136,17 +135,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-groups --all-extras --all-packages
 
-      - name: Install PureINI minimum Rust toolchain
-        if: matrix.package == 'pureini' && matrix.python-version == '3.13'
-        uses: dtolnay/rust-toolchain@1.88
-
-      - name: Run PureINI Rust unit tests at MSRV
-        if: matrix.package == 'pureini' && matrix.python-version == '3.13'
-        run: |
-          python_libdir="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            uv run --frozen cargo test --manifest-path pureini/rust/Cargo.toml
-
       - name: Install mcap CLI
         if: matrix.package == 'pymcap-cli'
         run: |
@@ -157,94 +145,24 @@ jobs:
 
       - name: Run tests
         run: |
-          if [ "$HAS_COVERAGE" = "true" ]; then
-            cov_module=$(echo "${{ matrix.package }}" | tr '-' '_')
-            uv run pytest \
-              ${{ matrix.package }}/tests \
-              -v \
-              -m "not benchmark" \
-              --benchmark-skip \
-              --cov=${{ matrix.package }}/src/$cov_module \
-              --cov-config=${{ matrix.package }}/pyproject.toml \
-              --cov-report=term-missing \
-              --cov-report=xml:coverage-${{ matrix.package }}.xml \
-              -n auto
-          else
-            uv run pytest ${{ matrix.package }}/tests -v --no-cov -m "not benchmark" -n auto
-          fi
+          cov_module=$(echo "${{ matrix.package }}" | tr '-' '_')
+          uv run pytest \
+            ${{ matrix.package }}/tests \
+            -v \
+            -m "not benchmark" \
+            --benchmark-skip \
+            --cov=${{ matrix.package }}/src/$cov_module \
+            --cov-config=${{ matrix.package }}/pyproject.toml \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage-${{ matrix.package }}.xml \
+            -n auto
 
       - name: Upload coverage reports to Codecov
-        if: env.HAS_COVERAGE == 'true'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: ${{ matrix.package }}
           files: coverage-${{ matrix.package }}.xml
-          disable_search: true
-
-  pureini-rust-coverage:
-    name: pureini Rust coverage
-    needs: select
-    if: contains(fromJSON(needs.select.outputs.packages), 'pureini')
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          python-version: "3.13"
-          activate-environment: true
-          enable-cache: true
-          prune-cache: true
-          cache-suffix: pureini-rust-coverage
-
-      - name: Install PureINI minimum Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88
-        with:
-          components: llvm-tools-preview
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Measure Rust coverage
-        shell: bash
-        run: |
-          python_libdir="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          export PYO3_PYTHON="$(command -v python)"
-          export LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-
-          cd pureini/rust
-          cargo llvm-cov clean --workspace
-          eval "$(cargo llvm-cov show-env --sh)"
-          cargo test --release
-          cd ../..
-
-          uv build --package pureini --wheel --out-dir dist/pureini-coverage
-          pureini_wheel=$(find dist/pureini-coverage -name 'pureini-*.whl' -print -quit)
-          uv run \
-            --isolated \
-            --no-project \
-            --python 3.13 \
-            --with "$pureini_wheel" \
-            --with pytest \
-            --with numpy \
-            python -m pytest pureini/tests -m "not benchmark" -q
-
-          cd pureini/rust
-          cargo llvm-cov report \
-            --release \
-            --fail-under-lines 71.8 \
-            --lcov \
-            --output-path ../../pureini-rust.lcov
-
-      - name: Upload Rust coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          flags: pureini-rust
-          files: pureini-rust.lcov
           disable_search: true
 
   pureini-wheel:
@@ -268,13 +186,14 @@ jobs:
           prune-cache: true
           cache-suffix: pureini-wheel-${{ matrix.platform.target }}
 
-      - name: Build native wheel
-        run: uv build --package pureini --wheel --out-dir dist/pureini
+      # As in publish.yaml. On Linux also a musllinux wheel.
+      - name: Build and test native wheels
+        run: uvx 'cibuildwheel>=4.4,<5' pureini --output-dir dist/pureini
 
       - name: Test exact wheel on oldest and newest Python
         shell: bash
         run: |
-          wheel=$(find dist/pureini -name 'pureini-*.whl' -print -quit)
+          wheel=$(find dist/pureini -name 'pureini-*.whl' -not -name '*musllinux*' -print -quit)
           test -n "$wheel"
           for python_version in 3.10 3.14; do
             uv run --isolated --no-project \
@@ -296,7 +215,7 @@ jobs:
           uv build --package small-mcap --wheel --out-dir dist/integration
           uv build --package mcap-codec-support --wheel --out-dir dist/integration
           uv build --package pymcap-cli --wheel --out-dir dist/integration
-          pureini_wheel=$(find dist/pureini -name 'pureini-*.whl' -print -quit)
+          pureini_wheel=$(find dist/pureini -name 'pureini-*.whl' -not -name '*musllinux*' -print -quit)
           small_mcap_wheel=$(find dist/integration -name 'small_mcap-*.whl' -print -quit)
           codec_wheel=$(find dist/integration -name 'mcap_codec_support-*.whl' -print -quit)
           cli_wheel=$(find dist/integration -name 'pymcap_cli-*.whl' -print -quit)

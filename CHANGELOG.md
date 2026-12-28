@@ -43,6 +43,32 @@ User-facing notes for releases.
 
 - `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.
 
+### pureini
+
+- The codec is now the C++ library Cloudini 1.6.0 instead of our own port of it,
+  and the package has no Rust code any more. The Python API stays the same. On our
+  lidar test clouds V6 encodes 1.4 to 3.1 times and decodes 1.1 to 1.6 times as
+  fast. V5 decodes about as fast as before. It encodes 1.3 to 1.5 times as fast on
+  the recorded clouds, but takes up to 1.6 times as long on a cloud with many
+  integer fields. Dropping and sorting points takes 1 to 9 ms longer for clouds of
+  131k to 500k points.
+- Needs NumPy.
+- Reads CloudINI V7, which Cloudini 1.6 writes with its lidar model.
+- No longer writes CloudINI V2. Reading it still works.
+- Lossy fields store NaN for values too large for the resolution. They were
+  clamped to the largest number that fits. V6 keeps them as they are in the
+  FLOAT32 fields of clouds that start with at least three of those.
+- Extra bytes at the end of a chunk are ignored in lossless clouds and in V3 and
+  V4.
+- Encoding raises an error for field names that the header cannot hold: empty
+  names and names with a `#`, a line break, or a space at either end. In existing
+  clouds, a name is cut at a `#`, and an empty name can no longer be read.
+- Runs on CPython only, not on PyPy.
+- Clouds with a V2 header whose width is 10 more than a multiple of 256 can no
+  longer be read.
+- Linux wheels need glibc 2.28 instead of 2.17.
+- Building from source needs a C++20 compiler and network access instead of Rust.
+
 ## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 
 Headline: the live bridge can run over WebTransport, lossy point-cloud compression
