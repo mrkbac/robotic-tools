@@ -70,6 +70,9 @@ def log_through(console: Console) -> Generator[None, None, None]:
     the line and leaves the top of the previous display behind. The thread keeps callers
     running when the terminal stops accepting output, as on a stalled SSH connection.
 
+    Warnings of libraries without a handler, such as the bridge client's reconnects,
+    would be written directly by the caller, so they take the same path.
+
     Logs stay on stderr when either stream is not a terminal.
     """
     logger = logging.getLogger(_PACKAGE_LOGGER)
@@ -88,10 +91,14 @@ def log_through(console: Console) -> Generator[None, None, None]:
     for handler in original:
         logger.removeHandler(handler)
     logger.addHandler(queue_handler)
+    root = logging.getLogger()
+    if not root.handlers:
+        root.addHandler(queue_handler)
     listener.start()
     try:
         yield
     finally:
+        root.removeHandler(queue_handler)
         logger.removeHandler(queue_handler)
         for handler in original:
             logger.addHandler(handler)

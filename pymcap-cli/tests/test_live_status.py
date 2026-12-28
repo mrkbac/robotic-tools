@@ -178,7 +178,13 @@ def test_log_through_keeps_logs_on_stderr_without_a_terminal(
 
 
 @pytest.mark.usefixtures("stderr_terminal")
-def test_show_live_status_keeps_event_loop_running_when_a_log_line_stalls() -> None:
+@pytest.mark.parametrize("logger_name", ["pymcap_cli.cmd", "robo_ws_bridge.client"])
+def test_show_live_status_keeps_event_loop_running_when_a_log_line_stalls(
+    monkeypatch: pytest.MonkeyPatch, logger_name: str
+) -> None:
+    # pytest's own handlers would hide that library warnings have none.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+
     async def run() -> None:
         output = _StalledTerminal()
         output.is_flowing.set()
@@ -191,7 +197,7 @@ def test_show_live_status_keeps_event_loop_running_when_a_log_line_stalls() -> N
         # Releases the terminal even when the event loop is blocked.
         release = threading.Timer(2, output.is_flowing.set)
         release.start()
-        logger.info("logged while stalled")
+        logging.getLogger(logger_name).warning("logged while stalled")
         try:
             assert await asyncio.to_thread(output.has_blocked.wait, 5)
             await asyncio.sleep(0.1)
@@ -199,6 +205,7 @@ def test_show_live_status_keeps_event_loop_running_when_a_log_line_stalls() -> N
         finally:
             release.cancel()
             output.is_flowing.set()
+        await _wait_for_text(output, "logged while stalled")
         done.set()
         await task
 
