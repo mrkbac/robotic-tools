@@ -1,17 +1,15 @@
 # pureini
 
 CloudINI-compatible point-cloud compression for Python. The codec is the C++
-library [Cloudini](https://github.com/facontidavide/cloudini), wrapped by a
-Rust/PyO3 extension that also cleans up clouds before they are encoded.
+library [Cloudini](https://github.com/facontidavide/cloudini). This package adds
+a Python API and cleans up clouds before they are encoded.
 
 - Reads CloudINI V2 to V7 payloads.
 - Writes the V5 format by default, with V3, V4 and V6 output available through
   `EncodingInfo.version`. V6 files are smaller, but need a reader that knows V6:
   a pureini after 0.10, or the C++ library from 1.4 on.
 - Supports no second-stage compression, LZ4, and Zstandard.
-- Has no Python runtime dependencies and does not require NumPy, Numba, or
-  LLVM.
-- Uses Python's stable ABI for CPython 3.10 and newer.
+- Needs only NumPy. One wheel per platform fits every Python version.
 
 ```python
 import pureini
@@ -36,11 +34,11 @@ decoded, decoded_info = pureini.PointcloudDecoder().decode(encoded)
 
 The public API is deliberately limited to `PointField`, `EncodingInfo`,
 `FieldType`, `EncodingOptions`, `CompressionOption`, `PointcloudEncoder`, and
-`PointcloudDecoder`. Wire-format primitives and header helpers are internal.
+`PointcloudDecoder`.
 
-Point-cloud cleanup can be fused into the native encode call. This removes
-invalid XYZ returns, stably groups retained points by a discrete field, and
-returns the updated layout together with the payload:
+`encode` can also clean up the cloud. This removes invalid XYZ returns, stably
+sorts the points by a field, and returns the updated layout together with the
+payload:
 
 ```python
 encoded, output_point_count, did_filter_invalid_xyz = pureini.PointcloudEncoder(info).encode(
@@ -58,40 +56,28 @@ never changes, and transformed clouds are one row high.
 
 Lossy fields store NaN for infinite values and for values too large for the
 resolution. V6 clouds that start with at least three lossy FLOAT32 fields keep
-them in every FLOAT32 field. A
-64-bit integer field with a step of exactly -2^63 can raise an error.
+them in every FLOAT32 field. A 64-bit integer field with a step of exactly -2^63
+can raise an error.
 
-Source point data is little-endian by default. Pass `is_bigendian=True` to
-normalize big-endian fields in Rust before preprocessing or encoding.
-
-Native preprocessing is opt-in and releases the GIL; larger counting-sort
-workloads run in parallel.
+Source point data is little-endian by default. Pass `is_bigendian=True` for
+clouds with big-endian fields. Encoding and decoding release the GIL.
 
 Add it to a project with `uv add pureini`.
 
 ## Distribution
 
-Release artifacts use CPython's stable ABI and cover Python 3.10 and newer:
-
-- manylinux and musllinux wheels for x86-64 and AArch64;
-- macOS wheels for Intel and Apple Silicon;
-- Windows x86-64 wheels;
-- a source distribution containing the Rust crate and the C++ sources. Building
-  it needs Rust and a C++20 compiler.
-
-CI tests native wheels on CPython 3.10 and 3.14 and independently rebuilds and
-tests the source distribution.
+Releases have wheels for Linux (glibc 2.28 or musl 1.2, or newer) and macOS on
+x86-64 and ARM, and for Windows on x86-64. Building the source distribution needs
+a C++20 compiler and network access, because CMake downloads Cloudini, LZ4 and
+Zstandard.
 
 ## Updating Cloudini
 
-`rust/vendor` holds an unmodified copy of a Cloudini release. To move to another
-one, run `scripts/update_cloudini.sh <version>` in the repository and then the
-tests. Change `MAX_ENCODING_VERSION` in `rust/src/codec.rs` when the release
-reads a new wire version.
+Change the version and the checksum in `CMakeLists.txt` and run the tests.
 
 ## Benchmarking
 
-Benchmark a release wheel rather than the editable debug build:
+Benchmark a wheel:
 
 ```shell
 uv build --package pureini --out-dir dist
@@ -102,15 +88,3 @@ uv run --isolated --no-project --with dist/pureini-0.8.0-*.whl \
 The matrix uses warmed median timings for structured and random integers,
 lossy and lossless XYZ, LZ4, Zstandard, and mixed LiDAR fields. Adjust
 `--points`, `--iterations`, and `--warmups` for the target machine.
-
-Compare the fused Rust preprocessing path against the previous warmed Numba
-pipeline and require a material win:
-
-```shell
-uv run --with numba python pureini/benchmarks/benchmark_preprocessing.py \
-  --points 500000 --iterations 30 --warmups 8 --minimum-speedup 1.25
-```
-
-The benchmark validates decoded bytes and layout before timing. Its default
-fixture contains 20% invalid XYZ placeholders and 128 interleaved `line`
-groups.

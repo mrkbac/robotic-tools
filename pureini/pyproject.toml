@@ -8,10 +8,10 @@ authors = [
 ]
 requires-python = ">=3.10"
 license = "GPL-3.0-only"
-license-files = ["rust/vendor/cloudini/LICENSE"]
-dependencies = []
+dependencies = ["numpy>=1.24.0"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Programming Language :: C++",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
@@ -19,13 +19,11 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Programming Language :: Rust",
     "Typing :: Typed",
 ]
 
 [dependency-groups]
 dev = [
-    "numpy>=2.2.0",
     "pytest>=9.1.0",
     "pytest-cov>=7.1.0",
 ]
@@ -36,14 +34,24 @@ Repository = "https://github.com/mrkbac/robotic-tools"
 Issues = "https://github.com/mrkbac/robotic-tools/issues"
 
 [build-system]
-requires = ["maturin>=1.16.0,<2"]
-build-backend = "maturin"
+requires = ["scikit-build-core>=1.2,<2"]
+build-backend = "scikit_build_core.build"
 
-[tool.maturin]
-manifest-path = "rust/Cargo.toml"
-module-name = "pureini._pureini"
-python-source = "python"
-exclude = ["**/__pycache__/**", "**/*.pyc"]
-bindings = "pyo3"
-features = ["pyo3/extension-module"]
-strip = true
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+# The library does not use the Python API, so one wheel per platform fits every Python version.
+wheel.py-api = "py3"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "CMakeLists.txt" }, { file = "src/*.*" }]
+
+[tool.cibuildwheel]
+build = "cp313-*"
+archs = "auto64"
+build-frontend = "build[uv]"
+test-requires = ["pytest"]
+test-command = "python -m pytest {package}/tests -m 'not benchmark' -q"
+
+[tool.coverage.report]
+fail_under = 100
+precision = 1

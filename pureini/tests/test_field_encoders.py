@@ -159,7 +159,7 @@ def test_unrepresentable_64_bit_integer_delta_is_rejected(field_type: FieldType,
         fields=[PointField(name="value", offset=0, type=field_type)],
     )
 
-    with pytest.raises(RuntimeError, match="varint cannot represent"):
+    with pytest.raises(RuntimeError, match="cannot represent"):
         PointcloudEncoder(info).encode(point)
 
 
@@ -303,7 +303,7 @@ def test_lossy_float_rejects_non_finite_multiplier():
         ],
     )
 
-    with pytest.raises(RuntimeError, match="resolution is too small"):
+    with pytest.raises(RuntimeError, match="resolution that is too small"):
         PointcloudEncoder(info).encode(struct.pack("<f", 1.0))
 
 

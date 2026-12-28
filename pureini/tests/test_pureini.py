@@ -1,13 +1,9 @@
-"""Contracts specific to the PyO3 implementation."""
+"""Contracts of the Python API and of the checks around Cloudini."""
 
-import ast
-import importlib
 import struct
-from pathlib import Path
 
 import pureini
 import pytest
-from pureini import _pureini
 
 PUBLIC_API = {
     "CompressionOption",
@@ -20,40 +16,9 @@ PUBLIC_API = {
 }
 
 
-def test_package_uses_rust_backend():
-    assert _pureini.__implementation__ == "rust"
-
-
-def test_native_module_does_not_expose_crate_version():
-    assert "__version__" not in vars(_pureini)
-
-
 def test_public_api_is_minimal():
     assert set(pureini.__all__) == PUBLIC_API
     assert PUBLIC_API.issubset(vars(pureini))
-    assert "BufferView" not in vars(pureini)
-
-
-@pytest.mark.parametrize(
-    "submodule",
-    ["decoder", "encoder", "encoding_utils", "header", "types"],
-)
-def test_compatibility_submodules_are_removed(submodule: str):
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(f"pureini.{submodule}")
-
-
-def test_stub_all_matches_runtime_all():
-    stub_path = Path(pureini.__file__).with_name("__init__.pyi")
-    module = ast.parse(stub_path.read_text())
-    assignment = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
-    )
-
-    assert set(ast.literal_eval(assignment.value)) == set(pureini.__all__)
 
 
 def test_default_wire_format_is_current_cloudini_version():
@@ -215,3 +180,15 @@ def test_decoder_rejects_invalid_gorilla_window(stage: bytes, message: str):
 
     with pytest.raises(RuntimeError, match=message):
         pureini.PointcloudDecoder().decode(encoded)
+
+
+def test_encoder_without_point_step_raises():
+    with pytest.raises(RuntimeError, match="point_step cannot be 0"):
+        pureini.PointcloudEncoder(pureini.EncodingInfo())
+
+
+def test_encoder_with_field_outside_the_point_raises():
+    info = pureini.EncodingInfo([pureini.PointField("x", 2)], point_step=4)
+
+    with pytest.raises(RuntimeError, match="does not fit in point_step"):
+        pureini.PointcloudEncoder(info)

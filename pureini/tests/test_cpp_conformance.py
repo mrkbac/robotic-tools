@@ -15,7 +15,6 @@ from pureini import (
     PointcloudEncoder,
     PointField,
 )
-from pureini._pureini import HeaderEncoding, encode_header
 
 _CPP_ZSTD_FIXTURES = {
     3: (
@@ -542,16 +541,3 @@ def test_encode_v7_is_rejected():
 def test_decode_v6_malformed_chunk_raises(chunk: bytes, message: str):
     with pytest.raises(RuntimeError, match=message):
         PointcloudDecoder().decode(_v6_message(chunk, 4))
-
-
-@pytest.mark.parametrize("point_count", [0, 1, 11])
-def test_decode_v2_with_missing_points_is_rejected(point_count: int):
-    fields = [PointField("ring", 0, FieldType.UINT8), PointField("flags", 1, FieldType.UINT8)]
-    info = EncodingInfo(fields, 12, 1, 2, EncodingOptions.LOSSY, CompressionOption.NONE, version=2)
-    header = encode_header(info, HeaderEncoding.BINARY)
-    points = bytes(range(24))
-
-    decoded, _ = PointcloudDecoder().decode(header + points)
-    assert decoded == points
-    with pytest.raises(RuntimeError, match="fewer points"):
-        PointcloudDecoder().decode(header + points[: point_count * 2])

@@ -191,38 +191,16 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - name: manylinux-x86_64
+          - name: linux-x86_64
             runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            compatibility: manylinux2014
-            test: true
-          - name: manylinux-aarch64
-            runner: ubuntu-24.04
-            target: aarch64-unknown-linux-gnu
-            compatibility: manylinux2014
-            test: false
-          - name: musllinux-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            compatibility: musllinux_1_2
-            test: false
-          - name: musllinux-aarch64
-            runner: ubuntu-24.04
-            target: aarch64-unknown-linux-musl
-            compatibility: musllinux_1_2
-            test: false
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
           - name: macos-x86_64
             runner: macos-15-intel
-            target: x86_64-apple-darwin
-            test: true
           - name: macos-aarch64
             runner: macos-15
-            target: aarch64-apple-darwin
-            test: true
           - name: windows-x86_64
             runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            test: true
 
     steps:
       - uses: actions/checkout@v7
@@ -233,36 +211,8 @@ jobs:
           python-version: "3.14"
           enable-cache: false
 
-      - name: Install the Rust target
-        run: rustup target add ${{ matrix.platform.target }}
-
-      # Zig compiles the C++ code for the old glibc and musl versions of the Linux wheels.
-      - name: Build wheel
-        shell: bash
-        run: |
-          uvx --from 'maturin[zig]>=1.16.0,<2' maturin build \
-            --release \
-            --target ${{ matrix.platform.target }} \
-            --out dist \
-            --manifest-path pureini/rust/Cargo.toml \
-            ${{ matrix.platform.compatibility && format('--zig --compatibility {0}', matrix.platform.compatibility) }}
-
-      - name: Test native release wheel
-        if: matrix.platform.test
-        shell: bash
-        run: |
-          wheel=$(find dist -name 'pureini-*.whl' -print -quit)
-          test -n "$wheel"
-          uv run --isolated --no-project \
-            --python 3.14 \
-            --with "$wheel" \
-            --with numpy \
-            --with pytest \
-            --with pytest-cov \
-            python -m pytest pureini/tests \
-            -m "not benchmark" \
-            --no-cov \
-            -q
+      - name: Build and test wheels
+        run: uvx 'cibuildwheel>=4.4,<5' pureini --output-dir dist
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7
@@ -286,10 +236,7 @@ jobs:
           enable-cache: false
 
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
-        with:
-          command: sdist
-          args: --out dist --manifest-path pureini/rust/Cargo.toml
+        run: uv build --package pureini --sdist --out-dir dist
 
       - name: Rebuild and test sdist
         shell: bash

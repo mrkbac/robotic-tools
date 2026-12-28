@@ -304,14 +304,6 @@ def print_results(results: list[BenchmarkResult]) -> None:
         )
 
 
-def installed_backend_name() -> str:
-    try:
-        from pureini import _pureini as native_backend
-    except ImportError:
-        return "python"
-    return native_backend.__implementation__
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--points", type=int, default=500_000)
@@ -335,7 +327,7 @@ def main() -> None:
         results = [benchmark_case(case, args.iterations, args.warmups) for case in cases]
     finally:
         gc.enable()
-    print(f"pureini {version('pureini')} ({installed_backend_name()}), V{args.version}")
+    print(f"pureini {version('pureini')}, V{args.version}")
     print_results(results)
 
 
