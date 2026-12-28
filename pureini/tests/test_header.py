@@ -37,7 +37,7 @@ def create_v2_header(info: EncodingInfo) -> bytes:
 def test_header_roundtrip(version: int):
     info = EncodingInfo(
         fields=[
-            PointField("x", 0, FieldType.FLOAT32, 0.001),
+            PointField("x", 0, FieldType.FLOAT32, 0.1),
             PointField("intensity (raw): a", 4, FieldType.FLOAT32),
             PointField("-ring", 8, FieldType.UINT16),
             PointField("é", 10, FieldType.INT8),

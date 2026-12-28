@@ -75,6 +75,9 @@ class EncodingInfo:
     version: int = 5
     encoding_config: str = ""
 
+    def __post_init__(self) -> None:
+        self.fields = list(self.fields or ())
+
 
 _DTYPES = {
     FieldType.INT8: "i1",
@@ -215,13 +218,13 @@ class PointcloudEncoder:
     """Encodes the clouds of a stream. V6 learns from each cloud what suits the next ones."""
 
     def __init__(self, info: EncodingInfo) -> None:
-        self.info = deepcopy(info)
+        self._info = deepcopy(info)
         self._lock = threading.Lock()
 
     @cached_property
     def _encoder(self) -> int:
         """Created by the first `encode`, because `preprocess` also takes layouts it rejects."""
-        info = self.info
+        info = self._info
         if info.version not in range(3, 7):
             raise RuntimeError(f"Cannot write CloudINI version {info.version}: choose 3 to 6")
         if info.point_step == 0:
@@ -235,7 +238,8 @@ class PointcloudEncoder:
         encoder = _library.pureini_create_encoder(_info_to_yaml(info).encode())
         if not encoder:
             raise _error()
-        header = _yaml_to_info(_library.pureini_text().decode())
+        self._header_yaml = _library.pureini_text().decode()
+        header = _yaml_to_info(self._header_yaml)
         # Not at exit, when a daemon thread can still be encoding.
         weakref.finalize(self, _library.pureini_free_encoder, encoder).atexit = False
         names = [point_field.name for point_field in info.fields]
@@ -249,8 +253,15 @@ class PointcloudEncoder:
         return encoder
 
     @property
+    def info(self) -> EncodingInfo:
+        """A copy, because the layout of an encoder cannot change."""
+        return deepcopy(self._info)
+
+    @property
     def header(self) -> bytes:
-        return f"CLOUDINI_V{self.info.version:02}\n{_info_to_yaml(self.info)}\0".encode()
+        with self._lock:
+            _ = self._encoder
+        return f"CLOUDINI_V{self._info.version:02}\n{self._header_yaml}\0".encode()
 
     @overload
     def encode(
@@ -292,7 +303,7 @@ class PointcloudEncoder:
             cloud_data, drop_invalid=drop_invalid, sort_field=sort_field, is_bigendian=is_bigendian
         )
         points = self._replace_large_floats(points)
-        width, height = (self.info.width, self.info.height) if count is None else (len(points), 1)
+        width, height = (self._info.width, self._info.height) if count is None else (len(points), 1)
         size = ctypes.c_size_t()
         with self._lock:
             pointer = _library.pureini_encode(
@@ -333,7 +344,7 @@ class PointcloudEncoder:
         is_bigendian: bool,
     ) -> tuple[np.ndarray, int | None, bool]:
         """The points as rows of bytes, and what `encode` returns as metadata."""
-        info = self.info
+        info = self._info
         count = info.width * info.height
         view = memoryview(cloud_data)
         if view.nbytes != count * info.point_step:
@@ -366,7 +377,7 @@ class PointcloudEncoder:
     def _replace_large_floats(self, points: np.ndarray) -> np.ndarray:
         """Cloudini stores a wrong number for these, also in the points after them: write NaN."""
         output = points
-        for point_field, limit in _float_limits(self.info):
+        for point_field, limit in _float_limits(self._info):
             is_too_large = np.abs(_column(points, point_field)) > limit
             if is_too_large.any():
                 if output is points:
@@ -376,7 +387,7 @@ class PointcloudEncoder:
 
     def _check_minimum_steps(self, points: np.ndarray, encoded: bytes) -> None:
         """Cloudini has no code for a step of -2^63, so it can write a cloud that it cannot read."""
-        for point_field in self.info.fields:
+        for point_field in self._info.fields:
             if point_field.type not in {FieldType.INT64, FieldType.UINT64}:
                 continue
             values = _column(points, point_field).view(np.int64)

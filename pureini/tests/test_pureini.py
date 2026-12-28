@@ -229,7 +229,26 @@ def work():
 threading.Thread(target=work, daemon=True).start()
 time.sleep(0.1)
 """
-    assert subprocess.run([sys.executable, "-c", script], check=False).returncode == 0
+    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True)
+    assert (result.returncode, result.stderr) == (0, b"")
+
+
+def test_encoding_info_takes_any_iterable_of_fields():
+    point_field = pureini.PointField("x")
+
+    assert pureini.EncodingInfo(iter([point_field])).fields == [point_field]
+    assert pureini.EncodingInfo(None).fields == []
+
+
+def test_encoder_info_is_a_copy():
+    encoder = pureini.PointcloudEncoder(
+        pureini.EncodingInfo([pureini.PointField("x")], width=1, point_step=4)
+    )
+    encoder.info.point_step = 8
+
+    assert encoder.info.point_step == 4
+    with pytest.raises(RuntimeError, match="has 8 bytes"):
+        encoder.encode(bytes(8))
 
 
 @pytest.mark.parametrize("version", [5, 6])
