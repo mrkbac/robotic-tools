@@ -20,10 +20,14 @@ from queue import SimpleQueue
 from typing import TYPE_CHECKING
 
 from rich.console import Console
+from rich.errors import MarkupError
 from rich.logging import RichHandler
+from rich.text import Text
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from rich.console import ConsoleRenderable
 
 OUT = Console()
 ERR = Console(stderr=True)
@@ -31,8 +35,17 @@ ERR = Console(stderr=True)
 _PACKAGE_LOGGER = "pymcap_cli"
 
 
+class _LogHandler(RichHandler):
+    def render_message(self, record: logging.LogRecord, message: str) -> ConsoleRenderable:
+        try:
+            return super().render_message(record, message)
+        except MarkupError:
+            # Exception texts and topics can contain brackets that are not markup.
+            return Text(message)
+
+
 def _create_handler(console: Console) -> RichHandler:
-    return RichHandler(
+    return _LogHandler(
         console=console,
         show_time=False,
         show_path=False,

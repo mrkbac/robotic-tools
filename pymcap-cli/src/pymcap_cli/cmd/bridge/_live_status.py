@@ -34,13 +34,18 @@ async def show_live_status(
         Live(console=console, auto_refresh=False, transient=transient) as live,
     ):
         drawn = None
+
+        def draw_if_changed(status: RenderableType) -> None:
+            nonlocal drawn
+            # Rendering also waits for the console's lock, which a stalled write holds.
+            lines = console.render_lines(status, pad=False)
+            if lines != drawn:
+                live.update(status, refresh=True)
+                drawn = lines
+
         try:
             while not done.is_set():
-                status = create_status()
-                lines = console.render_lines(status, pad=False)
-                if lines != drawn:
-                    await asyncio.to_thread(live.update, status, refresh=True)
-                    drawn = lines
+                await asyncio.to_thread(draw_if_changed, create_status())
                 try:
                     await asyncio.wait_for(done.wait(), timeout=interval)
                 except asyncio.TimeoutError:

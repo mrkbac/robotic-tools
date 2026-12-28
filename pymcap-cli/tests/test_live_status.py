@@ -175,3 +175,41 @@ def test_log_through_keeps_logs_on_stderr_without_a_terminal(
         logger.info("inside")
     assert output.getvalue() == ""
     assert "inside" in stderr_terminal.getvalue()
+
+
+@pytest.mark.usefixtures("stderr_terminal")
+def test_show_live_status_keeps_event_loop_running_when_a_log_line_stalls() -> None:
+    async def run() -> None:
+        output = _StalledTerminal()
+        output.is_flowing.set()
+        done = asyncio.Event()
+        task = asyncio.create_task(
+            show_live_status(_create_console(output), lambda: Text("same"), done, interval=0.01)
+        )
+        await _wait_for_text(output, "same")
+        output.is_flowing.clear()
+        # Releases the terminal even when the event loop is blocked.
+        release = threading.Timer(2, output.is_flowing.set)
+        release.start()
+        logger.info("logged while stalled")
+        try:
+            assert await asyncio.to_thread(output.has_blocked.wait, 5)
+            await asyncio.sleep(0.1)
+            assert not output.is_flowing.is_set()
+        finally:
+            release.cancel()
+            output.is_flowing.set()
+        done.set()
+        await task
+
+    asyncio.run(run())
+
+
+def test_log_through_survives_invalid_markup(stderr_terminal: io.StringIO) -> None:
+    output = io.StringIO()
+    with log_setup.log_through(_create_console(output)):
+        logger.warning("failed: [/CAM_FRONT/image]")
+        logger.warning("still logging")
+    assert "failed: [/CAM_FRONT/image]" in output.getvalue()
+    assert "still logging" in output.getvalue()
+    assert stderr_terminal.getvalue() == ""
