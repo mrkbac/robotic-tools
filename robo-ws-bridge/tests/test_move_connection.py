@@ -235,9 +235,10 @@ def test_move_connection_moves_a_nearly_full_queue() -> None:
             await lab.endpoint.advertise_channel(Channel(channel_id, "/odom", "cdr", "", schema))
         await _settle()
         lab.socket.can_send.clear()
-        payload = b"x" * 180_000
-        for timestamp in range(5):
+        payload = b"x" * 160_000
+        for timestamp in range(6):
             await lab.endpoint.publish_message(1, payload, timestamp_ns=timestamp)
+            await _settle()
         await lab.move()
         assert [state.close_task for state in lab.endpoint.connections] == [None]
         lab.socket.can_send.set()
@@ -250,7 +251,7 @@ def test_move_connection_moves_a_nearly_full_queue() -> None:
             for message in connection.sent
             if isinstance(message, bytes)
         ]
-        assert frames == [_frame(7, timestamp, payload) for timestamp in range(5)]
+        assert frames == [_frame(7, timestamp, payload) for timestamp in range(6)]
         await lab.close()
 
     _run(scenario)
