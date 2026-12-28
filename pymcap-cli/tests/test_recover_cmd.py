@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import small_mcap
 from pymcap_cli.cmd import recover_cmd
+from pymcap_cli.cmd._cli_options import CompressionName
 from pymcap_cli.cmd.recover_inplace_cmd import recover_inplace
 
 
@@ -82,7 +83,9 @@ def _write_chunked_mcap(path: Path, *, enable_crcs: bool = True) -> list[small_m
 
 
 @pytest.mark.parametrize("compression", ["none", "zstd"])
-def test_recover_drops_and_reports_chunk_with_wrong_crc(tmp_path: Path, compression: str):
+def test_recover_drops_and_reports_chunk_with_wrong_crc(
+    tmp_path: Path, compression: CompressionName
+):
     source = tmp_path / "in.mcap"
     _write_chunked_mcap(source)
     intact = _message_stream(source)
