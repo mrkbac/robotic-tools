@@ -238,9 +238,14 @@ class PointcloudEncoder:
         header = _yaml_to_info(_library.pureini_text().decode())
         # Not at exit, when a daemon thread can still be encoding.
         weakref.finalize(self, _library.pureini_free_encoder, encoder).atexit = False
-        for point_field, written in zip(info.fields, header.fields, strict=True):
-            if point_field.name != written.name:
-                raise RuntimeError(f"CloudINI cannot store the field name '{point_field.name}'")
+        names = [point_field.name for point_field in info.fields]
+        if (
+            names != [point_field.name for point_field in header.fields]
+            or info.encoding_config != header.encoding_config
+        ):
+            raise RuntimeError(
+                f"The CloudINI header cannot hold {names} or '{info.encoding_config}'"
+            )
         return encoder
 
     @property

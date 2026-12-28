@@ -198,7 +198,7 @@ def test_encoder_with_field_outside_the_point_raises():
 
 @pytest.mark.parametrize(
     ("name", "message"),
-    [("", "not a string"), ("a#b", "field name 'a#b'"), (" a", "field name ' a'")],
+    [("", "not a string"), ("a#b", "header cannot hold"), (" a", "header cannot hold")],
 )
 def test_encoder_rejects_names_that_the_header_cannot_hold(name: str, message: str):
     info = pureini.EncodingInfo([pureini.PointField(name)], width=1, point_step=4)
@@ -207,6 +207,14 @@ def test_encoder_rejects_names_that_the_header_cannot_hold(name: str, message: s
     with pytest.raises(RuntimeError, match=message):
         encoder.encode(bytes(4))
     assert encoder.preprocess(bytes(4)) == (bytes(4), None, False)
+
+
+@pytest.mark.parametrize("encoding_config", ["a#b", "a\n  - name: b"])
+def test_encoder_rejects_config_that_the_header_cannot_hold(encoding_config: str):
+    info = pureini.EncodingInfo(point_step=4, encoding_config=encoding_config)
+
+    with pytest.raises(RuntimeError):
+        pureini.PointcloudEncoder(info).encode(b"")
 
 
 def test_encoder_in_a_daemon_thread_survives_exit():

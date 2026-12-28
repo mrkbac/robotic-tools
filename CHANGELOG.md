@@ -43,11 +43,11 @@ User-facing notes for releases.
 - Lossy fields store NaN for values too large for the resolution. They were
   clamped to the largest number that fits. V6 keeps them as they are in the
   FLOAT32 fields of clouds that start with at least three of those.
-- Extra bytes at the end of a chunk are ignored, except in lossy V5 and V6 clouds
-  with integer fields.
+- Extra bytes at the end of a chunk are ignored in lossless clouds and in V3 and
+  V4.
 - Encoding raises an error for field names that the header cannot hold: empty
-  names and names with a `#`. Such a name in an existing cloud is cut at the `#`,
-  and a cloud with an empty name can no longer be read.
+  names and names with a `#`, a line break, or a space at either end. In existing
+  clouds, a name is cut at a `#`, and an empty name can no longer be read.
 - Runs on CPython only, not on PyPy.
 - Clouds with a V2 header whose width is 10 more than a multiple of 256 can no
   longer be read.
