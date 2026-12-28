@@ -20,6 +20,8 @@ updates:
       # cyclopts 5 changes CLI usage-error exit codes and needs Python 3.11+.
       - dependency-name: "cyclopts"
         update-types: ["version-update:semver-major"]
+      # Only used on NVIDIA Jetson devices, which CI can't test. Update it together with a try on one.
+      - dependency-name: "nvidia-nvjpeg"
     groups:
       python-deps:
         patterns:
