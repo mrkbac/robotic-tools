@@ -43,8 +43,12 @@ User-facing notes for releases.
 - Lossy fields store NaN for values too large for the resolution. They were
   clamped to the largest number that fits. V6 keeps them as they are in the
   FLOAT32 fields of clouds that start with at least three of those.
-- `PointcloudEncoder` checks its fields and version when it is created, not at
-  the first `encode`.
+- Extra bytes at the end of a chunk are ignored, except in lossy V5 and V6 clouds
+  with integer fields.
+- Encoding raises an error for field names that the header cannot hold: empty
+  names and names with a `#`. Such a name in an existing cloud is cut at the `#`,
+  and a cloud with an empty name can no longer be read.
+- Runs on CPython only, not on PyPy.
 - Clouds with a V2 header whose width is 10 more than a multiple of 256 can no
   longer be read.
 - Linux wheels need glibc 2.28 instead of 2.17.

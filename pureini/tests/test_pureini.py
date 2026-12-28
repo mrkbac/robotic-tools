@@ -1,6 +1,8 @@
 """Contracts of the Python API and of the checks around Cloudini."""
 
 import struct
+import subprocess
+import sys
 
 import pureini
 import pytest
@@ -184,11 +186,58 @@ def test_decoder_rejects_invalid_gorilla_window(stage: bytes, message: str):
 
 def test_encoder_without_point_step_raises():
     with pytest.raises(RuntimeError, match="point_step cannot be 0"):
-        pureini.PointcloudEncoder(pureini.EncodingInfo())
+        pureini.PointcloudEncoder(pureini.EncodingInfo()).encode(b"")
 
 
 def test_encoder_with_field_outside_the_point_raises():
-    info = pureini.EncodingInfo([pureini.PointField("x", 2)], point_step=4)
+    info = pureini.EncodingInfo([pureini.PointField("x", 2)], width=1, point_step=4)
 
     with pytest.raises(RuntimeError, match="does not fit in point_step"):
-        pureini.PointcloudEncoder(info)
+        pureini.PointcloudEncoder(info).encode(bytes(4))
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [("", "not a string"), ("a#b", "field name 'a#b'"), (" a", "field name ' a'")],
+)
+def test_encoder_rejects_names_that_the_header_cannot_hold(name: str, message: str):
+    info = pureini.EncodingInfo([pureini.PointField(name)], width=1, point_step=4)
+    encoder = pureini.PointcloudEncoder(info)
+
+    with pytest.raises(RuntimeError, match=message):
+        encoder.encode(bytes(4))
+    assert encoder.preprocess(bytes(4)) == (bytes(4), None, False)
+
+
+def test_encoder_in_a_daemon_thread_survives_exit():
+    script = """
+import threading, time, pureini
+info = pureini.EncodingInfo([pureini.PointField("x", 0, resolution=0.001)], 400000, 1, 4)
+encoder = pureini.PointcloudEncoder(info)
+encoder.encode(bytes(1600000))
+def work():
+    while True:
+        encoder.encode(bytes(1600000))
+threading.Thread(target=work, daemon=True).start()
+time.sleep(0.1)
+"""
+    assert subprocess.run([sys.executable, "-c", script], check=False).returncode == 0
+
+
+@pytest.mark.parametrize("version", [5, 6])
+def test_decoder_rejects_trailing_chunk_data(version: int):
+    info = pureini.EncodingInfo(
+        [pureini.PointField("ring", 0, pureini.FieldType.UINT16)],
+        width=1,
+        point_step=2,
+        compression_opt=pureini.CompressionOption.NONE,
+        version=version,
+    )
+    encoded = bytearray(pureini.PointcloudEncoder(info).encode(bytes(2)))
+    header_size = encoded.index(0) + 1
+    chunk_size = struct.unpack_from("<I", encoded, header_size)[0]
+    struct.pack_into("<I", encoded, header_size, chunk_size + 1)
+    encoded.append(0)
+
+    with pytest.raises(RuntimeError, match="trailing bytes"):
+        pureini.PointcloudDecoder().decode(encoded)

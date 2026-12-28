@@ -101,3 +101,26 @@ def test_decode_v2_with_missing_points_raises(point_count: int):
     assert decoded == points
     with pytest.raises(RuntimeError, match="fewer points"):
         PointcloudDecoder().decode(create_v2_header(info) + points[: point_count * 2])
+
+
+def test_decode_field_outside_the_point_raises():
+    info = EncodingInfo(
+        [PointField("x", 60, FieldType.FLOAT64)], width=64, point_step=64, version=2
+    )
+
+    with pytest.raises(RuntimeError, match="'x' is outside the point"):
+        PointcloudDecoder().decode(create_v2_header(info) + bytes(8192))
+
+
+def test_decode_invalid_header_raises():
+    unknown_type = EncodingInfo([PointField("x", 0, FieldType.UNKNOWN)], width=1, point_step=4)
+    too_large = EncodingInfo([], width=2**32 - 1, height=2**32 - 1, point_step=2**32 - 1)
+
+    for info in (unknown_type, too_large):
+        with pytest.raises(RuntimeError):
+            PointcloudDecoder().decode(create_v2_header(info))
+    with pytest.raises(RuntimeError, match="Invalid CloudINI header"):
+        PointcloudDecoder().decode(create_v2_header(too_large))
+    header = create_v2_header(EncodingInfo([PointField("x")], point_step=4))
+    with pytest.raises(RuntimeError, match="Invalid CloudINI header"):
+        PointcloudDecoder().decode(header.replace(b"x", b"\xff"))

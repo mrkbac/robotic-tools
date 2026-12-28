@@ -10,6 +10,7 @@ import weakref
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import IntEnum
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -90,6 +91,10 @@ _DTYPES = {
 # Cloudini multiplies by the inverse of the resolution, as a float32.
 _MIN_RESOLUTION = 2.0**-128
 _INT64_MIN = np.iinfo(np.int64).min
+
+if sys.implementation.name != "cpython":  # pragma: no cover
+    # `decode` writes into a bytes object, which PyPy copies.
+    raise ImportError("pureini needs CPython")
 
 _LIBRARY_NAME = "cloudini_c.dll" if sys.platform == "win32" else "cloudini_c.so"
 # An editable install has it in another folder than this file.
@@ -210,6 +215,13 @@ class PointcloudEncoder:
     """Encodes the clouds of a stream. V6 learns from each cloud what suits the next ones."""
 
     def __init__(self, info: EncodingInfo) -> None:
+        self.info = deepcopy(info)
+        self._lock = threading.Lock()
+
+    @cached_property
+    def _encoder(self) -> int:
+        """Created by the first `encode`, because `preprocess` also takes layouts it rejects."""
+        info = self.info
         if info.version not in range(3, 7):
             raise RuntimeError(f"Cannot write CloudINI version {info.version}: choose 3 to 6")
         if info.point_step == 0:
@@ -220,12 +232,16 @@ class PointcloudEncoder:
                 raise RuntimeError(
                     f"Field '{point_field.name}' has a resolution that is too small or not a number"
                 )
-        self.info = deepcopy(info)
-        self._lock = threading.Lock()
-        self._encoder = _library.pureini_create_encoder(_info_to_yaml(info).encode())
-        if not self._encoder:
+        encoder = _library.pureini_create_encoder(_info_to_yaml(info).encode())
+        if not encoder:
             raise _error()
-        weakref.finalize(self, _library.pureini_free_encoder, self._encoder)
+        header = _yaml_to_info(_library.pureini_text().decode())
+        # Not at exit, when a daemon thread can still be encoding.
+        weakref.finalize(self, _library.pureini_free_encoder, encoder).atexit = False
+        for point_field, written in zip(info.fields, header.fields, strict=True):
+            if point_field.name != written.name:
+                raise RuntimeError(f"CloudINI cannot store the field name '{point_field.name}'")
+        return encoder
 
     @property
     def header(self) -> bytes:
@@ -265,6 +281,8 @@ class PointcloudEncoder:
         With `return_metadata`, also return the new point count, or None if the points are
         the same, and whether invalid points were looked for.
         """
+        with self._lock:
+            encoder = self._encoder
         points, count, did_filter = self._prepare(
             cloud_data, drop_invalid=drop_invalid, sort_field=sort_field, is_bigendian=is_bigendian
         )
@@ -273,7 +291,7 @@ class PointcloudEncoder:
         size = ctypes.c_size_t()
         with self._lock:
             pointer = _library.pureini_encode(
-                self._encoder, width, height, points.ctypes.data, points.nbytes, size
+                encoder, width, height, points.ctypes.data, points.nbytes, size
             )
             if not pointer:
                 raise _error()
@@ -312,12 +330,13 @@ class PointcloudEncoder:
         """The points as rows of bytes, and what `encode` returns as metadata."""
         info = self.info
         count = info.width * info.height
-        if memoryview(cloud_data).nbytes != count * info.point_step:
+        view = memoryview(cloud_data)
+        if view.nbytes != count * info.point_step:
             raise RuntimeError(
-                f"The cloud has {memoryview(cloud_data).nbytes} bytes, but its point count, "
+                f"The cloud has {view.nbytes} bytes, but its point count, "
                 f"width * height, is {count} with {info.point_step} bytes each"
             )
-        points = np.ndarray((count, info.point_step), np.uint8, cloud_data)
+        points = np.ndarray((count, info.point_step), np.uint8, view)
         if is_bigendian:
             points = points.copy()
             for point_field in info.fields:
@@ -367,12 +386,15 @@ class PointcloudEncoder:
 
 class PointcloudDecoder:
     def decode(self, data: ReadableBuffer) -> tuple[bytes, EncodingInfo]:
-        encoded = np.frombuffer(data, np.uint8)
+        encoded = np.frombuffer(memoryview(data), np.uint8)
         if not _library.pureini_read_header(encoded.ctypes.data, encoded.nbytes):
             raise _error()
-        info = _yaml_to_info(_library.pureini_text().decode())
-        # New bytes that nothing else refers to yet, so the library can write into them.
-        cloud = bytes(info.width * info.height * info.point_step)
+        try:
+            info = _yaml_to_info(_library.pureini_text().decode())
+            # New bytes that nothing else refers to yet, so the library can write into them.
+            cloud = bytes(info.width * info.height * info.point_step)
+        except (KeyError, ValueError, OverflowError, MemoryError) as error:
+            raise RuntimeError(f"Invalid CloudINI header: {error!r}") from error
         if not _library.pureini_decode(encoded.ctypes.data, encoded.nbytes, cloud, len(cloud)):
             raise _error()
         return cloud, info

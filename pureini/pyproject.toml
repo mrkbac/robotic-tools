@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Typing :: Typed",
 ]
 
@@ -50,7 +51,7 @@ build = "cp313-*"
 archs = "auto64"
 build-frontend = "build[uv]"
 test-requires = ["pytest"]
-test-command = "python -m pytest {package}/tests -m 'not benchmark' -q"
+test-command = 'python -m pytest {package}/tests -m "not benchmark" -q'
 
 [tool.coverage.report]
 fail_under = 100

@@ -15,7 +15,7 @@ struct Encoder {
   std::vector<uint8_t> output;
 };
 
-// The error of the last call that failed in this thread, or the header that it read.
+// The error of the last call that failed in this thread, or the header that it read or will write.
 thread_local std::string text;
 
 template <typename Call>
@@ -42,6 +42,7 @@ Encoder* pureini_create_encoder(const char* yaml) {
   succeeds([&] {
     Cloudini::EncodingInfo info = Cloudini::EncodingInfoFromYAML(yaml);
     info.use_threads = false;
+    text = Cloudini::EncodingInfoToYAML(info);
     encoder = new Encoder{Cloudini::PointcloudEncoder(info), {}};
   });
   return encoder;
@@ -72,6 +73,12 @@ bool pureini_decode(const uint8_t* encoded, size_t size, uint8_t* cloud, size_t 
   return succeeds([&] {
     Cloudini::ConstBufferView input(encoded, size);
     const Cloudini::EncodingInfo info = Cloudini::DecodeHeader(input);
+    // Cloudini accepts these fields, and then writes outside the cloud.
+    for (const auto& field : info.fields) {
+      if (uint64_t{field.offset} + Cloudini::SizeOf(field.type) > info.point_step) {
+        throw std::runtime_error("Field '" + field.name + "' is outside the point");
+      }
+    }
     const auto decode = [&](size_t capacity) {
       Cloudini::PointcloudDecoder().decode(info, input, Cloudini::BufferView(cloud, capacity));
     };
