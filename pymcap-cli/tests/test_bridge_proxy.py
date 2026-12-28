@@ -203,8 +203,37 @@ def test_proxy_dashboard_renders_without_error() -> None:
                 console.print(panel)
             assert "bridge proxy" in capture.get()
             assert "disconnected" in capture.get()
+            # The box must not fill a wide terminal: it is redrawn over slow connections.
+            wide = Console(width=200)
+            with wide.capture() as capture:
+                wide.print(panel)
+            assert max(map(len, capture.get().splitlines())) < 80
         finally:
             await bridge.stop()
+
+    asyncio.run(run())
+
+
+def test_proxy_dashboard_run_clears_itself_when_cancelled() -> None:
+    async def run() -> None:
+        bridge = BridgeProxy(
+            upstream_url="ws://upstream:8765",
+            listen_host="127.0.0.1",
+            listen_port=8766,
+            config=_proxy_config(),
+        )
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, width=80, height=20, _environ={})
+        task = asyncio.create_task(ProxyDashboard(bridge, console).run())
+        try:
+            await _wait_for(lambda: "Adaptive downgraded" in output.getvalue())
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await bridge.stop()
+        # Rich ends a transient display by erasing it line by line.
+        assert output.getvalue().endswith("\x1b[1A\x1b[2K" * 11)
 
     asyncio.run(run())
 

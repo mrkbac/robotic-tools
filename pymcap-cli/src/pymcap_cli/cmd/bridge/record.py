@@ -9,7 +9,6 @@ from typing import Annotated
 
 from cyclopts import Parameter
 from rich.console import Group, RenderableType
-from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 from robo_ws_bridge import WebSocketBridgeClient
@@ -37,6 +36,7 @@ from pymcap_cli.cmd._cli_options import (
     ProgressOption,
     TopicOption,
 )
+from pymcap_cli.cmd.bridge._live_status import show_live_status
 from pymcap_cli.cmd.bridge._shared import (
     ChannelSubscriptionManager,
     console,
@@ -210,7 +210,6 @@ async def _record_async(
     chunk_size: int,
     compression_choice: CompressionName,
     connect_timeout: float,
-    refresh_interval: float,
     show_status: bool,
 ) -> int:
     client = WebSocketBridgeClient(url, min_retry_delay=0.2, max_retry_delay=2.0)
@@ -263,25 +262,18 @@ async def _record_async(
                     if not show_status:
                         await done.wait()
                         return
-                    with Live(console=console, refresh_per_second=4) as live:
-                        while not done.is_set():
-                            elapsed = time.monotonic() - start
-                            live.update(
-                                _build_record_status(
-                                    url=url,
-                                    output=output,
-                                    recorder=recorder,
-                                    elapsed=elapsed,
-                                    duration=duration,
-                                    message_limit=message_limit,
-                                )
-                            )
-                            try:
-                                await asyncio.wait_for(
-                                    asyncio.shield(done.wait()), timeout=refresh_interval
-                                )
-                            except asyncio.TimeoutError:
-                                continue
+                    await show_live_status(
+                        console,
+                        lambda: _build_record_status(
+                            url=url,
+                            output=output,
+                            recorder=recorder,
+                            elapsed=time.monotonic() - start,
+                            duration=duration,
+                            message_limit=message_limit,
+                        ),
+                        done,
+                    )
 
                 try:
                     await _wait_for_done_with_status()
@@ -385,7 +377,6 @@ def record(
     selector = TopicSelector(message_filter=message_filter)
 
     url = to_ws_url(target)
-    refresh_interval = 0.25
 
     try:
         return asyncio.run(
@@ -398,7 +389,6 @@ def record(
                 chunk_size=chunk_size,
                 compression_choice=compression,
                 connect_timeout=connect_timeout,
-                refresh_interval=refresh_interval,
                 show_status=progress,
             )
         )
