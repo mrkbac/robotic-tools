@@ -225,6 +225,37 @@ def test_move_connection_keeps_queued_control_messages_in_order() -> None:
     _run(scenario)
 
 
+def test_move_connection_moves_a_nearly_full_queue() -> None:
+    async def scenario() -> None:
+        lab = _Lab()
+        await lab.subscribe()
+        lab.session.can_send.clear()
+        for channel_id in (2, 3):  # the first is on its way, the second waits
+            schema = "x" * 300_000
+            await lab.endpoint.advertise_channel(Channel(channel_id, "/odom", "cdr", "", schema))
+        await _settle()
+        lab.socket.can_send.clear()
+        payload = b"x" * 180_000
+        for timestamp in range(5):
+            await lab.endpoint.publish_message(1, payload, timestamp_ns=timestamp)
+        await lab.move()
+        assert [state.close_task for state in lab.endpoint.connections] == [None]
+        lab.socket.can_send.set()
+        lab.session.can_send.set()
+        await _settle()
+
+        frames = [
+            message
+            for connection in (lab.socket, lab.session)
+            for message in connection.sent
+            if isinstance(message, bytes)
+        ]
+        assert frames == [_frame(7, timestamp, payload) for timestamp in range(5)]
+        await lab.close()
+
+    _run(scenario)
+
+
 def test_move_connection_drops_subscriptions_that_ended_meanwhile() -> None:
     async def scenario() -> None:
         lab = _Lab()

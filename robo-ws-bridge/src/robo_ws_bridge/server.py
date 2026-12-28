@@ -1033,10 +1033,11 @@ class WebSocketBridgeEndpoint:
         if is_target_open:
             source.subscriptions.clear()
             target.subscriptions.update(moved)
-            source.outbox.move_data_to(target.outbox)
             self._connections.pop(source.websocket, None)
             message = json.dumps({"op": JsonOpCodes.CONNECTION_MOVED.value})
+            # Before the moved frames, which may fill the queue up to its limit.
             self._queue_json_frame(target, message)
+            source.outbox.move_data_to(target.outbox)
             self._queue_json_frame(source, message)
             Logger.info("Client moved to WebTransport: %s", target.websocket.remote_address)
         await self._notify_unsubscribed(

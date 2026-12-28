@@ -10,10 +10,10 @@ import urllib.error
 import urllib.request
 from contextlib import closing, suppress
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import urlencode
 
-import pymcap_cli.cmd.bridge._playback as _playbackfrom unittest.mock import AsyncMock
-
+import pymcap_cli.cmd.bridge._playback as _playback
 import pytest
 import small_mcap.mcap_file as mcap_file_module
 from pymcap_cli.cmd.bridge._library import (
@@ -1152,7 +1152,8 @@ def test_recording_session_recovers_once_and_reuses_reader_for_seek(
             assert session.supports_playback_controls is True
             assert session._recordings is not None
             assert session._recordings[0].is_recovered is True
-            return session.endpoint._server_info(ConnectionState(websocket=AsyncMock()))["capabilities"], statuses
+            info = session.endpoint._server_info(ConnectionState(websocket=AsyncMock()))
+            return info["capabilities"], statuses
         finally:
             await session.close()
 
@@ -1183,8 +1184,9 @@ def test_recording_session_uses_sequential_autoplay_without_indexes(tmp_path: Pa
         )
         try:
             assert session._recordings is not None
+            info = session.endpoint._server_info(ConnectionState(websocket=AsyncMock()))
             return (
-                session.endpoint._server_info(ConnectionState(websocket=AsyncMock()))["capabilities"],
+                info["capabilities"],
                 session.supports_playback_controls,
                 session.loop,
                 len(list(session._recordings[0].read_message())),
