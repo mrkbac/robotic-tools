@@ -48,9 +48,10 @@ User-facing notes for releases.
 - `bridge proxy` with `ffmpeg-cli` sent every video frame several frames late and
   with the timestamp of a later one.
 - `video` keeps the recorded time between frames with every encoder, and only
-  picks hardware encoders that work on the machine. `--quality` is now a constant
-  quality (CRF) with every encoder. PyAV mapped it to one of a few bitrates, so MP4
-  files are much smaller at the default and larger at 18 and below.
+  picks hardware encoders that work on the machine. `--quality` and
+  `--crf` now set a constant quality, except on VideoToolbox. PyAV turned them into
+  a few fixed bitrates, the same one for all three `--quality` presets. MP4 files are
+  much smaller with the presets, and larger with `--crf 18` or lower.
 
 ### mcap-codec-support
 

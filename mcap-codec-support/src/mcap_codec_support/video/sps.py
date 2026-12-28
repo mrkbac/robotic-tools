@@ -8,6 +8,7 @@ _ASPECT_RATIO_EXTENDED = 255
 # general_profile_space up to the last reserved bit, without general_level_idc.
 _H265_PROFILE_BITS = 88
 _H265_MAX_SUB_LAYERS = 8
+_SLICE_TYPE_MAX_BYTES = 16
 
 
 class _BitReader:
@@ -42,8 +43,19 @@ class _BitReader:
             self.unsigned()
 
 
-def h264_sps_to_reorder_frames(sps: bytes) -> int:
-    """Return ``max_num_reorder_frames``, or 0 if the stream does not state it."""
+def is_h264_b_slice(nal_unit: bytes) -> bool:
+    """Whether a coded slice, given from its NAL header on, is predicted both ways."""
+    try:
+        reader = _BitReader(nal_unit[:_SLICE_TYPE_MAX_BYTES])
+        reader.bits(8)  # NAL header
+        reader.unsigned()  # first_mb_in_slice
+        return reader.unsigned() % 5 == 1
+    except ValueError:
+        return False
+
+
+def h264_sps_to_reorder_frames(sps: bytes) -> int | None:
+    """Return ``max_num_reorder_frames``, or None if the stream does not state it."""
     reader = _BitReader(sps)
     reader.bits(8)  # NAL header
     profile = reader.bits(8)
@@ -75,7 +87,7 @@ def h264_sps_to_reorder_frames(sps: bytes) -> int:
     reader.flag()
     if reader.flag():
         reader.skip_unsigned(4)  # cropping
-    return _h264_vui_to_reorder_frames(reader) if reader.flag() else 0
+    return _h264_vui_to_reorder_frames(reader) if reader.flag() else None
 
 
 def _skip_h264_scaling_list(reader: _BitReader, size: int) -> None:
@@ -86,7 +98,7 @@ def _skip_h264_scaling_list(reader: _BitReader, size: int) -> None:
             return
 
 
-def _h264_vui_to_reorder_frames(reader: _BitReader) -> int:
+def _h264_vui_to_reorder_frames(reader: _BitReader) -> int | None:
     if reader.flag() and reader.bits(8) == _ASPECT_RATIO_EXTENDED:
         reader.bits(32)
     if reader.flag():  # overscan
@@ -108,7 +120,7 @@ def _h264_vui_to_reorder_frames(reader: _BitReader) -> int:
         reader.flag()
     reader.flag()  # pic_struct_present_flag
     if not reader.flag():  # bitstream_restriction_flag
-        return 0
+        return None
     reader.flag()
     reader.skip_unsigned(4)
     return reader.unsigned()

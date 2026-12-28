@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 from mcap_codec_support.video.ffmpeg import check_encoder_cli, find_ffmpeg, find_ffprobe
-from mcap_codec_support.video.sps import h264_sps_to_reorder_frames, h265_sps_to_reorder_frames
+from mcap_codec_support.video.sps import (
+    h264_sps_to_reorder_frames,
+    h265_sps_to_reorder_frames,
+    is_h264_b_slice,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -45,12 +49,12 @@ _H265_PROFILE = _u(1, 88)
 
 
 def test_h264_sps_to_reorder_frames_without_usability_information() -> None:
-    assert h264_sps_to_reorder_frames(_nal(_h264_header(66), _H264_FRAME, "0")) == 0
+    assert h264_sps_to_reorder_frames(_nal(_h264_header(66), _H264_FRAME, "0")) is None
 
 
 def test_h264_sps_to_reorder_frames_without_restriction() -> None:
     vui = "1" + "0" * 9
-    assert h264_sps_to_reorder_frames(_nal(_h264_header(77), _H264_FRAME, vui)) == 0
+    assert h264_sps_to_reorder_frames(_nal(_h264_header(77), _H264_FRAME, vui)) is None
 
 
 def test_h264_sps_to_reorder_frames_reads_every_optional_field() -> None:
@@ -75,6 +79,17 @@ def test_h264_sps_to_reorder_frames_reads_every_optional_field() -> None:
     sps = _nal(_h264_header(244), high, frame, vui, _H264_RESTRICTION)
 
     assert h264_sps_to_reorder_frames(sps) == 3
+
+
+@pytest.mark.parametrize(
+    ("slice_type", "expected"), [(0, False), (1, True), (2, False), (5, False), (6, True)]
+)
+def test_is_h264_b_slice(slice_type: int, expected: bool) -> None:
+    assert is_h264_b_slice(_nal(_u(0x01, 8), _golomb(0, slice_type))) is expected
+
+
+def test_is_h264_b_slice_of_a_truncated_slice() -> None:
+    assert not is_h264_b_slice(b"\x01")
 
 
 @pytest.mark.parametrize("has_layer_info", [True, False])

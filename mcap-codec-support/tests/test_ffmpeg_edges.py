@@ -963,13 +963,15 @@ def test_ffmpeg_decompressor_reports_a_damaged_first_keyframe(
     old[0] = old[0][: slice_start + 6]
     new = _encode_solid(encoder_name, [_BLUE, _GRAY])
 
-    by_index = {index: frame for frame, index in _decompress_all(old + new, codec)}
+    paired = _decompress_all(old + new, codec)
 
-    assert 0 not in by_index
-    assert max(by_index) == 5
-    assert _center(by_index[3]) == pytest.approx(_COLORS[1], abs=12)
-    assert _center(by_index[4]) == pytest.approx(_BLUE, abs=12)
-    assert _center(by_index[5]) == pytest.approx(_GRAY, abs=12)
+    # Which frames of the damaged group are shown depends on the decoder.
+    indexes = [index for _, index in paired]
+    assert indexes[-2:] == [4, 5]
+    assert 0 not in indexes
+    colors = [*_COLORS[:2] * 2, _BLUE, _GRAY]
+    for frame, index in paired:
+        assert _center(frame) == pytest.approx(colors[index], abs=12)
 
 
 @needs_ffmpeg
@@ -1037,6 +1039,33 @@ def test_ffmpeg_decompressor_reports_a_damaged_first_keyframe_with_b_frames() ->
     by_index = {index: _center(frame)[0] for frame, index in _decompress_all(intact, "h264")}
 
     assert [by_index[index] for index in range(8, 24)] == pytest.approx(shades[8:], abs=6)
+
+
+@pytest.mark.parametrize(
+    ("packet_indexes", "expected"),
+    [
+        # ffmpeg returns the first image at once and the others one packet late.
+        ([0, 2, 3, 4, 5], [0, 0, 0, 0, 0]),
+        # The first group is damaged: ffmpeg already waits at the first image.
+        ([5, 6, 7], [4, 0, 0]),
+    ],
+)
+def test_ffmpeg_decompressor_keeps_timestamps_when_b_frames_are_not_announced(
+    packet_indexes: list[int], expected: list[int]
+) -> None:
+    decoder = ffmpeg.FFmpegVideoDecompressor("raw")
+    decoder._codec_family = "h264"
+    decoder._reorder_frames = None
+    decoder._first_image_packet = 0
+    decoder._has_b_slices = True
+    image = DecompressedFrame(data=b"", width=1, height=1, is_jpeg=False)
+
+    skipped = [
+        decoder._with_skipped_packets(ffmpeg._DecodedFrame(image, index)).skipped_packets
+        for index in packet_indexes
+    ]
+
+    assert skipped == expected
 
 
 def test_ffmpeg_decompressor_starts_with_an_unreadable_parameter_set() -> None:

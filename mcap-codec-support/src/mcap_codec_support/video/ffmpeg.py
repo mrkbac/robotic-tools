@@ -33,7 +33,11 @@ from mcap_codec_support.video.common import (
 from mcap_codec_support.video.common import (
     resolve_encoder as _resolve_encoder,
 )
-from mcap_codec_support.video.sps import h264_sps_to_reorder_frames, h265_sps_to_reorder_frames
+from mcap_codec_support.video.sps import (
+    h264_sps_to_reorder_frames,
+    h265_sps_to_reorder_frames,
+    is_h264_b_slice,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -983,6 +987,7 @@ class _PacketContent:
     sps: bytes | None
     """Sequence parameter set, without its start code."""
     has_slice: bool
+    has_b_slice: bool = False
 
 
 def _inspect_packet(packet: bytes, codec_family: str) -> _PacketContent:
@@ -1001,7 +1006,11 @@ def _inspect_packet(packet: bytes, codec_family: str) -> _PacketContent:
             else nal_type in _H264_VCL_TYPES
         )
         if is_slice:
-            return _PacketContent(sps, has_slice=True)
+            return _PacketContent(
+                sps,
+                has_slice=True,
+                has_b_slice=codec_family == "h264" and is_h264_b_slice(packet[header_pos:]),
+            )
         end = packet.find(_START_CODE_3, header_pos)
         if nal_type == _SPS_NAL_TYPES[codec_family]:
             # A longer start code leaves its first zero on the previous unit.
@@ -1010,7 +1019,11 @@ def _inspect_packet(packet: bytes, codec_family: str) -> _PacketContent:
     return _PacketContent(sps, has_slice=False)
 
 
-def _sps_to_reorder_frames(sps: bytes, codec_family: str) -> int:
+# Deeper reordering needs more B-frames in a row than encoders use by default.
+_MAX_UNSTATED_REORDER_FRAMES = 2
+
+
+def _sps_to_reorder_frames(sps: bytes, codec_family: str) -> int | None:
     try:
         if codec_family == "h265":
             return h265_sps_to_reorder_frames(sps)
@@ -1143,7 +1156,8 @@ class FFmpegVideoDecompressor:
         self._packets_answered = 0
         # Images leave a decoder that reorders frames this many packets late.
         self._reorder_delay: int | None = None
-        self._reorder_frames = 0
+        self._reorder_frames: int | None = 0
+        self._has_b_slices = False
         self._first_image_packet: int | None = None
 
     def _format_packet(self, video_data: bytes, codec_family: str) -> bytes:
@@ -1204,7 +1218,14 @@ class FFmpegVideoDecompressor:
             if self._reorder_delay is None:
                 # A longer gap means that damaged packets came first.
                 gap = decoded.packet_index - (self._first_image_packet or 0)
-                self._reorder_delay = max(0, min(gap, self._reorder_frames))
+                reorder_frames = self._reorder_frames
+                if reorder_frames is None:
+                    reorder_frames = int(self._has_b_slices)
+                self._reorder_delay = max(0, min(gap, reorder_frames))
+            elif self._reorder_frames is None and self._has_b_slices:
+                # ffmpeg finds out about the reordering as it goes, and starts to wait.
+                delay = min(decoded.packet_index - position, _MAX_UNSTATED_REORDER_FRAMES)
+                self._reorder_delay = max(self._reorder_delay, delay)
             position = max(position, decoded.packet_index - self._reorder_delay)
         skipped = self._unreported_packets + position - self._packets_answered
         self._unreported_packets = 0
@@ -1215,9 +1236,11 @@ class FFmpegVideoDecompressor:
         codec_family = _codec_family(codec)
         sps: bytes | None = None
         has_slice = True
+        has_b_slice = False
         if codec_family in _SPS_NAL_TYPES:
             content = _inspect_packet(video_data, codec_family)
             sps, has_slice = content.sps, content.has_slice
+            has_b_slice = content.has_b_slice
 
         if self._process is not None and (
             self._codec_family != codec_family
@@ -1252,6 +1275,7 @@ class FFmpegVideoDecompressor:
             ) from exc
         if has_slice and self._first_image_packet is None:
             self._first_image_packet = self._packets_written
+        self._has_b_slices |= has_b_slice
         self._packets_written += 1
 
         if self._pending_frames:
