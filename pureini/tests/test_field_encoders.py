@@ -674,3 +674,14 @@ assert "zstandard" not in sys.modules
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+def test_encode_with_chunks_too_large_for_lz4_raises(version: int):
+    fields = [PointField(f"field_{index}", 0, FieldType.UINT16) for index in range(6600)]
+    info = EncodingInfo(
+        fields, 32768, 1, 2, EncodingOptions.LOSSY, CompressionOption.LZ4, version=version
+    )
+
+    with pytest.raises(RuntimeError, match="too large for LZ4"):
+        PointcloudEncoder(info).encode(bytes(65536))

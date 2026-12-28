@@ -7,6 +7,7 @@ fn main() {
     let vendor = Path::new("vendor/cloudini");
     println!("cargo::rerun-if-changed=vendor");
     println!("cargo::rerun-if-changed=src/shim.cpp");
+    println!("cargo::rerun-if-changed=src/msvc.h");
 
     let sources: Vec<PathBuf> = vendor
         .join("src")
@@ -35,14 +36,14 @@ fn main() {
     let architecture = env::var("CARGO_CFG_TARGET_ARCH").expect("set by cargo");
     let compiler = env::var("CARGO_CFG_TARGET_ENV").expect("set by cargo");
     match (architecture.as_str(), compiler.as_str()) {
-        // MSVC always has the intrinsics, but does not say so.
-        ("x86_64", "msvc") => {
-            build.define("__SSE4_1__", None).flag("/EHsc");
+        (_, "msvc") => {
+            // MSVC includes this header before every source.
+            build.include("src").flag("/FImsvc.h").flag("/EHsc");
         }
         ("x86_64", _) => {
             build.flag("-msse4.1");
         }
-        ("aarch64", compiler) if compiler != "msvc" => {
+        ("aarch64", _) => {
             build
                 .include("vendor/sse2neon")
                 .define("CLOUDINI_USE_SSE2NEON", None);

@@ -47,7 +47,11 @@ struct RawEncoder {
 unsafe extern "C" {
     fn pureini_encoder_new(info: *const CInfo, error: *mut ErrorText) -> *mut RawEncoder;
     fn pureini_encoder_free(encoder: *mut RawEncoder);
-    fn pureini_max_payload_size(encoder: *const RawEncoder, points: usize) -> usize;
+    fn pureini_max_payload_size(
+        encoder: *const RawEncoder,
+        points: usize,
+        error: *mut ErrorText,
+    ) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn pureini_encode(
         encoder: *mut RawEncoder,
@@ -158,10 +162,14 @@ impl Encoder {
         }
         let cloud_data = replace_out_of_range_floats(info, cloud_data);
 
-        let capacity = unsafe { pureini_max_payload_size(self.0.as_ptr(), point_count) };
+        let mut error = ErrorText::new();
+        let capacity =
+            unsafe { pureini_max_payload_size(self.0.as_ptr(), point_count, &raw mut error) };
+        if capacity == usize::MAX {
+            return Err(error.into());
+        }
         let mut output: Vec<u8> = Vec::with_capacity(header.len() + capacity);
         output.extend_from_slice(header);
-        let mut error = ErrorText::new();
         let size = unsafe {
             pureini_encode(
                 self.0.as_ptr(),
@@ -291,6 +299,18 @@ fn read<const N: usize, T>(data: &[u8], start: usize, convert: impl Fn([u8; N]) 
 /// Decodes a payload without its header. Bytes of a point that no field covers are not written.
 pub fn decode(info: &EncodingInfo, payload: &[u8], output: &mut [u8]) -> Result<()> {
     validate_info(info)?;
+    // A version 2 payload has no point count, and the C++ decoder accepts one with too few points. With room for
+    // one point less it fails if the payload is complete.
+    if info.version == 2
+        && let Some(shorter) = output.len().checked_sub(info.point_step as usize)
+        && decode_native(info, payload, &mut output[..shorter]).is_ok()
+    {
+        return Err("CloudINI version 2 payload has fewer points than its header".to_owned());
+    }
+    decode_native(info, payload, output)
+}
+
+fn decode_native(info: &EncodingInfo, payload: &[u8], output: &mut [u8]) -> Result<()> {
     let mut error = ErrorText::new();
     let is_decoded = with_c_info(info, |info| unsafe {
         pureini_decode(

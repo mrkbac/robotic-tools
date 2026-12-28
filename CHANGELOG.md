@@ -38,7 +38,10 @@ User-facing notes for releases.
 - Reads CloudINI V7, which Cloudini 1.6 writes with its lidar model.
 - No longer writes CloudINI V2. Reading it still works.
 - Lossy fields store NaN for values too large for the resolution. They were
-  clamped to the largest number that fits.
+  clamped to the largest number that fits. V6 keeps them as they are in the
+  FLOAT32 fields of clouds that start with at least three of those.
+- `PointcloudEncoder` checks its fields and version when it is created, not at
+  the first `encode`.
 - Building from source needs a C++20 compiler besides Rust.
 
 ## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0

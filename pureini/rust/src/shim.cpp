@@ -74,8 +74,14 @@ void pureini_encoder_free(Cloudini::PointcloudEncoder* encoder) {
   delete encoder;
 }
 
-size_t pureini_max_payload_size(const Cloudini::PointcloudEncoder* encoder, size_t points) {
-  return Cloudini::MaxCompressedSize(encoder->getEncodingInfo(), points, false);
+// SIZE_MAX with an error if the chunks are too large.
+size_t pureini_max_payload_size(const Cloudini::PointcloudEncoder* encoder, size_t points, ErrorText* error) {
+  try {
+    return Cloudini::MaxCompressedSize(encoder->getEncodingInfo(), points, false);
+  } catch (const std::exception& exception) {
+    error->set(exception.what());
+    return SIZE_MAX;
+  }
 }
 
 // The size of the payload, written to `output` without a header, or SIZE_MAX with an error.

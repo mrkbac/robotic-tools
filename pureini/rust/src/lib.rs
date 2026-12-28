@@ -273,11 +273,12 @@ impl PyPointcloudEncoder {
     #[new]
     fn new(py: Python<'_>, info: Py<PyEncodingInfo>) -> PyResult<Self> {
         let core_info = info.borrow(py).to_core(py)?;
+        let native = cloudini::Encoder::new(&core_info).map_err(PyRuntimeError::new_err)?;
         Ok(Self {
             info,
             core_info,
             header: OnceLock::new(),
-            native: Mutex::new(None),
+            native: Mutex::new(Some(native)),
         })
     }
 
@@ -461,12 +462,7 @@ impl PyPointcloudEncoder {
 
     fn header_bytes(&self) -> Result<&[u8], String> {
         if self.header.get().is_none() {
-            let header_encoding = if self.core_info.version == 2 {
-                codec::HeaderEncoding::Binary
-            } else {
-                codec::HeaderEncoding::Yaml
-            };
-            let header = codec::encode_header(&self.core_info, header_encoding)?;
+            let header = codec::encode_header(&self.core_info, codec::HeaderEncoding::Yaml)?;
             let _ = self.header.set(header);
         }
         Ok(self

@@ -57,7 +57,8 @@ bytes directly even when preprocessing is enabled. `output_point_count` is
 never changes, and transformed clouds are one row high.
 
 Lossy fields store NaN for infinite values and for values too large for the
-resolution, except the leading FLOAT32 fields of V6 clouds, which keep them. A
+resolution. V6 clouds that start with at least three lossy FLOAT32 fields keep
+them in every FLOAT32 field. A
 64-bit integer field with a step of exactly -2^63 can raise an error.
 
 Source point data is little-endian by default. Pass `is_bigendian=True` to
