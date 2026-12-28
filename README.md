@@ -31,6 +31,8 @@ uv add pymcap-cli
 
 See the full command reference in [pymcap-cli/README.md](pymcap-cli/README.md).
 
+Want to look at a recording instead? Open it in [Digitalis](https://digitalis.marko.im/), in your browser, with no account. Files stay on your computer.
+
 ## Supporting packages
 
 The workspace also ships the libraries pymcap-cli is built on. Each is usable standalone.
