@@ -264,10 +264,10 @@ def _import_listed_commands(tokens: list[str]) -> None:
     Cyclopts can't describe a command that is not imported yet. When the tokens name a single
     command there is nothing to list, and all other commands stay unimported.
     """
-    command_chain, apps, _unused_tokens = app.parse_commands(tokens)
-    is_help = bool(command_chain) and command_chain[-1] in app.help_flags
-    listed_app = apps[-2] if is_help else apps[-1]
-    listed_app.resolved_commands()
+    # Flags such as `--help` may stand before, between, or after the names.
+    names = [token for token in tokens if not token.startswith("-")]
+    _command_chain, apps, _unused_tokens = app.parse_commands(names)
+    apps[-1].resolved_commands()
 
 
 def main() -> None:
