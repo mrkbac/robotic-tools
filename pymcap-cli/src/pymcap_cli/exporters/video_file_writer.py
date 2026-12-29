@@ -5,101 +5,85 @@ from __future__ import annotations
 import contextlib
 import subprocess
 import threading
-from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 from mcap_codec_support.video.common import (
     EncoderBackend,
     EncoderConfig,
-    EncoderMode,
     VideoCodec,
     VideoEncoderError,
     build_encoder_options,
-    get_encoder_options,
     raw_image_to_buffer,
     resolve_encoder_for_backend,
 )
+from mcap_codec_support.video.compression import decode_image_to_rgb24
 from mcap_codec_support.video.ffmpeg import (
+    FFMPEG_MISSING,
     ROS_ENCODING_TO_PIX_FMT,
-    check_encoder_cli,
     find_ffmpeg,
-    probe_image_dimensions,
+    frame_sync_args,
+    probe_encoder_cli,
 )
-from mcap_codec_support.video.schemas import COMPRESSED_SCHEMAS, IMAGE_SCHEMAS, RAW_SCHEMAS
+from mcap_codec_support.video.schemas import COMPRESSED_SCHEMAS, IMAGE_SCHEMAS
+
+from pymcap_cli.exporters._matroska import matroska_frame_header, matroska_header
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Callable
     from pathlib import Path
 
-    from av import VideoFrame
     from mcap_codec_support._protocols import CompressedImageMsg, RawImageMessage
 
-
-class _VideoFileStrategy(Protocol):
-    config: EncoderConfig
-
-    def write_compressed(self, data: bytes, log_time_ns: int) -> None: ...
-
-    def write_raw(self, data: bytes, log_time_ns: int) -> None: ...
-
-    def write_frame(self, frame: VideoFrame, log_time_ns: int) -> None: ...
-
-    def close(self) -> int: ...
+_GOP_SIZE = 60
+# FFmpeg's MP4 writer loses the timing after a frame of 2**31 microseconds or more.
+_MAX_FRAME_DURATION_US = 2_000_000_000
+_MAX_GAP_US = 24 * 3600 * 1_000_000
 
 
-_TARGET_BITRATE_BY_QUALITY: tuple[tuple[int, int], ...] = (
-    (20, 10_000_000),
-    (25, 5_000_000),
-    (10**6, 2_000_000),
-)
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    """Tightly packed pixels."""
+
+    pix_fmt: str
+    width: int
+    height: int
+    data: bytes
 
 
-def _bitrate_for(quality: int) -> int:
-    for threshold, bitrate in _TARGET_BITRATE_BY_QUALITY:
-        if quality <= threshold:
-            return bitrate
-    return _TARGET_BITRATE_BY_QUALITY[-1][1]
-
-
-def _decode_compressed_frame(data: bytes) -> VideoFrame:
-    from mcap_codec_support.video.pyav import decode_compressed_frame  # noqa: PLC0415
-
-    return decode_compressed_frame(data)
-
-
-def _raw_image_to_frame(decoded: RawImageMessage) -> VideoFrame:
-    from mcap_codec_support.video.pyav import raw_image_to_frame  # noqa: PLC0415
-
-    return raw_image_to_frame(decoded)
-
-
-def _pack_raw_image_bytes(decoded: RawImageMessage, *, width: int, height: int) -> bytes:
-    """Pack raw ROS Image bytes to the exact frame size expected by ffmpeg."""
+def _pack_raw_image(decoded: RawImageMessage) -> _Frame:
+    """Drop the row padding of a raw ROS Image."""
     buffer = raw_image_to_buffer(decoded)
-    if width > buffer.width or height > buffer.height:
-        raise VideoEncoderError(
-            f"Cannot pack {buffer.width}x{buffer.height} frame as larger {width}x{height}"
+    data = buffer.data[: buffer.step * buffer.height]
+    if buffer.step != buffer.row_bytes:
+        data = b"".join(
+            data[start : start + buffer.row_bytes] for start in range(0, len(data), buffer.step)
         )
+    pix_fmt = ROS_ENCODING_TO_PIX_FMT[buffer.encoding]
+    return _Frame(pix_fmt, buffer.width, buffer.height, data)
 
-    bytes_per_pixel = buffer.row_bytes // buffer.width
-    dst_row_bytes = width * bytes_per_pixel
 
-    if width == buffer.width and height == buffer.height and buffer.step == dst_row_bytes:
-        return buffer.data[: dst_row_bytes * height]
+def _decode_message(decoded: RawImageMessage | CompressedImageMsg, schema_name: str) -> _Frame:
+    if schema_name in COMPRESSED_SCHEMAS:
+        data, width, height = decode_image_to_rgb24(bytes(decoded.data))
+        return _Frame("rgb24", width, height, data)
+    return _pack_raw_image(cast("RawImageMessage", decoded))
 
-    packed = bytearray(dst_row_bytes * height)
-    offset = 0
-    for row in range(height):
-        start = row * buffer.step
-        end = start + dst_row_bytes
-        packed[offset : offset + dst_row_bytes] = buffer.data[start:end]
-        offset += dst_row_bytes
-    return bytes(packed)
+
+def _convert_frame(frame: _Frame, *, pix_fmt: str, width: int, height: int) -> _Frame:
+    """Resize and convert a frame that differs from the one the video started with."""
+    from PIL import Image  # noqa: PLC0415
+
+    modes = {"rgb24": ("RGB", "RGB"), "bgr24": ("RGB", "BGR"), "gray": ("L", "L")}
+    mode, raw_mode = modes[frame.pix_fmt]
+    image = Image.frombytes(mode, (frame.width, frame.height), frame.data, "raw", raw_mode)
+    target_mode, target_raw_mode = modes[pix_fmt]
+    image = image.convert(target_mode).resize((width, height), Image.Resampling.BILINEAR)
+    return _Frame(pix_fmt, width, height, image.tobytes("raw", target_raw_mode))
 
 
 class FFmpegMp4Encoder:
-    """Encode a stream of frames to an MP4 file via an ffmpeg subprocess."""
+    """Encode timestamped raw frames to an MP4 file via an ffmpeg subprocess."""
 
     def __init__(
         self,
@@ -109,70 +93,38 @@ class FFmpegMp4Encoder:
         height: int,
         codec_name: str,
         quality: int = 28,
-        target_fps: float = 30.0,
-        gop_size: int = 60,
-        input_pix_fmt: str | None = "rgb24",
+        input_pix_fmt: str = "rgb24",
     ) -> None:
         ffmpeg = find_ffmpeg()
         if ffmpeg is None:
-            raise VideoEncoderError("ffmpeg not found on PATH")
+            raise VideoEncoderError(FFMPEG_MISSING)
 
-        width, height = _even_dimensions(width, height)
-        if not check_encoder_cli(codec_name):
-            raise VideoEncoderError(
-                f"ffmpeg CLI does not support encoder {codec_name!r}. "
-                "Install a fuller ffmpeg build or pick a different --encoder backend."
-            )
-
-        options, bit_rate = build_encoder_options(codec_name, quality, width, height)
-        fps_int = max(round(target_fps), 1)
-
-        cmd: list[str] = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
-        if input_pix_fmt is None:
-            cmd.extend(["-f", "image2pipe", "-r", str(fps_int), "-i", "pipe:0"])
-        else:
-            cmd.extend(
-                [
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    input_pix_fmt,
-                    "-s",
-                    f"{width}x{height}",
-                    "-r",
-                    str(fps_int),
-                    "-i",
-                    "pipe:0",
-                ]
-            )
-
-        if input_pix_fmt is None:
-            cmd.extend(["-vf", f"scale={width}:{height}"])
-
-        cmd.extend(
-            [
-                "-c:v",
-                codec_name,
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                str(gop_size),
-                "-bf",
-                "0",
-            ]
+        output_width, output_height = _even_dimensions(width, height)
+        preset = "medium" if codec_name in {"libx264", "libx265"} else None
+        options, bit_rate = build_encoder_options(
+            codec_name, quality, output_width, output_height, preset=preset
         )
+
+        cmd: list[str] = [
+            *(ffmpeg, "-hide_banner", "-loglevel", "error", "-y"),
+            *("-f", "matroska", "-i", "pipe:0"),
+        ]
+        if (output_width, output_height) != (width, height):
+            cmd.extend(["-vf", f"scale={output_width}:{output_height}"])
+        # Keep the recorded timing: no evened-out, duplicated or dropped frames.
+        cmd.extend(frame_sync_args(ffmpeg))
+        cmd.extend(["-enc_time_base", "1:1000000", "-video_track_timescale", "1000000"])
+        cmd.extend(["-c:v", codec_name, "-pix_fmt", "yuv420p", "-g", str(_GOP_SIZE), "-bf", "0"])
         if bit_rate is not None:
             cmd.extend(["-b:v", str(bit_rate)])
         for key, value in options.items():
             cmd.extend([f"-{key}", value])
-
         cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(output_path)])
 
-        self._cmd = cmd
         self.output_path = output_path
-        self.config = EncoderConfig(width=width, height=height, codec_name=codec_name)
+        self.config = EncoderConfig(width=output_width, height=output_height, codec_name=codec_name)
         self._stderr_lines: list[str] = []
-        self._frames_fed = 0
+        self._stream_header = matroska_header(input_pix_fmt, width, height)
 
         self._process = subprocess.Popen(  # noqa: S603
             cmd,
@@ -193,26 +145,25 @@ class FFmpegMp4Encoder:
                 self._stderr_lines.append(line)
         self._process.stderr.close()
 
-    def write_frame(self, frame_bytes: bytes) -> None:
+    def write_frame(self, frame_bytes: bytes, timestamp_us: int) -> None:
         """Write one input frame to ffmpeg stdin."""
         if self._process.stdin is None or self._process.stdin.closed:
             raise VideoEncoderError("ffmpeg process stdin is closed")
         try:
+            self._process.stdin.write(
+                self._stream_header + matroska_frame_header(len(frame_bytes), timestamp_us)
+            )
             self._process.stdin.write(frame_bytes)
-        except BrokenPipeError as exc:
+        except OSError as exc:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
             raise VideoEncoderError(f"ffmpeg subprocess exited mid-stream:\n{stderr_tail}") from exc
-        self._frames_fed += 1
-
-    @property
-    def frames_fed(self) -> int:
-        return self._frames_fed
+        self._stream_header = b""
 
     def close(self) -> None:
         if self._process.poll() is not None and self._process.stdin is None:
             return
         if self._process.stdin and not self._process.stdin.closed:
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(OSError):
                 self._process.stdin.close()
         try:
             self._process.wait(timeout=30)
@@ -236,149 +187,8 @@ class FFmpegMp4Encoder:
             pass
 
 
-class _PyAVMp4Strategy:
-    """In-process PyAV MP4 writer."""
-
-    def __init__(
-        self,
-        path: Path,
-        *,
-        codec: VideoCodec,
-        encoder_backend: EncoderBackend,
-        quality: int,
-        width: int,
-        height: int,
-    ) -> None:
-        import av  # noqa: PLC0415
-        import av.error  # noqa: PLC0415
-        from mcap_codec_support.video.pyav import resolve_encoder_for_backend  # noqa: PLC0415
-
-        self.path = path
-        self._encoder_name = resolve_encoder_for_backend(codec.value, encoder_backend.value)
-        self._first_timestamp_ns: int | None = None
-        self._last_pts = -1
-        self._frame_count = 0
-        self.config = EncoderConfig(width=width, height=height, codec_name=self._encoder_name)
-
-        container = av.open(str(path), "w", format=None, options={"movflags": "faststart"})
-        try:
-            stream = cast("Any", container.add_stream(codec_name=self._encoder_name))
-        except (av.error.FFmpegError, ValueError) as exc:
-            container.close()
-            raise VideoEncoderError(
-                f"Failed to create video stream with encoder '{self._encoder_name}': {exc}"
-            ) from exc
-
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        stream.time_base = Fraction(1, 1_000_000)
-        stream.codec_context.time_base = Fraction(1, 1_000_000)
-        stream.codec_context.framerate = Fraction(30, 1)
-        stream.codec_context.gop_size = 60
-        stream.codec_context.bit_rate = _bitrate_for(quality)
-
-        options = get_encoder_options(codec, self._encoder_name)
-        if any(s in self._encoder_name for s in ("libx264", "libx265", "videotoolbox")):
-            options["bf"] = "0"
-        stream.codec_context.options = options
-
-        self._container = container
-        self._stream = stream
-
-    def write_compressed(self, data: bytes, log_time_ns: int) -> None:
-        self.write_frame(_decode_compressed_frame(data), log_time_ns)
-
-    def write_raw(self, data: bytes, log_time_ns: int) -> None:
-        del data, log_time_ns
-        raise VideoEncoderError("PyAV MP4 writer needs decoded RGB for raw frames")
-
-    def write_frame(self, frame: VideoFrame, log_time_ns: int) -> None:
-        import av.error  # noqa: PLC0415
-
-        if self._first_timestamp_ns is None:
-            self._first_timestamp_ns = log_time_ns
-
-        try:
-            frame = frame.reformat(
-                width=self.config.width,
-                height=self.config.height,
-                format="yuv420p",
-            )
-        except (av.error.FFmpegError, ValueError) as exc:
-            raise VideoEncoderError(f"Frame conversion failed: {exc}") from exc
-
-        current_pts = (log_time_ns - self._first_timestamp_ns) // 1000
-        if current_pts <= self._last_pts:
-            current_pts = self._last_pts + 1
-        frame.pts = current_pts
-        self._last_pts = current_pts
-
-        try:
-            for packet in self._stream.encode(frame):
-                self._container.mux(packet)
-        except (av.error.FFmpegError, ValueError) as exc:
-            raise VideoEncoderError(
-                f"PyAV encoding failed at frame {self._frame_count}: {exc}"
-            ) from exc
-        self._frame_count += 1
-
-    def close(self) -> int:
-        for packet in self._stream.encode(None):
-            self._container.mux(packet)
-        self._container.close()
-        return self._frame_count
-
-
-class _FfmpegMp4Strategy:
-    """ffmpeg-subprocess MP4 writer."""
-
-    def __init__(
-        self,
-        path: Path,
-        *,
-        codec: VideoCodec,
-        encoder_backend: EncoderBackend,
-        quality: int,
-        width: int,
-        height: int,
-        input_pix_fmt: str | None,
-    ) -> None:
-        encoder_name = resolve_encoder_for_backend(
-            codec.value, encoder_backend.value, test_fn=check_encoder_cli
-        )
-        self._encoder = FFmpegMp4Encoder(
-            path,
-            width=width,
-            height=height,
-            codec_name=encoder_name,
-            quality=quality,
-            input_pix_fmt=input_pix_fmt,
-        )
-        self.config = self._encoder.config
-
-    def write_compressed(self, data: bytes, log_time_ns: int) -> None:
-        del log_time_ns
-        self._encoder.write_frame(data)
-
-    def write_raw(self, data: bytes, log_time_ns: int) -> None:
-        del log_time_ns
-        self._encoder.write_frame(data)
-
-    def write_frame(self, frame: VideoFrame, log_time_ns: int) -> None:
-        from mcap_codec_support.video.pyav import video_frame_to_rgb_bytes  # noqa: PLC0415
-
-        del log_time_ns
-        self._encoder.write_frame(video_frame_to_rgb_bytes(frame))
-
-    def close(self) -> int:
-        frames = self._encoder.frames_fed
-        self._encoder.close()
-        return frames
-
-
 class VideoFileWriterSession:
-    """Lazy per-topic MP4 writer with unified backend selection."""
+    """Lazy per-topic MP4 writer that keeps the recorded frame timing."""
 
     def __init__(
         self,
@@ -387,17 +197,17 @@ class VideoFileWriterSession:
         codec: VideoCodec,
         encoder_backend: EncoderBackend,
         quality: int,
-        mode: EncoderMode,
-        on_fallback: Callable[[str], None] | None = None,
     ) -> None:
         self.path = path
         self._codec = codec
         self._encoder_backend = encoder_backend
         self._quality = quality
-        self._mode = mode
-        self._on_fallback = on_fallback
-        self._strategy: _VideoFileStrategy | None = None
-        self._input_kind: str | None = None
+        self._encoder: FFmpegMp4Encoder | None = None
+        self._first_frame: _Frame | None = None
+        self._first_log_time_ns = 0
+        self._last_timestamp_us = -1
+        self._last_data = b""
+        self._frame_count = 0
 
     def write_message(
         self,
@@ -408,121 +218,65 @@ class VideoFileWriterSession:
         if schema_name not in IMAGE_SCHEMAS:
             raise VideoEncoderError(f"Unexpected image schema {schema_name!r}")
 
-        if schema_name in COMPRESSED_SCHEMAS:
-            data = bytes(decoded.data)
-            first_frame = self._ensure_open_for_compressed(data)
-            assert self._strategy is not None
-            if self._input_kind == "pyav":
-                frame = first_frame if first_frame is not None else _decode_compressed_frame(data)
-                self._strategy.write_frame(frame, log_time_ns)
-            else:
-                self._strategy.write_compressed(data, log_time_ns)
-            return
+        frame = _decode_message(decoded, schema_name)
+        if self._encoder is None or self._first_frame is None:
+            self._encoder = self._open(frame)
+            self._first_frame = _Frame(frame.pix_fmt, frame.width, frame.height, b"")
+            self._first_log_time_ns = log_time_ns
 
-        if schema_name in RAW_SCHEMAS:
-            raw = cast("RawImageMessage", decoded)
-            first_frame = self._ensure_open_for_raw(raw)
-            assert self._strategy is not None
-            if self._input_kind == "pyav":
-                frame = first_frame if first_frame is not None else _raw_image_to_frame(raw)
-                self._strategy.write_frame(frame, log_time_ns)
-            else:
-                data = _pack_raw_image_bytes(
-                    raw,
-                    width=self._strategy.config.width,
-                    height=self._strategy.config.height,
-                )
-                self._strategy.write_raw(data, log_time_ns)
-            return
+        first = self._first_frame
+        if (frame.pix_fmt, frame.width, frame.height) != (
+            first.pix_fmt,
+            first.width,
+            first.height,
+        ):
+            frame = _convert_frame(
+                frame, pix_fmt=first.pix_fmt, width=first.width, height=first.height
+            )
 
-        raise VideoEncoderError(f"Unexpected image schema {schema_name!r}")
+        # Timestamps must increase, even when messages share a log time.
+        elapsed_us = (log_time_ns - self._first_log_time_ns) // 1000
+        timestamp_us = max(elapsed_us, self._last_timestamp_us + 1)
+        if self._frame_count:
+            self._hold_last_frame(self._encoder, timestamp_us)
+        self._encoder.write_frame(frame.data, timestamp_us)
+        self._last_timestamp_us = timestamp_us
+        self._last_data = frame.data
+        self._frame_count += 1
 
-    def _ensure_open_for_compressed(self, data: bytes) -> VideoFrame | None:
-        return self._open_with_fallback(
-            decode_pyav=lambda: _decode_compressed_frame(data),
-            open_ffmpeg=lambda: self._open_ffmpeg_compressed(data),
+    def _hold_last_frame(self, encoder: FFmpegMp4Encoder, until_us: int) -> None:
+        """Repeat the last frame during a pause that is too long for a single one."""
+        gap_us = until_us - self._last_timestamp_us
+        if gap_us > _MAX_GAP_US:
+            raise VideoEncoderError(
+                f"Two images are {gap_us / 3_600_000_000:.0f} hours apart, which is too long for "
+                "a video. Export the parts separately with --start and --end"
+            )
+        for timestamp_us in range(
+            self._last_timestamp_us + _MAX_FRAME_DURATION_US, until_us, _MAX_FRAME_DURATION_US
+        ):
+            encoder.write_frame(self._last_data, timestamp_us)
+
+    def _open(self, frame: _Frame) -> FFmpegMp4Encoder:
+        if find_ffmpeg() is None:
+            raise VideoEncoderError(FFMPEG_MISSING)
+        encoder_name = resolve_encoder_for_backend(
+            self._codec.value, self._encoder_backend.value, test_fn=probe_encoder_cli
         )
-
-    def _ensure_open_for_raw(self, decoded: RawImageMessage) -> VideoFrame | None:
-        return self._open_with_fallback(
-            decode_pyav=lambda: _raw_image_to_frame(decoded),
-            open_ffmpeg=lambda: self._open_ffmpeg_raw(decoded),
-        )
-
-    def _open_with_fallback(
-        self,
-        *,
-        decode_pyav: Callable[[], VideoFrame],
-        open_ffmpeg: Callable[[], None],
-    ) -> VideoFrame | None:
-        if self._strategy is not None:
-            return None
-
-        if self._mode is EncoderMode.FFMPEG_CLI:
-            open_ffmpeg()
-            return None
-
-        try:
-            frame = decode_pyav()
-            self._open_pyav(frame.width, frame.height)
-        except (ImportError, VideoEncoderError) as exc:
-            if self._mode is EncoderMode.PYAV:
-                raise
-            if self._on_fallback is not None:
-                self._on_fallback(
-                    f"PyAV failed to open encoder ({exc}); falling back to ffmpeg-cli."
-                )
-            open_ffmpeg()
-            return None
-        return frame
-
-    def _open_pyav(self, width: int, height: int) -> None:
-        width, height = _even_dimensions(width, height)
-        self._strategy = _PyAVMp4Strategy(
+        return FFmpegMp4Encoder(
             self.path,
-            codec=self._codec,
-            encoder_backend=self._encoder_backend,
+            width=frame.width,
+            height=frame.height,
+            codec_name=encoder_name,
             quality=self._quality,
-            width=width,
-            height=height,
+            input_pix_fmt=frame.pix_fmt,
         )
-        self._input_kind = "pyav"
-
-    def _open_ffmpeg_compressed(self, data: bytes) -> None:
-        width, height = probe_image_dimensions(data)
-        width, height = _even_dimensions(width, height)
-        self._strategy = _FfmpegMp4Strategy(
-            self.path,
-            codec=self._codec,
-            encoder_backend=self._encoder_backend,
-            quality=self._quality,
-            width=width,
-            height=height,
-            input_pix_fmt=None,
-        )
-        self._input_kind = "ffmpeg"
-
-    def _open_ffmpeg_raw(self, decoded: RawImageMessage) -> None:
-        encoding = str(decoded.encoding).lower()
-        pix_fmt = ROS_ENCODING_TO_PIX_FMT.get(encoding)
-        if not pix_fmt:
-            raise VideoEncoderError(f"Unsupported image encoding: {decoded.encoding}")
-        width, height = _even_dimensions(decoded.width, decoded.height)
-        self._strategy = _FfmpegMp4Strategy(
-            self.path,
-            codec=self._codec,
-            encoder_backend=self._encoder_backend,
-            quality=self._quality,
-            width=width,
-            height=height,
-            input_pix_fmt=pix_fmt,
-        )
-        self._input_kind = "ffmpeg"
 
     def close(self) -> int:
-        if self._strategy is None:
+        if self._encoder is None:
             return 0
-        return self._strategy.close()
+        self._encoder.close()
+        return self._frame_count
 
 
 def _even_dimensions(width: int, height: int) -> tuple[int, int]:
@@ -531,23 +285,3 @@ def _even_dimensions(width: int, height: int) -> tuple[int, int]:
     if width < 2 or height < 2:
         raise VideoEncoderError(f"Source frame too small ({width}x{height}) for video encoding")
     return width, height
-
-
-def create_video_file_writer(
-    path: Path,
-    *,
-    codec: VideoCodec,
-    encoder_backend: EncoderBackend,
-    quality: int,
-    mode: EncoderMode,
-    on_fallback: Callable[[str], None] | None = None,
-) -> VideoFileWriterSession:
-    """Create a lazy MP4 writer session."""
-    return VideoFileWriterSession(
-        path,
-        codec=codec,
-        encoder_backend=encoder_backend,
-        quality=quality,
-        mode=mode,
-        on_fallback=on_fallback,
-    )

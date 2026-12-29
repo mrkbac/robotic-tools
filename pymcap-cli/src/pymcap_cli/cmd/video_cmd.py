@@ -6,12 +6,11 @@ Wraps :class:`pymcap_cli.exporters.video_exporter.VideoExporter`.
 
 import logging
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from cyclopts import Group, Parameter
 from mcap_codec_support.video import (
     EncoderBackend,
-    EncoderMode,
     VideoCodec,
     VideoEncoderError,
 )
@@ -74,10 +73,10 @@ def video(
         EncoderBackend,
         Parameter(name=["--encoder"], group=ENCODING_GROUP),
     ] = EncoderBackend.AUTO,
-    mode: Annotated[
-        EncoderMode,
-        Parameter(name=["--mode"], group=ENCODING_GROUP),
-    ] = EncoderMode.AUTO,
+    mode: Annotated[  # noqa: ARG001 - kept so existing scripts still run
+        Literal["auto", "ffmpeg-cli"],
+        Parameter(name=["--mode"], group=ENCODING_GROUP, help="Both values encode with ffmpeg."),
+    ] = "auto",
     force: ForceOverwriteOption = False,
 ) -> int:
     """Encode video from image topics in an MCAP file.
@@ -113,7 +112,6 @@ def video(
             codec=video_codec,
             encoder_backend=encoder,
             quality=quality_value,
-            mode=mode,
         )
     except VideoEncoderError as exc:
         logger.error(str(exc))  # noqa: TRY400

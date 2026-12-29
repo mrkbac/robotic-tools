@@ -2,15 +2,14 @@
 
 import builtins
 import importlib
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 
-import av
 import mcap_codec_support.video.compression as compression
 import mcap_codec_support.video.ffmpeg as ffmpeg
 import mcap_codec_support.video.gstreamer as gstreamer
-import mcap_codec_support.video.pyav as pyav
 import pytest
 from mcap_codec_support.video import EncoderMode
 from mcap_codec_support.video.common import CorruptImageError, VideoEncoderError
@@ -33,13 +32,12 @@ def _jpeg_with_truncated_entropy() -> tuple[bytes, bytes]:
     return jpeg, jpeg[: entropy_start + 4] + b"\xff\xd9"
 
 
-@pytest.mark.parametrize("backend_name", ["pyav", "ffmpeg", "gstreamer"])
+@pytest.mark.parametrize("backend_name", ["ffmpeg", "gstreamer"])
 def test_compression_backend_rejects_jpeg_with_valid_header_and_incomplete_pixels(
     backend_name: str,
 ) -> None:
     _jpeg, corrupt = _jpeg_with_truncated_entropy()
     backends = {
-        "pyav": compression._PyAVCompressionBackend,
         "ffmpeg": compression._FfmpegCliCompressionBackend,
         "gstreamer": gstreamer.GStreamerCompressionBackend,
     }
@@ -49,7 +47,7 @@ def test_compression_backend_rejects_jpeg_with_valid_header_and_incomplete_pixel
         backend.decode_image(_message(corrupt), "sensor_msgs/CompressedImage")
 
 
-@pytest.mark.parametrize("backend_name", ["pyav", "ffmpeg", "gstreamer"])
+@pytest.mark.parametrize("backend_name", ["ffmpeg", "gstreamer"])
 def test_compression_backend_rejects_jpeg_with_bogus_comment_in_entropy(
     backend_name: str,
 ) -> None:
@@ -62,7 +60,6 @@ def test_compression_backend_rejects_jpeg_with_bogus_comment_in_entropy(
     assert corrupt[:2] == b"\xff\xd8"
     assert corrupt[-2:] == b"\xff\xd9"
     backends = {
-        "pyav": compression._PyAVCompressionBackend,
         "ffmpeg": compression._FfmpegCliCompressionBackend,
         "gstreamer": gstreamer.GStreamerCompressionBackend,
     }
@@ -72,7 +69,7 @@ def test_compression_backend_rejects_jpeg_with_bogus_comment_in_entropy(
         backend.decode_image(_message(corrupt), "sensor_msgs/CompressedImage")
 
 
-@pytest.mark.parametrize("backend_name", ["pyav", "ffmpeg", "gstreamer"])
+@pytest.mark.parametrize("backend_name", ["ffmpeg", "gstreamer"])
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("removed_table", [None, 0, 1])
 def test_compression_backend_rejects_missing_jpeg_quantization_tables(
@@ -91,90 +88,17 @@ def test_compression_backend_rejects_missing_jpeg_quantization_tables(
         offset += length
     corrupt = b"".join(parts) + jpeg[offset:]
     backends = {
-        "pyav": compression._PyAVCompressionBackend,
         "ffmpeg": compression._FfmpegCliCompressionBackend,
         "gstreamer": gstreamer.GStreamerCompressionBackend,
     }
     backend = backends[backend_name]()
     if warm:
         backend.decode_image(_message(jpeg, topic="/CAM_BACK/image"), "sensor_msgs/CompressedImage")
-    with pytest.raises(CorruptImageError, match="quantization table"):
+    with pytest.raises(CorruptImageError, match="Quantization table"):
         backend.decode_image(_message(corrupt), "sensor_msgs/CompressedImage")
 
 
-@pytest.mark.parametrize("previous_quality", [20, 95])
-def test_decode_jpeg_frame_does_not_inherit_huffman_tables(previous_quality: int) -> None:
-    pixels = bytes((x * 13 + y * 7) % 256 for y in range(48) for x in range(64 * 3))
-    image = Image.frombytes("RGB", (64, 48), pixels)
-    previous = BytesIO()
-    image.save(previous, format="JPEG", quality=previous_quality, optimize=True)
-    current = BytesIO()
-    image.save(current, format="JPEG", quality=75)
-    jpeg = current.getvalue()
-    parts = [jpeg[:2]]
-    offset = 2
-    while jpeg[offset : offset + 2] != b"\xff\xda":
-        length = int.from_bytes(jpeg[offset + 2 : offset + 4], "big") + 2
-        if jpeg[offset : offset + 2] != b"\xff\xc4":
-            parts.append(jpeg[offset : offset + length])
-        offset += length
-    abbreviated = b"".join(parts) + jpeg[offset:]
-    # Camera MJPEG may omit standard Huffman tables; it must use defaults, not a previous image.
-    decoder = av.CodecContext.create("mjpeg", "r")
-    expected = decoder.decode(av.Packet(jpeg))[0].to_image().tobytes()
-    pyav.decode_jpeg_frame(previous.getvalue())
-    actual = pyav.video_frame_to_rgb_bytes(pyav.decode_jpeg_frame(abbreviated))
-    assert actual == expected
-
-
-def test_ffmpeg_backend_decodes_jpegs_before_the_shared_encoder_pipe() -> None:
-    jpeg, _corrupt = _jpeg_with_truncated_entropy()
-    backend = compression._FfmpegCliCompressionBackend()
-
-    pixels, width, height = backend.decode_image(_message(jpeg), "sensor_msgs/CompressedImage")
-
-    assert (width, height) == (96, 64)
-    assert len(pixels) == width * height * 3
-    assert backend.get_pix_fmt("/camera") == "rgb24"
-
-
 @pytest.mark.parametrize("backend_name", ["ffmpeg", "gstreamer"])
-def test_compression_backend_reports_missing_strict_jpeg_decoder(
-    backend_name: str,
-    monkeypatch,
-) -> None:
-    jpeg, _corrupt = _jpeg_with_truncated_entropy()
-    original_import = builtins.__import__
-
-    def block_pyav(name, *args, **kwargs):
-        if name == "mcap_codec_support.video.pyav":
-            raise ImportError("missing PyAV")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", block_pyav)
-    backend = (
-        compression._FfmpegCliCompressionBackend()
-        if backend_name == "ffmpeg"
-        else gstreamer.GStreamerCompressionBackend()
-    )
-
-    with pytest.raises(VideoEncoderError, match="PyAV is required") as error:
-        backend.decode_compressed(jpeg)
-
-    assert not isinstance(error.value, CorruptImageError)
-
-
-def test_strict_jpeg_decoder_recovers_after_a_corrupt_image() -> None:
-    jpeg, corrupt = _jpeg_with_truncated_entropy()
-    expected = pyav.video_frame_to_rgb_bytes(pyav.decode_jpeg_frame(jpeg))
-
-    with pytest.raises(CorruptImageError):
-        pyav.decode_jpeg_frame(corrupt)
-
-    assert pyav.video_frame_to_rgb_bytes(pyav.decode_jpeg_frame(jpeg)) == expected
-
-
-@pytest.mark.parametrize("backend_name", ["pyav", "ffmpeg", "gstreamer"])
 @pytest.mark.parametrize("image_format", ["jpeg", "JPG", "bgr8; jpeg compressed bgr8"])
 def test_compression_backend_recognizes_declared_jpeg_with_damaged_start_marker(
     backend_name: str,
@@ -182,7 +106,6 @@ def test_compression_backend_recognizes_declared_jpeg_with_damaged_start_marker(
 ) -> None:
     jpeg, _corrupt = _jpeg_with_truncated_entropy()
     backends = {
-        "pyav": compression._PyAVCompressionBackend,
         "ffmpeg": compression._FfmpegCliCompressionBackend,
         "gstreamer": gstreamer.GStreamerCompressionBackend,
     }
@@ -191,6 +114,36 @@ def test_compression_backend_recognizes_declared_jpeg_with_damaged_start_marker(
 
     with pytest.raises(CorruptImageError, match="start or end marker"):
         backend.decode_image(message, "sensor_msgs/CompressedImage")
+
+
+def test_ffmpeg_backend_pipes_jpegs_to_the_encoder_unchanged() -> None:
+    jpeg, _corrupt = _jpeg_with_truncated_entropy()
+    backend = compression._FfmpegCliCompressionBackend()
+
+    assert backend.decode_image(_message(jpeg), "sensor_msgs/CompressedImage") == (jpeg, 96, 64)
+    assert backend.get_pix_fmt("/camera") == ffmpeg.JPEG_INPUT
+
+
+def test_ffmpeg_backend_decodes_jpegs_without_huffman_tables_itself() -> None:
+    jpeg, _corrupt = _jpeg_with_truncated_entropy()
+    parts = [jpeg[:2]]
+    offset = 2
+    while jpeg[offset : offset + 2] != b"\xff\xda":
+        length = int.from_bytes(jpeg[offset + 2 : offset + 4], "big") + 2
+        if jpeg[offset : offset + 2] != b"\xff\xc4":
+            parts.append(jpeg[offset : offset + length])
+        offset += length
+    abbreviated = b"".join(parts) + jpeg[offset:]
+    backend = compression._FfmpegCliCompressionBackend()
+
+    pixels, width, height = backend.decode_image(
+        _message(abbreviated), "sensor_msgs/CompressedImage"
+    )
+
+    # Pillow writes the standard tables, which a decoder must use when they are absent.
+    assert pixels == Image.open(BytesIO(jpeg)).tobytes()
+    assert (width, height) == (96, 64)
+    assert backend.get_pix_fmt("/camera") == "rgb24"
 
 
 def _message(
@@ -202,55 +155,13 @@ def _message(
     )
 
 
-def test_pyav_backend_delegates_image_and_encoder_operations(monkeypatch) -> None:
-    frame = SimpleNamespace(width=3, height=4)
-    monkeypatch.setattr(pyav, "test_encoder", lambda name: name == "codec")
-    monkeypatch.setattr(pyav, "resolve_encoder", lambda codec: f"{codec}-encoder")
-    monkeypatch.setattr(pyav, "decode_compressed_frame", lambda _data: frame)
-    monkeypatch.setattr(pyav, "raw_image_to_frame", lambda _data: frame)
-
-    created = {}
-
-    def make_encoder(**kwargs):
-        created.update(kwargs)
-        return "encoder"
-
-    monkeypatch.setattr(pyav, "VideoEncoder", make_encoder)
-    backend = compression._PyAVCompressionBackend()
-
-    assert backend.test_encoder("codec") is True
-    assert backend.resolve_encoder("h264") == "h264-encoder"
-    assert backend.decode_compressed(b"jpeg") == (frame, 3, 4)
-    assert backend.decode_image(_message(b"jpeg"), "sensor_msgs/CompressedImage") == (frame, 3, 4)
-    assert backend.decode_image(_message(b"raw"), "sensor_msgs/Image") == (frame, 3, 4)
-    assert backend.create_encoder(3, 4, "libx264", 20, input_pix_fmt="rgb24", scale=(2, 2)) == (
-        "encoder"
-    )
-    assert created == {
-        "width": 3,
-        "height": 4,
-        "codec_name": "libx264",
-        "quality": 20,
-        "target_fps": compression.DEFAULT_FPS,
-        "gop_size": compression.DEFAULT_GOP_SIZE,
-    }
-    assert backend.get_pix_fmt("/camera") is None
-
-
-def test_pyav_backend_rejects_ffmpeg_arguments() -> None:
-    backend = compression._PyAVCompressionBackend()
-
-    with pytest.raises(VideoEncoderError, match="require the ffmpeg-cli backend"):
-        backend.create_encoder(4, 4, "libx264", 28, extra_args=("-preset", "slow"))
-
-
 def test_ffmpeg_backend_delegates_and_selects_compressed_decode_mode(monkeypatch) -> None:
     backend = compression._FfmpegCliCompressionBackend()
     monkeypatch.setattr(ffmpeg, "probe_encoder_cli", lambda name: name == "codec")
     monkeypatch.setattr(ffmpeg, "resolve_encoder", lambda codec: f"{codec}-encoder")
     monkeypatch.setattr(ffmpeg, "probe_image_dimensions", lambda _data: (8, 6))
     monkeypatch.setattr(ffmpeg, "probe_image_pipe_decode", lambda _data: False)
-    monkeypatch.setattr(compression, "_decode_compressed_to_rgb24", lambda _data: (b"rgb", 8, 6))
+    monkeypatch.setattr(compression, "decode_image_to_rgb24", lambda _data: (b"rgb", 8, 6))
 
     assert backend.test_encoder("codec") is True
     assert backend.resolve_encoder("h264") == "h264-encoder"
@@ -260,7 +171,7 @@ def test_ffmpeg_backend_delegates_and_selects_compressed_decode_mode(monkeypatch
     assert backend.decode_image(message, next(iter(COMPRESSED_SCHEMAS))) == (b"rgb", 8, 6)
     assert backend.get_pix_fmt("/camera") == "rgb24"
 
-    monkeypatch.setattr(compression, "_decode_compressed_to_rgb24", lambda _data: (b"unused", 8, 6))
+    monkeypatch.setattr(compression, "decode_image_to_rgb24", lambda _data: (b"unused", 8, 6))
     assert backend.decode_image(message, next(iter(COMPRESSED_SCHEMAS))) == (b"unused", 8, 6)
 
 
@@ -291,7 +202,7 @@ def test_ffmpeg_backend_raw_encoding_paths(monkeypatch) -> None:
         backend.decode_image(message, "sensor_msgs/Image")
 
 
-def test_ffmpeg_backend_create_encoder_passes_hardware_decode_probe(monkeypatch) -> None:
+def test_ffmpeg_backend_create_encoder_passes_arguments(monkeypatch) -> None:
     captured = {}
 
     class FakeEncoder:
@@ -299,13 +210,8 @@ def test_ffmpeg_backend_create_encoder_passes_hardware_decode_probe(monkeypatch)
             captured.update(kwargs)
 
     monkeypatch.setattr(ffmpeg, "FFmpegVideoEncoder", FakeEncoder)
-    monkeypatch.setattr(ffmpeg, "probe_hw_mjpeg_decoder", lambda: "mjpeg_cuvid")
 
     backend = compression._FfmpegCliCompressionBackend()
-    backend.create_encoder(4, 5, "libx264", 28)
-    assert captured["decode_codec"] == "mjpeg_cuvid"
-
-    captured.clear()
     backend.create_encoder(
         4,
         5,
@@ -314,8 +220,9 @@ def test_ffmpeg_backend_create_encoder_passes_hardware_decode_probe(monkeypatch)
         input_pix_fmt="rgb24",
         scale=(2, 2),
         extra_args=("-preset", "slow"),
+        is_low_latency=True,
     )
-    assert captured["decode_codec"] is None
+    assert captured["is_low_latency"] is True
     assert captured["input_pix_fmt"] == "rgb24"
     assert captured["scale"] == (2, 2)
     assert captured["extra_args"] == ("-preset", "slow")
@@ -327,11 +234,8 @@ def test_backend_selection_explicit_modes(monkeypatch) -> None:
         EncoderMode.FFMPEG_CLI, "h264", do_video=True
     ).label == ("ffmpeg-cli")
     assert compression.create_video_compression_backend(
-        EncoderMode.PYAV, "h264", do_video=True
-    ).label == ("pyav")
-    assert compression.create_video_compression_backend(
         EncoderMode.AUTO, "h264", do_video=False
-    ).label == ("pyav")
+    ).label == ("ffmpeg-cli")
 
 
 def test_backend_selection_returns_healthy_gstreamer(monkeypatch) -> None:
@@ -341,60 +245,6 @@ def test_backend_selection_returns_healthy_gstreamer(monkeypatch) -> None:
         compression.create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
         == "gst"
     )
-
-
-@pytest.mark.parametrize("pyav_result", [ImportError("missing"), ValueError("no encoder")])
-def test_backend_selection_falls_back_to_ffmpeg_when_pyav_unusable(
-    monkeypatch, pyav_result
-) -> None:
-    monkeypatch.setattr(compression, "_create_gstreamer_backend_if_healthy", lambda _: None)
-
-    def fail(*_args):
-        raise pyav_result
-
-    monkeypatch.setattr(compression._PyAVCompressionBackend, "resolve_encoder", fail)
-
-    assert compression.create_video_compression_backend(
-        EncoderMode.AUTO, "h264", do_video=True
-    ).label == ("ffmpeg-cli")
-
-
-@pytest.mark.parametrize(
-    "error", [ImportError("missing"), ValueError("missing"), VideoEncoderError("missing")]
-)
-def test_backend_selection_keeps_pyav_when_ffmpeg_hardware_probe_fails(monkeypatch, error) -> None:
-    monkeypatch.setattr(compression, "_create_gstreamer_backend_if_healthy", lambda _: None)
-    monkeypatch.setattr(
-        compression._PyAVCompressionBackend, "resolve_encoder", lambda *_: "libx264"
-    )
-    monkeypatch.setattr(
-        compression._FfmpegCliCompressionBackend,
-        "resolve_encoder",
-        lambda *_: (_ for _ in ()).throw(error),
-    )
-
-    assert compression.create_video_compression_backend(
-        EncoderMode.AUTO, "h264", do_video=True
-    ).label == ("pyav")
-
-
-def test_backend_selection_keeps_pyav_when_ffmpeg_hardware_probe_fails_on_high_core_host(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(compression, "_create_gstreamer_backend_if_healthy", lambda _: None)
-    monkeypatch.setattr(compression.os, "cpu_count", lambda: 8)
-    monkeypatch.setattr(
-        compression._PyAVCompressionBackend, "resolve_encoder", lambda *_: "h264_nvenc"
-    )
-    monkeypatch.setattr(
-        compression._FfmpegCliCompressionBackend,
-        "resolve_encoder",
-        lambda *_: (_ for _ in ()).throw(ValueError("missing")),
-    )
-
-    assert compression.create_video_compression_backend(
-        EncoderMode.AUTO, "h264", do_video=True
-    ).label == ("pyav")
 
 
 def test_gstreamer_health_helper_handles_probe(monkeypatch) -> None:
@@ -415,27 +265,53 @@ def test_gstreamer_health_helper_handles_missing_module(monkeypatch) -> None:
     assert compression._create_gstreamer_backend_if_healthy("h264") is None
 
 
-def test_is_software_encoder_and_image_magic_helpers() -> None:
-    assert compression._is_software_encoder("libx264") is True
-    assert compression._is_software_encoder("h264_nvenc") is False
-    assert compression._is_image2pipe_fast_path(b"\xff\xd8jpeg") is True
+def test_is_image2pipe_fast_path() -> None:
     assert compression._is_image2pipe_fast_path(b"\x89PNG\r\n\x1a\npng") is True
     assert compression._is_image2pipe_fast_path(b"raw") is False
 
 
-def test_decode_compressed_to_rgb24_handles_valid_and_invalid_images() -> None:
+def test_decode_image_to_rgb24_handles_valid_and_invalid_images() -> None:
     image = Image.new("RGB", (2, 3), color=(1, 2, 3))
 
     encoded = BytesIO()
     image.save(encoded, format="PNG")
-    rgb, width, height = compression._decode_compressed_to_rgb24(encoded.getvalue())
+    rgb, width, height = compression.decode_image_to_rgb24(encoded.getvalue())
     assert (rgb, width, height) == (bytes((1, 2, 3)) * 6, 2, 3)
 
     with pytest.raises(VideoEncoderError, match="Failed to decode compressed image"):
-        compression._decode_compressed_to_rgb24(b"invalid")
+        compression.decode_image_to_rgb24(b"invalid")
 
 
-def test_decode_compressed_to_rgb24_reports_missing_pillow(monkeypatch) -> None:
+def test_decode_image_to_rgb24_scales_16_bit_png() -> None:
+    encoded = BytesIO()
+    Image.frombytes("I;16", (2, 1), (0x8000).to_bytes(2, "little") + b"\xff\xff").save(
+        encoded, format="PNG"
+    )
+
+    assert compression.decode_image_to_rgb24(encoded.getvalue()) == (
+        bytes((128, 128, 128, 255, 255, 255)),
+        2,
+        1,
+    )
+
+
+def test_decode_image_to_rgb24_scales_16_bit_png_of_older_pillow(monkeypatch) -> None:
+    image = Image.frombytes("I", (2, 1), struct.pack("<ii", 0x8000, 0xFFFF))
+    image.format = "PNG"
+    monkeypatch.setattr(Image, "open", lambda _stream: image)
+
+    assert compression.decode_image_to_rgb24(b"png") == (bytes((128,) * 3 + (255,) * 3), 2, 1)
+
+
+def test_decode_image_to_rgb24_rejects_damaged_jpeg() -> None:
+    jpeg, corrupt = _jpeg_with_truncated_entropy()
+
+    assert compression.decode_image_to_rgb24(jpeg)[1:] == (96, 64)
+    with pytest.raises(CorruptImageError):
+        compression.decode_image_to_rgb24(corrupt)
+
+
+def test_decode_image_to_rgb24_reports_missing_pillow(monkeypatch) -> None:
     original_import = builtins.__import__
 
     def block(name, *args, **kwargs):
@@ -445,7 +321,7 @@ def test_decode_compressed_to_rgb24_reports_missing_pillow(monkeypatch) -> None:
 
     monkeypatch.setattr(builtins, "__import__", block)
     with pytest.raises(VideoEncoderError, match="Pillow is required"):
-        compression._decode_compressed_to_rgb24(b"image")
+        compression.decode_image_to_rgb24(b"image")
 
 
 def test_prefetch_image_decodes_only_compressed_schemas() -> None:
@@ -501,40 +377,11 @@ def test_encode_raw_image_to_compressed_rejects_tiny_frames() -> None:
         )
 
 
-def test_create_video_decompressor_explicit_backends() -> None:
-    pyav_decoder = compression.create_video_decompressor(mode=EncoderMode.PYAV)
-    ffmpeg_decoder = compression.create_video_decompressor(mode=EncoderMode.FFMPEG_CLI)
-    assert type(pyav_decoder).__name__ == "PyAVVideoDecompressor"
-    assert type(ffmpeg_decoder).__name__ == "FFmpegVideoDecompressor"
+@pytest.mark.parametrize("mode", list(EncoderMode))
+def test_create_video_decompressor_uses_ffmpeg_for_every_mode(mode: EncoderMode) -> None:
+    decoder = compression.create_video_decompressor(mode=mode)
 
-
-def test_create_video_decompressor_auto_falls_back_when_pyav_missing(monkeypatch) -> None:
-    original_import = builtins.__import__
-
-    def block_pyav(name, *args, **kwargs):
-        if name == "mcap_codec_support.video.pyav":
-            raise ImportError("missing PyAV")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", block_pyav)
-    monkeypatch.setattr(ffmpeg, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
-
-    decoder = compression.create_video_decompressor(mode=EncoderMode.AUTO)
-    assert type(decoder).__name__ == "FFmpegVideoDecompressor"
-
-
-def test_create_video_decompressor_auto_reraises_without_ffmpeg(monkeypatch) -> None:
-    original_import = builtins.__import__
-
-    def block(name, *args, **kwargs):
-        if name == "mcap_codec_support.video.pyav":
-            raise ImportError("missing PyAV")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", block)
-    monkeypatch.setattr(ffmpeg, "find_ffmpeg", lambda: None)
-    with pytest.raises(ImportError, match="missing PyAV"):
-        compression.create_video_decompressor(mode=EncoderMode.AUTO)
+    assert isinstance(decoder, ffmpeg.FFmpegVideoDecompressor)
 
 
 def test_compression_module_handles_missing_pillow_resampling(monkeypatch) -> None:
@@ -550,14 +397,3 @@ def test_compression_module_handles_missing_pillow_resampling(monkeypatch) -> No
     assert compression._PIL_BILINEAR is None
     monkeypatch.setattr(builtins, "__import__", original_import)
     importlib.reload(compression)
-
-
-@pytest.mark.parametrize("mode", ["L", "RGB", "CMYK"])
-@pytest.mark.parametrize("progressive", [False, True])
-def test_decode_jpeg_frame_preserves_valid_image_modes(mode: str, progressive: bool) -> None:
-    image = Image.new(mode, (65, 49))
-    buffer = BytesIO()
-    image.save(buffer, format="JPEG", progressive=progressive)
-    frame = pyav.decode_jpeg_frame(buffer.getvalue())
-    assert (frame.width, frame.height) == (65, 49)
-    assert not frame.is_corrupt

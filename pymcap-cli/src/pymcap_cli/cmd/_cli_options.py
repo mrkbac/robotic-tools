@@ -682,7 +682,7 @@ ScaleOption = Annotated[
     Parameter(name=["-s", "--scale"], group=ENCODING_GROUP),
 ]
 BackendOption = Annotated[
-    Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"],
+    Literal["auto", "ffmpeg-cli", "gstreamer"],
     Parameter(name=["--backend"], group=ENCODING_GROUP),
 ]
 FfmpegArgsOption = Annotated[
@@ -698,7 +698,7 @@ FfmpegArgsOption = Annotated[
     ),
 ]
 OptionalBackendOption = Annotated[
-    Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"] | None,
+    Literal["auto", "ffmpeg-cli", "gstreamer"] | None,
     Parameter(name=["--backend"], group=ENCODING_GROUP, help="Preset default: auto."),
 ]
 ImageFormatOption = Annotated[

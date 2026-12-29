@@ -65,7 +65,7 @@ def test_video_topic_options_override_selected_values_and_inherit_defaults() -> 
     resolved = _resolve_video_topic_options(
         _video_profiles(
             "/camera/front/image:quality=24,scale=1280,codec=h265",
-            "/camera/front/image:encoder=auto,backend=pyav",
+            "/camera/front/image:encoder=auto,backend=gstreamer",
         ),
         defaults,
     )
@@ -76,9 +76,14 @@ def test_video_topic_options_override_selected_values_and_inherit_defaults() -> 
             codec="h265",
             quality=24,
             scale=1280,
-            backend="pyav",
+            backend="gstreamer",
         )
     }
+
+
+def test_video_topic_options_reject_the_removed_pyav_backend() -> None:
+    with pytest.raises(ValueError, match="auto, ffmpeg-cli, gstreamer"):
+        _video_profiles("/camera/front/image:backend=pyav")
 
 
 @pytest.mark.parametrize("kind", ["pointcloud", "video"])

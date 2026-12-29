@@ -7,7 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 from mcap_codec_support.video.compression import _FfmpegCliCompressionBackend
-from mcap_codec_support.video.ffmpeg import check_encoder_cli, find_ffmpeg
+from mcap_codec_support.video.ffmpeg import (
+    FFmpegVideoDecompressor,
+    check_encoder_cli,
+    find_ffmpeg,
+)
 from pymcap_cli.core.processors.video_compress import (
     VideoEncoderSession,
     VideoEncoderSettings,
@@ -49,7 +53,6 @@ def test_resolve_video_encoder_settings_keeps_raw_input_dimensions(
 def test_video_session_ffmpeg_jpeg_preserves_scaled_image_boundaries(
     width: int, height: int, scale: int | None, output_size: tuple[int, int]
 ) -> None:
-    av = pytest.importorskip("av")
     image_module = pytest.importorskip("PIL.Image")
     if find_ffmpeg() is None or not check_encoder_cli("libx264"):
         pytest.skip("ffmpeg/libx264 not available")
@@ -100,15 +103,14 @@ def test_video_session_ffmpeg_jpeg_preserves_scaled_image_boundaries(
     finally:
         session.close()
 
-    decoder = av.CodecContext.create("h264", "r")
-    frames = [frame for packet in packets for frame in decoder.decode(av.Packet(packet))]
-    frames.extend(decoder.decode(None))
+    decoder = FFmpegVideoDecompressor("raw")
+    frames = [decoder.decompress(packet, "h264") for packet in packets]
+    assert decoder.flush() == []
     assert len(frames) == len(expected)
     for frame, expected_pixels in zip(frames, expected, strict=True):
+        assert frame is not None
         assert (frame.width, frame.height) == output_size
-        actual_pixels = frame.to_image().tobytes()
         mean_error = sum(
-            abs(actual - wanted)
-            for actual, wanted in zip(actual_pixels, expected_pixels, strict=True)
+            abs(actual - wanted) for actual, wanted in zip(frame.data, expected_pixels, strict=True)
         ) / len(expected_pixels)
         assert mean_error < 10

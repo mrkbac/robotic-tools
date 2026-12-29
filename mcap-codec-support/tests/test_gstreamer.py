@@ -204,14 +204,6 @@ class TestBackendSelection:
             "_create_gstreamer_backend_if_healthy",
             lambda *_: None,
         )
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend, "resolve_encoder", lambda *_: "libx264"
-        )
-        monkeypatch.setattr(
-            compression_module._FfmpegCliCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "h264_nvenc",
-        )
         backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
         assert backend.label == "ffmpeg-cli"
 

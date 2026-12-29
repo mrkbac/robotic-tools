@@ -27,9 +27,11 @@ SCENARIOS = (
     ),
     Scenario(
         "video",
-        "import importlib.util; "
         "from mcap_codec_support.video import VideoDecompressFactory; "
-        "VideoDecompressFactory(); assert importlib.util.find_spec('numpy') is None; "
+        "VideoDecompressFactory(); "
+        "from mcap_codec_support.video.common import PROBE_JPEG; "
+        "from mcap_codec_support.video.jpeg import validate_jpeg; "
+        "assert validate_jpeg(PROBE_JPEG) == (32, 32); "
         "from portable_ffmpeg import get_ffmpeg; assert callable(get_ffmpeg)",
     ),
     Scenario(

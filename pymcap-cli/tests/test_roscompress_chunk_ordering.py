@@ -107,7 +107,6 @@ def _per_channel_times(path: Path) -> dict[str, list[int]]:
 
 @pytest.mark.parametrize("per_channel", [False, True])
 def test_roscompress_compressed_group_overlap(tmp_path: Path, per_channel: bool):
-    pytest.importorskip("av")
     src = tmp_path / "in.mcap"
     out = tmp_path / "out.mcap"
     # Two cameras at different frame rates, both exceeding _INFLIGHT_PER_TOPIC

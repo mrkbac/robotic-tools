@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from mcap_codec_support.pointcloud import PointCloudDecompressFactory
     from mcap_codec_support.video import EncoderMode, VideoDecompressFactory
 
-VideoBackend: TypeAlias = Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"]
+VideoBackend: TypeAlias = Literal["auto", "ffmpeg-cli", "gstreamer"]
 
 
 def create_decoder_factories(

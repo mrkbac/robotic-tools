@@ -1,6 +1,7 @@
 """Live transforms for `pymcap-cli bridge proxy`."""
 
 import logging
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
@@ -141,6 +142,8 @@ class VideoTransformer:
     batch ``VideoCompressProcessor``) but drives it synchronously: a live proxy
     wants the latest frame with minimal latency, so there is no lookahead or
     B-frame buffering — each decoded frame is encoded and emitted immediately.
+    Some hardware encoders still return a frame one or more calls late, so each
+    packet is paired with the header of the frame it came from.
     """
 
     output_schema_encoding = SCHEMA_ENCODING
@@ -179,6 +182,7 @@ class VideoTransformer:
         self._target_scale_factor = 1.0
         self._applied_scale_factor = 1.0
         self._session = self._build_session(scale_factor=1.0, width=0, height=0)
+        self._pending: deque[_HeaderLike] = deque()
 
     def _build_session(
         self, *, scale_factor: float, width: int, height: int
@@ -192,6 +196,7 @@ class VideoTransformer:
             scale=adaptive_max_dimension(
                 self._config.scale, width=width, height=height, scale_factor=scale_factor
             ),
+            is_low_latency=True,
         )
 
     def request_scale_factor(self, scale_factor: float) -> None:
@@ -208,10 +213,17 @@ class VideoTransformer:
             self._session.close()
             self._session = self._build_session(scale_factor=target, width=width, height=height)
             self._applied_scale_factor = target
+        previous_encoder = self._session.encoder
         outcome = self._session.encode_with_fallback(frame, width, height)
-        if outcome.failed or outcome.data is None:
+        if self._session.encoder is not previous_encoder:
+            # Frames still inside a replaced encoder are gone.
+            self._pending.clear()
+        if outcome.failed:
             return None
-        header = _message_header(decoded)
+        self._pending.append(_message_header(decoded))
+        if outcome.data is None:
+            return None
+        header = self._pending.popleft()
         return TransformResult(
             payload=self._build_payload(
                 codec=self._config.codec,

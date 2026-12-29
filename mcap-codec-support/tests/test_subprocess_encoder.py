@@ -156,11 +156,11 @@ class TestFfmpegDiscovery:
             "run",
             lambda args, **_kwargs: subprocess.CompletedProcess(args, 0, help_text, ""),
         )
-        ffmpeg_module._frame_sync_args.cache_clear()
+        ffmpeg_module.frame_sync_args.cache_clear()
         try:
-            assert ffmpeg_module._frame_sync_args("/usr/bin/ffmpeg") == expected
+            assert ffmpeg_module.frame_sync_args("/usr/bin/ffmpeg") == expected
         finally:
-            ffmpeg_module._frame_sync_args.cache_clear()
+            ffmpeg_module.frame_sync_args.cache_clear()
 
     @pytest.mark.skipif(find_ffmpeg() is None, reason="ffmpeg not available")
     def test_check_encoder_cli_libx264(self) -> None:
@@ -292,16 +292,7 @@ class TestBackendSelection:
             lambda *_: None,
         )
 
-    def test_auto_falls_back_to_ffmpeg_when_pyav_is_missing(self, monkeypatch) -> None:
-        def raise_import_error(*_args):
-            raise ImportError("No module named av")
-
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend,
-            "resolve_encoder",
-            raise_import_error,
-        )
-
+    def test_auto_uses_ffmpeg(self) -> None:
         backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
 
         assert backend.label == "ffmpeg-cli"
@@ -312,66 +303,6 @@ class TestBackendSelection:
 
     def test_resolver_uses_available_av1_software_encoder(self) -> None:
         assert resolve_encoder("av1", test_fn=lambda encoder: encoder == "libsvtav1") == "libsvtav1"
-
-    def test_auto_prefers_ffmpeg_when_pyav_only_software_but_ffmpeg_has_hardware(
-        self, monkeypatch
-    ) -> None:
-        # PyAV present but its build lacks NVENC → resolves to software libx264;
-        # system ffmpeg has hardware NVENC. AUTO should pick ffmpeg-cli so the
-        # GPU is used (the common pip-installed-PyAV case).
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "libx264",
-        )
-        monkeypatch.setattr(
-            compression_module._FfmpegCliCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "h264_nvenc",
-        )
-        backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
-        assert backend.label == "ffmpeg-cli"
-
-    def test_auto_keeps_pyav_when_it_has_hardware(self, monkeypatch) -> None:
-        monkeypatch.setattr(compression_module.os, "cpu_count", lambda: 4)
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "h264_nvenc",
-        )
-        backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
-        assert backend.label != "ffmpeg-cli"
-
-    def test_auto_prefers_ffmpeg_for_hardware_on_high_core_hosts(self, monkeypatch) -> None:
-        monkeypatch.setattr(compression_module.os, "cpu_count", lambda: 8)
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "h264_nvenc",
-        )
-        monkeypatch.setattr(
-            compression_module._FfmpegCliCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "h264_nvenc",
-        )
-        backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
-        assert backend.label == "ffmpeg-cli"
-
-    def test_auto_keeps_pyav_when_neither_has_hardware(self, monkeypatch) -> None:
-        # No hardware anywhere → stay on PyAV (in-process, no subprocess/pipe cost).
-        monkeypatch.setattr(compression_module.os, "cpu_count", lambda: 8)
-        monkeypatch.setattr(
-            compression_module._PyAVCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "libx264",
-        )
-        monkeypatch.setattr(
-            compression_module._FfmpegCliCompressionBackend,
-            "resolve_encoder",
-            lambda *_: "libx264",
-        )
-        backend = create_video_compression_backend(EncoderMode.AUTO, "h264", do_video=True)
-        assert backend.label != "ffmpeg-cli"
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +337,7 @@ class TestFFmpegVideoEncoder:
         assert first_output_at is not None
 
     def test_encode_raw_bytes(self) -> None:
-        """Encode raw YUV420p bytes without PyAV."""
+        """Encode raw YUV420p bytes."""
         width, height = 64, 64
         frame_size = width * height * 3 // 2
         encoder = FFmpegVideoEncoder(

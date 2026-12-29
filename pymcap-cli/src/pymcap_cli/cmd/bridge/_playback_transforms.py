@@ -846,6 +846,9 @@ class _CompressedVideoMessage(Protocol):
 
 class _DecodedFrame(Protocol):
     @property
+    def skipped_packets(self) -> int: ...
+
+    @property
     def is_jpeg(self) -> bool: ...
 
     @property
@@ -914,14 +917,6 @@ class _VideoCompressTransform:
     def process(self, payload: bytes | memoryview, timestamp_ns: int) -> tuple[PlaybackOutput, ...]:
         decoded = self._decoder(payload)
         header = cast("_HeaderMessage", decoded).header
-        self._pending.append(
-            _VideoMeta(
-                timestamp_ns,
-                header.stamp.sec,
-                header.stamp.nanosec,
-                header.frame_id,
-            )
-        )
         frame, width, height = self._backend.decode_image(
             _ImageMessage(decoded, self._channel), self._normalized_schema_name
         )
@@ -939,18 +934,28 @@ class _VideoCompressTransform:
                     height=height,
                     scale_factor=self._scale_factor,
                 ),
+                is_low_latency=True,
             )
             self._session = session
         outcome = session.encode_with_fallback(frame, width, height)
         if outcome.failed:
             raise PlaybackError(f"Video encoding failed for {self._source.topic!r}")
-        if outcome.swapped and len(self._pending) > 1:
+        outputs = [self._output_for(self._pending.popleft(), data) for data in outcome.flushed]
+        if outcome.swapped and self._pending:
             raise PlaybackError(
                 f"Video encoder fallback lost buffered frames for {self._source.topic!r}"
             )
-        if outcome.data is None:
-            return ()
-        return (self._output_for(self._pending.popleft(), outcome.data),)
+        self._pending.append(
+            _VideoMeta(
+                timestamp_ns,
+                header.stamp.sec,
+                header.stamp.nanosec,
+                header.frame_id,
+            )
+        )
+        if outcome.data is not None:
+            outputs.append(self._output_for(self._pending.popleft(), outcome.data))
+        return tuple(outputs)
 
     def finish(self) -> tuple[PlaybackOutput, ...]:
         session = self._session
@@ -1029,21 +1034,26 @@ class _VideoDecompressTransform:
         frame = self._decompressor.decompress(bytes(decoded.data), decoded.format)
         if frame is None:
             return ()
-        return (self._output_for(self._pending.popleft(), frame),)
+        return (self._output_for(frame),)
 
     def finish(self) -> tuple[PlaybackOutput, ...]:
-        outputs = [
-            self._output_for(self._pending.popleft(), frame)
-            for frame in self._decompressor.flush()
-            if self._pending
-        ]
+        outputs = tuple(
+            self._output_for(frame) for frame in self._decompressor.flush() if self._pending
+        )
         if self._pending:
-            raise PlaybackError(
-                f"Video decoder did not flush every frame for {self._source.topic!r}"
+            logger.warning(
+                "%d video packet(s) of %s could not be decoded, because they are damaged or "
+                "come before the first keyframe",
+                len(self._pending),
+                self._source.topic,
             )
-        return tuple(outputs)
+            self._pending.clear()
+        return outputs
 
-    def _output_for(self, meta: _VideoMeta, frame: _DecodedFrame) -> PlaybackOutput:
+    def _output_for(self, frame: _DecodedFrame) -> PlaybackOutput:
+        for _ in range(min(frame.skipped_packets, len(self._pending) - 1)):
+            self._pending.popleft()
+        meta = self._pending.popleft()
         header = {
             "stamp": {"sec": meta.stamp_sec, "nanosec": meta.stamp_nanosec},
             "frame_id": meta.frame_id,
@@ -1063,7 +1073,7 @@ class _VideoDecompressTransform:
         return PlaybackOutput(self._output, meta.timestamp_ns, self._encoder(payload))
 
     def close(self) -> None:
-        return
+        self._decompressor.close()
 
 
 class _PointcloudDecompressTransform:

@@ -1,6 +1,6 @@
 """Video MCAP factories, schema constants, and backend helpers."""
 
-from mcap_codec_support._protocols import AnyVideoBackend, VideoCompressionBackend
+from mcap_codec_support._protocols import VideoCompressionBackend
 from mcap_codec_support.video._messages import CompressedImage, Image
 from mcap_codec_support.video.common import (
     CorruptImageError,
@@ -35,7 +35,6 @@ __all__ = [
     "IMAGE",
     "IMAGE_SCHEMAS",
     "RAW_SCHEMAS",
-    "AnyVideoBackend",
     "CompressedImage",
     "CorruptImageError",
     "EncoderBackend",

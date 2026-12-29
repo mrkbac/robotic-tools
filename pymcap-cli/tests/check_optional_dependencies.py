@@ -68,8 +68,7 @@ SCENARIOS = (
         (
             "python",
             "-c",
-            "import importlib.util; import mcap_codec_support.video; "
-            "assert importlib.util.find_spec('numpy') is None",
+            "import mcap_codec_support.video.jpeg, portable_ffmpeg, simplejpeg",
         ),
     ),
     Scenario("xxhash", ("pymcap-cli", "index", "--help")),

@@ -520,15 +520,17 @@ class _FakeVideoBackend:
         *,
         input_pix_fmt: str | None = None,
         scale: tuple[int, int] | None = None,
+        is_low_latency: bool = False,
     ) -> _FakeVideoEncoder:
         del input_pix_fmt, scale
+        assert is_low_latency
         return _FakeVideoEncoder(codec_name)
 
     def get_pix_fmt(self, _topic: str) -> str | None:
         return None
 
 
-@pytest.mark.parametrize("backend", ["auto", "pyav", "ffmpeg-cli", "gstreamer"])
+@pytest.mark.parametrize("backend", ["auto", "ffmpeg-cli", "gstreamer"])
 def test_video_transformer_uses_roscompress_backend_resolver(
     monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
@@ -754,6 +756,8 @@ def test_video_transformer_rebuilds_session_on_scale_factor_change(
     )
 
     class _FakeSession:
+        encoder = None
+
         def __init__(self, scale_factor: float) -> None:
             self.scale_factor = scale_factor
 
@@ -801,6 +805,60 @@ def test_video_transformer_rebuilds_session_on_scale_factor_change(
     assert transformer.transform(decoded, 0) is not None
     assert built == [(0.5, 640, 480)]
     assert transformer._applied_scale_factor == 0.5
+
+
+def test_video_transformer_pairs_delayed_packets_with_their_own_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DelayedSession:
+        """Returns each frame's packet one frame later, like an encoder that buffers."""
+
+        def __init__(self) -> None:
+            self.encoder: object = object()
+            self._previous: bytes | None = None
+
+        def decode_image(self, live: SimpleNamespace, _schema: str) -> tuple[bytes, int, int]:
+            return live.decoded_message.data, 4, 4
+
+        def encode_with_fallback(self, frame: bytes, _w: int, _h: int) -> SimpleNamespace:
+            if frame == b"restart":
+                self.encoder = object()
+                self._previous = None
+            data, self._previous = self._previous, frame
+            return SimpleNamespace(failed=False, data=data)
+
+    class _FakeImage:
+        _type = "sensor_msgs/msg/Image"
+
+        def __init__(self, sec: int, data: bytes) -> None:
+            self.header = SimpleNamespace(
+                stamp=SimpleNamespace(sec=sec, nanosec=0), frame_id="CAM_FRONT"
+            )
+            self.data = data
+
+    monkeypatch.setattr(
+        video_compress,
+        "resolve_video_compression_backend",
+        lambda **_kwargs: ResolvedVideoCompressionBackend(_FakeVideoBackend(), "encoder"),
+    )
+    transformer = VideoTransformer(RoscompressConfig(image_format="video"), "/CAM_FRONT/image")
+    monkeypatch.setattr(transformer, "_session", _DelayedSession())
+    monkeypatch.setattr(
+        transformer, "_build_payload", lambda *, stamp_sec, data, **_kwargs: (stamp_sec, data)
+    )
+
+    results = [
+        transformer.transform(_FakeImage(sec, data), 0)
+        for sec, data in enumerate([b"a", b"b", b"restart", b"c", b"d"])
+    ]
+
+    assert [result.payload if result else None for result in results] == [
+        None,
+        (0, b"a"),
+        None,
+        (2, b"restart"),
+        (3, b"c"),
+    ]
 
 
 def test_transform_worker_reports_consecutive_failures_once(monkeypatch):

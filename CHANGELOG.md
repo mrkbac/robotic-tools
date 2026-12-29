@@ -40,6 +40,30 @@ User-facing notes for releases.
   connection no longer stops the proxy from forwarding data.
 - `bridge proxy` without the `webtransport` extra printed the command to install
   it without the extras' names.
+- **Breaking:** the PyAV backend is gone, and with it `--backend pyav`,
+  `--video-backend pyav`, `--mode pyav`, and `backend=pyav` in topic options. Use
+  `auto`, `ffmpeg-cli`, or `gstreamer`. Video work now always uses an `ffmpeg` or
+  GStreamer you can choose yourself, including its hardware encoders. Without
+  `ffmpeg` on `PATH`, the `video` extra downloads a portable one on first use, on
+  Linux and macOS (x86_64, arm64) and Windows (x86_64); elsewhere, install `ffmpeg`.
+  Without video hardware this takes up to about 50% longer than PyAV with ffmpeg 6,
+  and is faster to about 35% slower with ffmpeg 9.
+- `roscompress` of JPEG cameras no longer raises the contrast by about 3%, which
+  the PyAV backend did.
+- `rosdecompress --jpeg-quality` now takes effect with every backend. PyAV ignored
+  it, so images are larger and better than before at the default of 90.
+- `rosdecompress` and `bridge` keep the right timestamps when a recording starts
+  between two keyframes or contains a damaged video packet, and report how many
+  packets gave no image. With `ffmpeg-cli`, `rosdecompress` is also several times
+  faster.
+- `bridge proxy` with `ffmpeg-cli` sent every video frame several frames late and
+  with the timestamp of a later one.
+- `video` keeps the recorded time between frames with every encoder, and only
+  picks hardware encoders that work on the machine. `--quality` and
+  `--crf` now set a constant quality, except on VideoToolbox. PyAV turned them into
+  a few fixed bitrates, the same one for all three `--quality` presets. MP4 files are
+  much smaller with the presets, and larger with `--crf 18` or lower. It stops with an
+  error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
 
@@ -53,6 +77,22 @@ User-facing notes for releases.
 - The `draco` extra needs DracoPy 2.0 or newer. With 1.7, compressing a point cloud
   silently dropped every field except the position, such as `intensity`.
 - `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.
+- **Breaking:** removed `EncoderMode.PYAV`, the module
+  `mcap_codec_support.video.pyav`, `video.common.get_encoder_options`, and the
+  `AnyVideoBackend` protocol; use `VideoCompressionBackend`. The `video` extra
+  installs `simplejpeg` (and NumPy) instead of `av`.
+- **Breaking:** the ffmpeg backend of `create_video_compression_backend` returns
+  complete JPEGs from `decode_image`, with `get_pix_fmt()` being `"mjpeg"`, instead
+  of RGB pixels.
+- `FFmpegVideoEncoder` and `create_encoder` accept `is_low_latency=True`, which
+  returns each frame's packet right away where the encoder allows it, for live
+  streams. SVT-AV1 stays a few frames behind.
+- `VideoDecompressorProtocol` and `FFmpegVideoDecompressor` have a `close()` method that
+  stops the decoder at once.
+- `DecompressedFrame.skipped_packets` tells how many packets before a frame gave no
+  image.
+- `FFmpegVideoDecompressor` returns each frame with its own packet instead of
+  several packets later, and follows changes of the resolution of H.264 and H.265.
 
 ### pureini
 

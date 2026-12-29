@@ -7,7 +7,7 @@ from typing import Literal, cast, get_args
 
 from pymcap_cli.utils import compile_topic_patterns
 
-BackendName = Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"]
+BackendName = Literal["auto", "ffmpeg-cli", "gstreamer"]
 CloudiniVersion = Literal[5, 6]
 PointCloudCompression = Literal["zstd", "lz4", "none"]
 PointCloudEncoding = Literal["lossy", "lossless", "none"]

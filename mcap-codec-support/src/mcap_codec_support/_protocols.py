@@ -2,18 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from av import VideoFrame
-
     from mcap_codec_support.video.common import DecompressedFrame, EncoderConfig
-
-# The frame representation differs by backend: PyAV works on ``av.VideoFrame``,
-# the ffmpeg-CLI backend on raw ``bytes``. Parameterizing keeps decode→encode
-# paired per backend instead of pretending they share one frame type.
-FrameT = TypeVar("FrameT")
-_FrameT_contra = TypeVar("_FrameT_contra", contravariant=True)
 
 
 class RawImageMessage(Protocol):
@@ -54,12 +46,12 @@ class DecodableImageMessage(Protocol):
     def channel(self) -> _ChannelTopic: ...
 
 
-class VideoEncoderProtocol(Protocol[_FrameT_contra]):
-    """Encoder interface; ``FrameT`` is the per-backend frame type."""
+class VideoEncoderProtocol(Protocol):
+    """Encoder interface."""
 
     config: EncoderConfig
 
-    def encode(self, frame: _FrameT_contra) -> bytes | None: ...
+    def encode(self, frame: bytes) -> bytes | None: ...
 
     def flush_packets(self) -> list[bytes]: ...
 
@@ -79,14 +71,13 @@ class VideoDecompressorProtocol(Protocol):
         """Flush any buffered frames from the decoder."""
         ...
 
+    def close(self) -> None:
+        """Stop the decoder and drop its buffered frames."""
+        ...
 
-class VideoCompressionBackend(Protocol[FrameT]):
-    """Backend used by roscompress for CompressedVideo output.
 
-    ``FrameT`` ties ``decode_*`` output to the frame type ``create_encoder``'s
-    encoder consumes, so a backend can't decode to one frame type and encode
-    another.
-    """
+class VideoCompressionBackend(Protocol):
+    """Backend used by roscompress for CompressedVideo output."""
 
     label: str
     prefetch_supported: bool
@@ -95,11 +86,11 @@ class VideoCompressionBackend(Protocol[FrameT]):
 
     def resolve_encoder(self, codec: str) -> str: ...
 
-    def decode_compressed(self, data: bytes) -> tuple[FrameT, int, int]: ...
+    def decode_compressed(self, data: bytes) -> tuple[bytes, int, int]: ...
 
     def decode_image(
         self, msg: DecodableImageMessage, schema_name: str
-    ) -> tuple[FrameT, int, int]: ...
+    ) -> tuple[bytes, int, int]: ...
 
     def create_encoder(
         self,
@@ -111,11 +102,7 @@ class VideoCompressionBackend(Protocol[FrameT]):
         input_pix_fmt: str | None = None,
         scale: tuple[int, int] | None = None,
         extra_args: tuple[str, ...] = (),
-    ) -> VideoEncoderProtocol[FrameT]: ...
+        is_low_latency: bool = False,
+    ) -> VideoEncoderProtocol: ...
 
     def get_pix_fmt(self, topic: str) -> str | None: ...
-
-
-# A backend chosen at runtime is either the PyAV (VideoFrame) or ffmpeg-CLI
-# (bytes) flavor; this union is the honest type at that dynamic boundary.
-AnyVideoBackend: TypeAlias = "VideoCompressionBackend[VideoFrame] | VideoCompressionBackend[bytes]"

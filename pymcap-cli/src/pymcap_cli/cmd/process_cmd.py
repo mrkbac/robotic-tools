@@ -326,15 +326,14 @@ def process(
         Parameter(name=["--video-scale"], group=COMPRESS_GROUP, help="Cap max image dimension."),
     ] = None,
     video_backend: Annotated[
-        Literal["auto", "pyav", "ffmpeg-cli", "gstreamer"],
+        Literal["auto", "ffmpeg-cli", "gstreamer"],
         Parameter(
             name=["--video-backend"],
             group=COMPRESS_GROUP,
-            help="Video encode backend: pyav (in-process), ffmpeg-cli (system "
-            "ffmpeg subprocess — hardware NVENC without a custom PyAV build), or "
-            "gstreamer (L4T GStreamer nvjpegdec + nvv4l2 — hardware JPEG decode + "
-            "encode; nvjpegdec can crush shadows on full-range footage). auto "
-            "uses it only when its hardware probe succeeds.",
+            help="Video encode backend: ffmpeg-cli (system ffmpeg, including its "
+            "hardware encoders) or gstreamer (L4T GStreamer nvjpegdec + nvv4l2 — "
+            "hardware JPEG decode + encode; nvjpegdec can crush shadows on full-range footage). "
+            "auto uses it only when its hardware probe succeeds.",
         ),
     ] = "auto",
     video_encoder: Annotated[

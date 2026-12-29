@@ -8,7 +8,7 @@ Thin preset over the processing pipeline: builds the decompress processors
 
 import logging
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from cyclopts import Group, Parameter, validators
 from mcap_codec_support.video import EncoderMode
@@ -32,6 +32,9 @@ from pymcap_cli.cmd._run_processor import (
 from pymcap_cli.core.mcap_processor import InputOptions, OutputOptions
 from pymcap_cli.core.mcap_transform import print_size_comparison
 from pymcap_cli.utils import output_overwrites_input
+
+if TYPE_CHECKING:
+    from pymcap_cli.core.processors.base import InputProcessor
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -111,7 +114,7 @@ def rosdecompress(
     jpeg_quality
         JPEG quality (1-100) when video_format=compressed. Default: 90.
     backend
-        Video decoder backend: auto, pyav, or ffmpeg-cli. Default: auto.
+        Video decoder backend: auto or ffmpeg-cli. Default: auto.
     pointcloud
         Enable point cloud decompression. Default: True.
     """
@@ -132,7 +135,7 @@ def rosdecompress(
     pc_state = "enabled" if pointcloud else "disabled"
     console.print(f"[cyan]Point cloud decompression:[/cyan] {pc_state}")
 
-    extras = []
+    extras: list[InputProcessor] = []
     if video:
         from pymcap_cli.core.processors.decompress import (  # noqa: PLC0415
             VideoDecompressProcessor,

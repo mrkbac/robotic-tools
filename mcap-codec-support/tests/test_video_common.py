@@ -6,11 +6,9 @@ import mcap_codec_support.video.common as common
 import mcap_codec_support.video.compression as compression_module
 import pytest
 from mcap_codec_support.video.common import (
-    VideoCodec,
     VideoEncoderError,
     build_encoder_options,
     calculate_downscale_dimensions,
-    get_encoder_options,
     get_software_encoder,
     raw_image_to_pil,
     resolve_encoder,
@@ -21,8 +19,8 @@ from mcap_codec_support.video.common import (
 @pytest.mark.parametrize(
     ("codec_name", "quality", "preset", "expected", "bit_rate"),
     [
-        ("libx264", 24, None, {"crf": "24", "preset": "superfast", "tune": "zerolatency"}, None),
-        ("libx264", 24, "fast", {"crf": "24", "preset": "fast", "tune": "zerolatency"}, None),
+        ("libx264", 24, None, {"crf": "24", "preset": "superfast"}, None),
+        ("libx264", 24, "fast", {"crf": "24", "preset": "fast"}, None),
         ("libx265", 26, None, {"crf": "26", "preset": "superfast"}, None),
         ("h264_videotoolbox", 28, None, {}, 5_000_000),
         ("hevc_videotoolbox", 22, None, {}, 5_000_000 * 2),
@@ -47,19 +45,6 @@ def test_build_encoder_options_videotoolbox_scales_bitrate() -> None:
     assert bit_rate == 1_250_000
 
 
-@pytest.mark.parametrize(
-    ("codec", "encoder", "expected"),
-    [
-        (VideoCodec.H264, "h264_nvenc", {"preset": "p4"}),
-        (VideoCodec.H264, "libx264", {"preset": "medium"}),
-        (VideoCodec.H265, "libx265", {"preset": "medium"}),
-        (VideoCodec.VP9, "libvpx-vp9", {}),
-    ],
-)
-def test_get_encoder_options(codec: VideoCodec, encoder: str, expected: dict[str, str]) -> None:
-    assert get_encoder_options(codec, encoder) == expected
-
-
 def test_get_software_encoder_rejects_unknown_codec() -> None:
     with pytest.raises(ValueError, match="Unsupported codec 'unknown'"):
         get_software_encoder("unknown")
@@ -75,6 +60,14 @@ def test_get_software_encoder_rejects_unknown_codec() -> None:
         (
             SimpleNamespace(width=1, height=1, encoding="mono8", step=1, data=b""),
             "Image has no data",
+        ),
+        (
+            SimpleNamespace(width=5, height=3, encoding="rgb8", step=14, data=bytes(42)),
+            "step 14 is smaller than row size 15",
+        ),
+        (
+            SimpleNamespace(width=5, height=3, encoding="rgb8", step=17, data=bytes(50)),
+            "50 bytes, expected at least 51",
         ),
     ],
 )
@@ -103,6 +96,19 @@ def test_encode_raw_image_rejects_unknown_format() -> None:
 )
 def test_calculate_downscale_dimensions(width, height, maximum, expected) -> None:
     assert calculate_downscale_dimensions(width, height, maximum) == expected
+
+
+@pytest.mark.parametrize(
+    ("encoding", "expected_pixel"),
+    [("rgb8", b"\x0a\x14\x1e"), ("bgr8", b"\x1e\x14\x0a")],
+)
+def test_raw_image_to_pil_honors_padded_rows(encoding: str, expected_pixel: bytes) -> None:
+    row = b"\x0a\x14\x1e" * 5
+    message = SimpleNamespace(
+        width=5, height=3, encoding=encoding, step=17, data=(row + b"\xa0\xb0") * 3
+    )
+
+    assert raw_image_to_pil(message).tobytes() == expected_pixel * 15
 
 
 def test_raw_image_to_pil_converts_mono_to_rgb() -> None:

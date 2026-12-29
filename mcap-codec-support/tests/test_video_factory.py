@@ -16,14 +16,14 @@ def _channel(channel_id: int) -> SimpleNamespace:
 
 
 def test_decoder_for_returns_none_when_cdr_schema_decoder_is_missing(monkeypatch) -> None:
-    factory = VideoDecompressFactory(backend=EncoderMode.PYAV)
+    factory = VideoDecompressFactory(backend=EncoderMode.FFMPEG_CLI)
     monkeypatch.setattr(factory._cdr_factory, "decoder_for", lambda *_: None)
 
     assert factory.decoder_for("cdr", _schema(), _channel(1)) is None
 
 
 def test_decoder_for_returns_none_when_video_packet_is_buffered(monkeypatch) -> None:
-    factory = VideoDecompressFactory(backend=EncoderMode.PYAV)
+    factory = VideoDecompressFactory(backend=EncoderMode.FFMPEG_CLI)
     decoded = SimpleNamespace(
         format="h264",
         data=memoryview(b"packet"),
