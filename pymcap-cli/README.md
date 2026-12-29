@@ -514,13 +514,15 @@ modifiers (`@@`) are not supported by `--where`.
 
 ### `recover` — Advanced Recovery
 
-Recover data from potentially corrupt MCAP files with intelligent error handling.
+Recover data from potentially corrupt MCAP files. Every chunk is unpacked and compared
+with its checksum, if it has one. Damaged chunks are left out, and the exit code is `3` when some
+data was lost.
 
 ```bash
 # Basic recovery
 pymcap-cli recover corrupt.mcap -o fixed.mcap
 
-# Force chunk decoding for maximum recovery
+# Also rebuild every chunk and its message index, if the result is still not readable
 pymcap-cli recover corrupt.mcap -o fixed.mcap --always-decode-chunk
 ```
 
@@ -1227,6 +1229,11 @@ WebTransport needs Python 3.12 or newer on Linux (x86_64, aarch64, glibc 2.34+) 
 macOS arm64. Without the extra, or elsewhere, the proxy serves WebSocket only. `bridge serve` serves
 WebSocket only for now: it selects recordings by URL query, which the QUIC stack
 does not yet pass to servers.
+
+Digitalis also needs only the `ws://` URL: the proxy tells it about WebTransport, and it
+switches over by itself without losing messages. Where UDP is blocked or the browser lacks
+WebTransport, it stays on WebSocket. The proxy logs `Proxy client connected over WebTransport`
+for each switch.
 
 Without `--webtransport-cert/--webtransport-key`, a self-signed certificate is
 kept in the user cache directory and reused across restarts, so clients can keep

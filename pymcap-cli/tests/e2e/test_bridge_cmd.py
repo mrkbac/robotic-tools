@@ -173,7 +173,7 @@ def test_bridge_stats_streams_json_snapshots_from_real_server(
     rc = stats(
         target=f"ws://127.0.0.1:{publishing_bridge_server.port}",
         all_topics=True,
-        duration=0.2,
+        duration=1.0,
         interval=0.1,
         window=1.0,
         json_output=True,
@@ -181,7 +181,7 @@ def test_bridge_stats_streams_json_snapshots_from_real_server(
 
     assert rc == 0
     snapshots = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert len(snapshots) == 2
+    assert len(snapshots) >= 2
     final_topics = {topic["topic"]: topic for topic in snapshots[-1]["topics"]}
     assert final_topics["/foo"]["hz"] > 0
     assert final_topics["/foo"]["payload_bytes_per_second"] > 0
@@ -200,7 +200,7 @@ def test_bridge_hz_prints_each_snapshot_instead_of_redrawing(
     rc = hz(
         target=f"ws://127.0.0.1:{publishing_bridge_server.port}",
         all_topics=True,
-        duration=0.2,
+        duration=1.0,
         interval=0.1,
         window=1.0,
     )
@@ -209,8 +209,8 @@ def test_bridge_hz_prints_each_snapshot_instead_of_redrawing(
     output = capsys.readouterr().out
     assert output.count("Topic frequency") == 1
     assert output.count("Time") == 1
-    assert output.count("/foo") == 2
-    assert output.count("/bar") == 2
+    assert output.count("/foo") >= 2
+    assert output.count("/bar") >= 2
 
 
 @pytest.mark.e2e

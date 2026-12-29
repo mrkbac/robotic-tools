@@ -159,30 +159,131 @@ def test_unrepresentable_64_bit_integer_delta_is_rejected(field_type: FieldType,
         fields=[PointField(name="value", offset=0, type=field_type)],
     )
 
-    with pytest.raises(RuntimeError, match="varint cannot represent"):
+    with pytest.raises(RuntimeError, match="cannot represent"):
         PointcloudEncoder(info).encode(point)
 
 
-def test_lossy_float_saturation_does_not_emit_reserved_varint():
+def test_chunk_boundary_int64_delta_validation_resets_previous():
+    n = 32769
     info = EncodingInfo(
-        width=2,
+        fields=[PointField("t", 0, FieldType.INT64)],
+        width=n,
         height=1,
-        point_step=4,
+        point_step=8,
+        version=5,
+        encoding_opt=EncodingOptions.LOSSLESS,
+        compression_opt=CompressionOption.NONE,
+    )
+    # Valid at chunk 1 start (previous resets to 0 -> delta is i64::MIN + 1)
+    raw_valid = struct.pack(f"<{n}q", *([0] * 32767 + [1, -(1 << 63) + 1]))
+    encoded = PointcloudEncoder(info).encode(raw_valid)
+    decoded, _ = PointcloudDecoder().decode(encoded)
+    assert decoded == raw_valid
+
+    # Invalid at chunk 1 start (previous resets to 0 -> delta is i64::MIN)
+    raw_invalid = struct.pack(f"<{n}q", *([0] * 32767 + [1, -(1 << 63)]))
+    with pytest.raises(RuntimeError, match="cannot represent"):
+        PointcloudEncoder(info).encode(raw_invalid)
+
+
+@pytest.mark.parametrize("version", [3, 5])
+def test_lossy_int64_minimum_at_chunk_start(version: int):
+    n = 32769
+    info = EncodingInfo(
+        fields=[PointField("t", 0, FieldType.INT64)],
+        width=n,
+        height=1,
+        point_step=8,
+        version=version,
+        encoding_opt=EncodingOptions.LOSSY,
+        compression_opt=CompressionOption.NONE,
+    )
+    raw = struct.pack(f"<{n}q", *([1, 2] * 16384 + [-(1 << 63)]))
+    encoder = PointcloudEncoder(info)
+    if version == 5:
+        # Alternating values select the palette, which stores raw integers.
+        decoded, _ = PointcloudDecoder().decode(encoder.encode(raw))
+        assert decoded == raw
+    else:
+        with pytest.raises(RuntimeError, match="cannot represent"):
+            encoder.encode(raw)
+
+
+@pytest.mark.parametrize("version", [5, 6])
+def test_lossy_adaptive_delta_rejects_int64_minimum_at_chunk_start(version: int):
+    n = 32769
+    info = EncodingInfo(
+        fields=[PointField("t", 0, FieldType.INT64)],
+        width=n,
+        height=1,
+        point_step=8,
+        version=version,
+        encoding_opt=EncodingOptions.LOSSY,
+        compression_opt=CompressionOption.NONE,
+    )
+    # A steady ramp selects a delta mode, whose first value is its own delta.
+    raw = struct.pack(f"<{n}q", *range(32768), -(1 << 63))
+    with pytest.raises(RuntimeError, match="cannot represent"):
+        PointcloudEncoder(info).encode(raw)
+
+
+def test_v6_rejects_int64_minimum_when_deltas_compress_best():
+    # The deltas compress better than the palette here, but the first one is -2**63.
+    order = [0, 7, 2, 15, 6, 1, 9, 4, 12, 3, 11, 5, 14, 8, 13, 10]
+    values = [-(1 << 63) + step for step in order] * 256
+    info = EncodingInfo(
+        fields=[
+            *(
+                PointField(name, 4 * axis, FieldType.FLOAT32, 0.001)
+                for axis, name in enumerate("xyz")
+            ),
+            PointField("t", 12, FieldType.INT64),
+        ],
+        width=len(values),
+        height=1,
+        point_step=20,
+        version=6,
+        encoding_opt=EncodingOptions.LOSSY,
+        compression_opt=CompressionOption.ZSTD,
+    )
+    raw = b"".join(struct.pack("<3fq", 0.0, 0.0, 0.0, value) for value in values)
+    with pytest.raises(RuntimeError, match="cannot represent"):
+        PointcloudEncoder(info).encode(raw)
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+@pytest.mark.parametrize("field_type", [FieldType.FLOAT32, FieldType.FLOAT64])
+@pytest.mark.parametrize("field_count", [1, 3, 4])
+def test_lossy_float_out_of_range_becomes_nan(
+    version: int, field_type: FieldType, field_count: int
+):
+    code = "f" if field_type == FieldType.FLOAT32 else "d"
+    size = struct.calcsize(code)
+    info = EncodingInfo(
+        width=6,
+        height=1,
+        point_step=size * field_count,
         encoding_opt=EncodingOptions.LOSSY,
         compression_opt=CompressionOption.NONE,
         fields=[
-            PointField(
-                name="value",
-                offset=0,
-                type=FieldType.FLOAT32,
-                resolution=0.01,
-            )
+            PointField(name=f"f{index}", offset=size * index, type=field_type, resolution=0.5)
+            for index in range(field_count)
         ],
+        version=version,
     )
+    values = [1.0, math.inf, 2.0, -math.inf, -1e20, 3.0]
+    layout = f"<{6 * field_count}{code}"
+    source = struct.pack(layout, *(value for value in values for _ in range(field_count)))
 
-    decoded = _roundtrip(info, struct.pack("<ff", -1e20, 0.0))
+    decoded = struct.unpack(layout, _roundtrip(info, source))
 
-    assert all(math.isfinite(value[0]) for value in struct.iter_unpack("<f", decoded))
+    # V6 stores such chunks of leading FLOAT32 fields as they are.
+    is_kept = version == 6 and field_type == FieldType.FLOAT32 and field_count >= 3
+    nan = math.nan
+    expected = struct.unpack(layout, source) if is_kept else [1.0, nan, 2.0, nan, nan, 3.0]
+    if not is_kept:
+        expected = [value for value in expected for _ in range(field_count)]
+    assert decoded == pytest.approx(expected, rel=0, abs=0, nan_ok=True)
 
 
 def test_lossy_float_rejects_non_finite_multiplier():
@@ -202,7 +303,7 @@ def test_lossy_float_rejects_non_finite_multiplier():
         ],
     )
 
-    with pytest.raises(RuntimeError, match="resolution is too small"):
+    with pytest.raises(RuntimeError, match="resolution that is too small"):
         PointcloudEncoder(info).encode(struct.pack("<f", 1.0))
 
 
@@ -573,3 +674,14 @@ assert "zstandard" not in sys.modules
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+def test_encode_with_chunks_too_large_for_lz4_raises(version: int):
+    fields = [PointField(f"field_{index}", 0, FieldType.UINT16) for index in range(6600)]
+    info = EncodingInfo(
+        fields, 32768, 1, 2, EncodingOptions.LOSSY, CompressionOption.LZ4, version=version
+    )
+
+    with pytest.raises(RuntimeError, match="too large for LZ4"):
+        PointcloudEncoder(info).encode(bytes(65536))

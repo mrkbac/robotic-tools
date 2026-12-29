@@ -7,6 +7,7 @@ import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import cache
 from itertools import groupby
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
@@ -17,7 +18,7 @@ from small_mcap.records import MAGIC, MAGIC_SIZE, Opcode
 from pymcap_cli.types.qos import Durability, History, Liveliness, Reliability
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Container, Iterator, Mapping
 
 
 _QOS_POLICY_FIELDS: tuple[
@@ -117,6 +118,8 @@ class Severity(str, Enum):
 
 
 _RECORD_HEADER = struct.Struct("<BQ")
+# offset, opcode, length, and the size of the pickled record that follows
+_SPOOL_HEADER = struct.Struct("<QBQQ")
 _U16 = struct.Struct("<H")
 _U32 = struct.Struct("<I")
 _U64 = struct.Struct("<Q")
@@ -590,33 +593,47 @@ class _FrameStore:
         # by McapDoctor.examine(), so a with-statement cannot own this handle.
         self._stream = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         self._count = 0
-        self._section_for_frame: Callable[[Frame], Section] | None = None
+        self._section_resolver: Callable[[int, int], Section] | None = None
 
     def append(self, frame: Frame) -> None:
         # All later checks use the compact parsed representation. Keeping the raw
         # record body would duplicate chunks and large attachments in the spool.
-        frame.body = b""
-        pickle.dump(frame, self._stream, protocol=pickle.HIGHEST_PROTOCOL)
+        parsed = pickle.dumps(frame.parsed, protocol=pickle.HIGHEST_PROTOCOL)
+        self._stream.write(
+            _SPOOL_HEADER.pack(frame.offset, frame.opcode, frame.length, len(parsed))
+        )
+        self._stream.write(parsed)
         self._count += 1
 
     def __iter__(self) -> Iterator[Frame]:
-        self._stream.flush()
-        self._stream.seek(0)
-        try:
-            while True:
-                try:
-                    # This private temporary file contains only frames serialized
-                    # by append() in this process; no untrusted pickle is accepted.
-                    frame = pickle.load(self._stream)  # noqa: S301
-                except EOFError:
-                    return
-                if not isinstance(frame, Frame):
-                    raise TypeError(f"invalid doctor frame spool entry: {type(frame).__name__}")
-                if self._section_for_frame is not None:
-                    frame.section = self._section_for_frame(frame)
-                yield frame
-        finally:
-            self._stream.seek(0, 2)
+        return self.select()
+
+    def select(
+        self, opcodes: Container[int] | None = None, *, section: Section | None = None
+    ) -> Iterator[Frame]:
+        """Yield the frames that match, without loading the others from the spool."""
+        position = 0
+        while True:
+            # Iterations may interleave, so each one keeps its own position.
+            self._stream.seek(position)
+            header = self._stream.read(_SPOOL_HEADER.size)
+            if not header:
+                return
+            offset, opcode, length, parsed_size = _SPOOL_HEADER.unpack(header)
+            position += _SPOOL_HEADER.size + parsed_size
+            if opcodes is not None and opcode not in opcodes:
+                continue
+            frame_section = (
+                Section.UNKNOWN
+                if self._section_resolver is None
+                else self._section_resolver(offset, opcode)
+            )
+            if section is not None and frame_section != section:
+                continue
+            # This private temporary file contains only records serialized by
+            # append() in this process; no untrusted pickle is accepted.
+            parsed = pickle.loads(self._stream.read(parsed_size))  # noqa: S301
+            yield Frame(offset, opcode, length, b"", parsed, frame_section)
 
     def __len__(self) -> int:
         return self._count
@@ -624,8 +641,8 @@ class _FrameStore:
     def first(self) -> Frame | None:
         return next(iter(self), None)
 
-    def set_section_resolver(self, resolver: Callable[[Frame], Section]) -> None:
-        self._section_for_frame = resolver
+    def set_section_resolver(self, resolver: Callable[[int, int], Section]) -> None:
+        self._section_resolver = resolver
 
     def close(self) -> None:
         self._stream.close()
@@ -1578,24 +1595,24 @@ class McapDoctor:
         )
         data_end_frame = self._first_frame(Opcode.DATA_END)
 
-        def section_for_frame(frame: Frame) -> Section:
-            if frame.opcode == Opcode.FOOTER:
+        def section_at(offset: int, opcode: int) -> Section:
+            if opcode == Opcode.FOOTER:
                 return Section.FOOTER
-            if footer_frame and frame.offset > footer_frame.offset:
+            if footer_frame and offset > footer_frame.offset:
                 return Section.AFTER_FOOTER
             if (
                 footer is not None
                 and footer.summary_offset_start
-                and frame.offset >= footer.summary_offset_start
+                and offset >= footer.summary_offset_start
             ):
                 return Section.SUMMARY_OFFSET
-            if (
-                footer is not None and footer.summary_start and frame.offset >= footer.summary_start
-            ) or (data_end_frame is not None and frame.offset > data_end_frame.offset):
+            if (footer is not None and footer.summary_start and offset >= footer.summary_start) or (
+                data_end_frame is not None and offset > data_end_frame.offset
+            ):
                 return Section.SUMMARY
             return Section.DATA
 
-        self.frames.set_section_resolver(section_for_frame)
+        self.frames.set_section_resolver(section_at)
 
     def _validate_file_structure(self, stream: IO[bytes]) -> None:
         if not self.frames:
@@ -1613,7 +1630,7 @@ class McapDoctor:
                 record=first.record_name,
             )
 
-        header_count = sum(1 for frame in self.frames if frame.opcode == Opcode.HEADER)
+        header_count = sum(1 for _ in self.frames.select({Opcode.HEADER}))
         if header_count > 1:
             self._emit(
                 FindingCode.MULTIPLE_HEADERS,
@@ -1621,7 +1638,7 @@ class McapDoctor:
                 offset=first.offset,
             )
 
-        footer_frames = [frame for frame in self.frames if frame.opcode == Opcode.FOOTER]
+        footer_frames = list(self.frames.select({Opcode.FOOTER}))
         if not footer_frames:
             self._emit(FindingCode.MISSING_FOOTER, "file does not contain a Footer record")
         elif len(footer_frames) > 1:
@@ -1644,7 +1661,7 @@ class McapDoctor:
                     record="Footer",
                 )
 
-        data_end_frames = [frame for frame in self.frames if frame.opcode == Opcode.DATA_END]
+        data_end_frames = list(self.frames.select({Opcode.DATA_END}))
         if not data_end_frames:
             self._emit(FindingCode.MISSING_DATA_END, "file does not contain a DataEnd record")
         elif len(data_end_frames) > 1:
@@ -2299,12 +2316,10 @@ class McapDoctor:
         )
         summary_frames = [
             frame
-            for frame in self.frames
-            if frame.section == Section.SUMMARY and not is_private_opcode(frame.opcode)
+            for frame in self.frames.select(section=Section.SUMMARY)
+            if not is_private_opcode(frame.opcode)
         ]
-        summary_offset_frames = [
-            frame for frame in self.frames if frame.section == Section.SUMMARY_OFFSET
-        ]
+        summary_offset_frames = list(self.frames.select(section=Section.SUMMARY_OFFSET))
 
         if summary_frames:
             seen: set[int] = set()
@@ -2547,10 +2562,14 @@ class McapDoctor:
 
     def _validate_chunk_indexes(self, sequences: dict[int, ChunkIndexSequence]) -> None:
         chunks = {
-            frame.offset: frame for frame in self.frames if isinstance(frame.parsed, ChunkRecord)
+            frame.offset: frame
+            for frame in self.frames.select({Opcode.CHUNK})
+            if isinstance(frame.parsed, ChunkRecord)
         }
         chunk_index_frames = [
-            frame for frame in self.frames if isinstance(frame.parsed, ChunkIndexRecord)
+            frame
+            for frame in self.frames.select({Opcode.CHUNK_INDEX})
+            if isinstance(frame.parsed, ChunkIndexRecord)
         ]
         if chunks and not chunk_index_frames:
             self._emit(
@@ -2665,8 +2684,8 @@ class McapDoctor:
             )
 
     def _warn_if_message_records_are_not_indexed_by_chunk_indexes(self) -> None:
-        for frame in self.frames:
-            if frame.section == Section.DATA and isinstance(frame.parsed, MessageRecord):
+        for frame in self.frames.select({Opcode.MESSAGE}, section=Section.DATA):
+            if isinstance(frame.parsed, MessageRecord):
                 self._emit(
                     FindingCode.MESSAGE_OUTSIDE_CHUNK_WITH_CHUNK_INDEX,
                     "file has ChunkIndex records but also top-level Message records; "
@@ -2680,11 +2699,13 @@ class McapDoctor:
     def _validate_attachment_indexes(self) -> None:
         attachments = {
             frame.offset: frame
-            for frame in self.frames
+            for frame in self.frames.select({Opcode.ATTACHMENT})
             if isinstance(frame.parsed, AttachmentRecord)
         }
         indexes = [
-            frame for frame in self.frames if isinstance(frame.parsed, AttachmentIndexRecord)
+            frame
+            for frame in self.frames.select({Opcode.ATTACHMENT_INDEX})
+            if isinstance(frame.parsed, AttachmentIndexRecord)
         ]
         if attachments and not indexes:
             self._emit(
@@ -2756,9 +2777,15 @@ class McapDoctor:
 
     def _validate_metadata_indexes(self) -> None:
         metadata_records = {
-            frame.offset: frame for frame in self.frames if isinstance(frame.parsed, MetadataRecord)
+            frame.offset: frame
+            for frame in self.frames.select({Opcode.METADATA})
+            if isinstance(frame.parsed, MetadataRecord)
         }
-        indexes = [frame for frame in self.frames if isinstance(frame.parsed, MetadataIndexRecord)]
+        indexes = [
+            frame
+            for frame in self.frames.select({Opcode.METADATA_INDEX})
+            if isinstance(frame.parsed, MetadataIndexRecord)
+        ]
         if metadata_records and not indexes:
             self._emit(
                 FindingCode.MISSING_METADATA_INDEXES,
@@ -2821,9 +2848,7 @@ class McapDoctor:
     def _validate_summary_duplicates(self) -> None:
         data_schemas = self._data_schemas()
         data_channels = self._data_channels()
-        for frame in self.frames:
-            if frame.section != Section.SUMMARY:
-                continue
+        for frame in self.frames.select({Opcode.SCHEMA, Opcode.CHANNEL}, section=Section.SUMMARY):
             parsed = frame.parsed
             if isinstance(parsed, SchemaRecord):
                 data_schema = data_schemas.get(parsed.schema_id)
@@ -2864,24 +2889,24 @@ class McapDoctor:
 
     def _validate_summary_duplicates_for_indexed_chunks(self) -> None:
         chunk_indexes = [
-            frame.parsed for frame in self.frames if isinstance(frame.parsed, ChunkIndexRecord)
+            frame.parsed
+            for frame in self.frames.select({Opcode.CHUNK_INDEX})
+            if isinstance(frame.parsed, ChunkIndexRecord)
         ]
         if not chunk_indexes:
             return
         summary_channels = {
             parsed.channel_id: parsed
-            for frame in self.frames
-            if frame.section == Section.SUMMARY
-            and isinstance((parsed := frame.parsed), ChannelRecord)
+            for frame in self.frames.select({Opcode.CHANNEL}, section=Section.SUMMARY)
+            if isinstance((parsed := frame.parsed), ChannelRecord)
         }
         summary_schemas = {
             parsed.schema_id: parsed
-            for frame in self.frames
-            if frame.section == Section.SUMMARY
-            and isinstance((parsed := frame.parsed), SchemaRecord)
+            for frame in self.frames.select({Opcode.SCHEMA}, section=Section.SUMMARY)
+            if isinstance((parsed := frame.parsed), SchemaRecord)
         }
         data_channels = self._data_channels()
-        for chunk_frame in self.frames:
+        for chunk_frame in self.frames.select({Opcode.CHUNK}):
             if not isinstance(chunk_frame.parsed, ChunkRecord):
                 continue
             for channel_id in sorted(chunk_frame.parsed.referenced_channels):
@@ -2911,7 +2936,9 @@ class McapDoctor:
 
     def _validate_statistics(self, actual: ActualCounts) -> None:
         statistics_frames = [
-            frame for frame in self.frames if isinstance(frame.parsed, StatisticsRecord)
+            frame
+            for frame in self.frames.select({Opcode.STATISTICS})
+            if isinstance(frame.parsed, StatisticsRecord)
         ]
         if len(statistics_frames) > 1:
             self._emit(
@@ -2983,9 +3010,8 @@ class McapDoctor:
                     )
             summary_channel_offsets = {
                 parsed.channel_id: summary_frame.offset
-                for summary_frame in self.frames
-                if summary_frame.section == Section.SUMMARY
-                and isinstance((parsed := summary_frame.parsed), ChannelRecord)
+                for summary_frame in self.frames.select({Opcode.CHANNEL}, section=Section.SUMMARY)
+                if isinstance((parsed := summary_frame.parsed), ChannelRecord)
             }
             for channel_id in actual.channel_message_counts:
                 channel_offset = summary_channel_offsets.get(channel_id)
@@ -3056,19 +3082,22 @@ class McapDoctor:
             Opcode.STATISTICS,
             Opcode.SUMMARY_OFFSET,
         }
-        for frame in self.frames:
-            if frame.opcode in index_opcodes:
-                self._emit(
-                    FindingCode.INDEX_SECTION_PRESENT_WITHOUT_SUMMARY,
-                    "file contains index records but Footer.summary_start is zero",
-                    offset=frame.offset,
-                    section=frame.section,
-                    record=frame.record_name,
-                )
-                return
+        frame = next(self.frames.select(index_opcodes), None)
+        if frame is not None:
+            self._emit(
+                FindingCode.INDEX_SECTION_PRESENT_WITHOUT_SUMMARY,
+                "file contains index records but Footer.summary_start is zero",
+                offset=frame.offset,
+                section=frame.section,
+                record=frame.record_name,
+            )
 
     def _validate_chunk_size_advisories(self) -> None:
-        chunk_frames = [frame for frame in self.frames if isinstance(frame.parsed, ChunkRecord)]
+        chunk_frames = [
+            frame
+            for frame in self.frames.select({Opcode.CHUNK})
+            if isinstance(frame.parsed, ChunkRecord)
+        ]
         if not chunk_frames:
             return
 
@@ -3116,9 +3145,7 @@ class McapDoctor:
         first_offset: int | None = None
         first_section = Section.UNKNOWN
         first_record = ""
-        for frame in self.frames:
-            if frame.section != Section.DATA:
-                continue
+        for frame in self.frames.select({Opcode.MESSAGE, Opcode.CHUNK}, section=Section.DATA):
             parsed = frame.parsed
             if isinstance(parsed, MessageRecord):
                 if first_offset is None:
@@ -3147,20 +3174,15 @@ class McapDoctor:
         )
 
     def _single_footer(self) -> Frame | None:
-        footers = [frame for frame in self.frames if frame.opcode == Opcode.FOOTER]
+        footers = list(self.frames.select({Opcode.FOOTER}))
         return footers[0] if len(footers) == 1 else None
 
     def _first_frame(self, opcode: int) -> Frame | None:
-        for frame in self.frames:
-            if frame.opcode == opcode:
-                return frame
-        return None
+        return next(self.frames.select({opcode}), None)
 
     def _data_channels(self) -> dict[int, ChannelRecord]:
         channels: dict[int, ChannelRecord] = {}
-        for frame in self.frames:
-            if frame.section != Section.DATA:
-                continue
+        for frame in self.frames.select({Opcode.CHANNEL, Opcode.CHUNK}, section=Section.DATA):
             if isinstance(frame.parsed, ChannelRecord):
                 channels[frame.parsed.channel_id] = frame.parsed
             elif isinstance(frame.parsed, ChunkRecord):
@@ -3171,9 +3193,7 @@ class McapDoctor:
 
     def _data_schemas(self) -> dict[int, SchemaRecord]:
         schemas: dict[int, SchemaRecord] = {}
-        for frame in self.frames:
-            if frame.section != Section.DATA:
-                continue
+        for frame in self.frames.select({Opcode.SCHEMA, Opcode.CHUNK}, section=Section.DATA):
             if isinstance(frame.parsed, SchemaRecord):
                 schemas[frame.parsed.schema_id] = frame.parsed
             elif isinstance(frame.parsed, ChunkRecord):
@@ -3200,9 +3220,7 @@ class McapDoctor:
             if message_end_time is None or message.log_time > message_end_time:
                 message_end_time = message.log_time
 
-        for frame in self.frames:
-            if frame.section != Section.DATA:
-                continue
+        for frame in self.frames.select(_COUNTED_OPCODES, section=Section.DATA):
             parsed = frame.parsed
             if isinstance(parsed, SchemaRecord) and parsed.schema_id != 0:
                 schemas.add(parsed.schema_id)
@@ -3250,6 +3268,7 @@ class ActualCounts:
     channel_message_counts: dict[int, int]
 
 
+@cache
 def opcode_name(opcode: int) -> str:
     try:
         return Opcode(opcode).name.title().replace("_", "")
@@ -3302,6 +3321,7 @@ _DATA_OPCODES = {
     Opcode.METADATA,
     Opcode.DATA_END,
 }
+_COUNTED_OPCODES = _DATA_OPCODES - {Opcode.MESSAGE_INDEX, Opcode.DATA_END}
 _SUMMARY_OPCODES = {
     Opcode.SCHEMA,
     Opcode.CHANNEL,

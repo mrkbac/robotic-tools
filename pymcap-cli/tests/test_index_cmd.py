@@ -11,19 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
-from pymcap_cli.cmd.index import (
-    duplicates_cmd,
-    errors_cmd,
-    index_app,
-    info_cmd,
-    query_cmd,
-    scan_cmd,
-    schemas_cmd,
-    sessions_cmd,
-    status_cmd,
-    timeline_cmd,
-    topics_cmd,
-)
+from pymcap_cli.cmd.index import index_app
 from pymcap_cli.cmd.index._helpers import (
     _MAX_PLAUSIBLE_DURATION_NS,
     SANE_EPOCH_NS,
@@ -33,6 +21,16 @@ from pymcap_cli.cmd.index._helpers import (
     _path_prefix_where,
     _safe_duration_ns,
 )
+from pymcap_cli.cmd.index.duplicates_cmd import duplicates_cmd
+from pymcap_cli.cmd.index.errors_cmd import errors_cmd
+from pymcap_cli.cmd.index.info_cmd import info_cmd
+from pymcap_cli.cmd.index.query_cmd import query_cmd
+from pymcap_cli.cmd.index.scan_cmd import scan_cmd
+from pymcap_cli.cmd.index.schemas_cmd import schemas_cmd
+from pymcap_cli.cmd.index.sessions_cmd import sessions_cmd
+from pymcap_cli.cmd.index.status_cmd import status_cmd
+from pymcap_cli.cmd.index.timeline_cmd import timeline_cmd
+from pymcap_cli.cmd.index.topics_cmd import topics_cmd
 from pymcap_cli.cmd.index.tree_cmd import _build_path_tree
 from pymcap_cli.index.db import CURRENT_SCHEMA_VERSION, open_db
 from rich.text import Text

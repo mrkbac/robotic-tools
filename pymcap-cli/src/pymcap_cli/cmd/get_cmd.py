@@ -14,7 +14,7 @@ from pymcap_cli.log_setup import ERR
 
 logger = logging.getLogger(__name__)
 
-get_app = App(help="Get an attachment or metadata record from an MCAP file")
+get_app = App(name="get", help="Get an attachment or metadata record from an MCAP file")
 
 
 def attachment(

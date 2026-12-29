@@ -31,6 +31,9 @@ class JsonOpCodes(Enum):
     CONNECTION_GRAPH_UPDATE = "connectionGraphUpdate"
     SERVICE_CALL_FAILURE = "serviceCallFailure"
 
+    # Our own additions, sent only to clients that ask for them
+    CONNECTION_MOVED = "connectionMoved"
+
     # Client messages
     SUBSCRIBE = "subscribe"
     UNSUBSCRIBE = "unsubscribe"
@@ -41,6 +44,9 @@ class JsonOpCodes(Enum):
     SUBSCRIBE_CONNECTION_GRAPH = "subscribeConnectionGraph"
     UNSUBSCRIBE_CONNECTION_GRAPH = "unsubscribeConnectionGraph"
     FETCH_ASSET = "fetchAsset"
+
+    # Our own additions
+    MOVE_CONNECTION = "moveConnection"
 
 
 class BinaryOpCodes(IntEnum):

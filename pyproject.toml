@@ -257,6 +257,7 @@ name = "NumPy imports are owned by numeric feature packages"
 type = "protected"
 protected_modules = ["numpy"]
 allowed_importers = [
+    "pureini",
     "mcap_codec_support",
     "mcap_ros2_support_fast._dynamic_encoder",
     "pointcloud2",

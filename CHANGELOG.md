@@ -8,6 +8,11 @@ User-facing notes for releases.
 
 ### pymcap-cli
 
+- `recover` now checks every chunk against its checksum. It copied a chunk with damaged content as it was and
+  reported success, unless `--always-decode-chunk` was set. Such a chunk is now left out,
+  and the exit code is `3`.
+- Every command starts faster, because it no longer loads all the others. For example,
+  `info` on a small file takes 0.3 instead of 0.7 seconds.
 - Added `--cloudini-version` to `roscompress`, `process`, `bridge proxy`,
   `bridge play`, and `bridge serve`, and `cloudini-version` to
   `--pointcloud-topic-options`. `6` writes the newer Cloudini format, which made
@@ -21,6 +26,12 @@ User-facing notes for releases.
   already connected. The link carries the self-signed certificate's hash, so
   there is nothing else to set up. On Linux it lists the address of every network
   interface except container bridges, also in `bridge serve`.
+- With WebTransport running, `bridge proxy` now offers it to clients that connect to its
+  `ws://` URL. [Digitalis](https://digitalis.marko.im/) switches over by itself, without
+  losing or repeating messages, and stays on WebSocket where UDP is blocked. Other
+  clients are not affected.
+- `doctor` is about 2.5 times faster on chunked files: 6 instead of 15 seconds for a
+  67 MB file with 200,000 messages.
 - The status display of `bridge proxy`, `play`, `serve`, and `record` left a piece of
   itself behind whenever something was logged, for example when a client
   connected, and hid the log line. Log lines now appear above the display.
@@ -35,7 +46,7 @@ User-facing notes for releases.
   GStreamer you can choose yourself, including its hardware encoders. Without
   `ffmpeg` on `PATH`, the `video` extra downloads a portable one on first use, on
   Linux and macOS (x86_64, arm64) and Windows (x86_64); elsewhere, install `ffmpeg`.
-  Without video hardware this takes up to about 45% longer than PyAV with ffmpeg 6,
+  Without video hardware this takes up to about 50% longer than PyAV with ffmpeg 6,
   and is faster to about 35% slower with ffmpeg 9.
 - `roscompress` of JPEG cameras no longer raises the contrast by about 3%, which
   the PyAV backend did.
@@ -52,6 +63,11 @@ User-facing notes for releases.
   `--crf` now set a constant quality, except on VideoToolbox. PyAV turned them into
   a few fixed bitrates, the same one for all three `--quality` presets. MP4 files are
   much smaller with the presets, and larger with `--crf 18` or lower.
+
+### robo-ws-bridge
+
+- Added `announce_webtransport` to the WebSocket server. It offers WebSocket clients to
+  move their subscriptions to a WebTransport listener of the same endpoint.
 
 ### mcap-codec-support
 
@@ -70,6 +86,32 @@ User-facing notes for releases.
   image.
 - `FFmpegVideoDecompressor` returns each frame with its own packet instead of
   several packets later, and follows changes of the resolution of H.264 and H.265.
+
+### pureini
+
+- The codec is now the C++ library Cloudini 1.6.0 instead of our own port of it,
+  and the package has no Rust code any more. The Python API stays the same. On our
+  lidar test clouds V6 encodes 1.4 to 3.1 times and decodes 1.1 to 1.6 times as
+  fast. V5 decodes about as fast as before. It encodes 1.3 to 1.5 times as fast on
+  the recorded clouds, but takes up to 1.6 times as long on a cloud with many
+  integer fields. Dropping and sorting points takes 1 to 9 ms longer for clouds of
+  131k to 500k points.
+- Needs NumPy.
+- Reads CloudINI V7, which Cloudini 1.6 writes with its lidar model.
+- No longer writes CloudINI V2. Reading it still works.
+- Lossy fields store NaN for values too large for the resolution. They were
+  clamped to the largest number that fits. V6 keeps them as they are in the
+  FLOAT32 fields of clouds that start with at least three of those.
+- Extra bytes at the end of a chunk are ignored in lossless clouds and in V3 and
+  V4.
+- Encoding raises an error for field names that the header cannot hold: empty
+  names and names with a `#`, a line break, or a space at either end. In existing
+  clouds, a name is cut at a `#`, and an empty name can no longer be read.
+- Runs on CPython only, not on PyPy.
+- Clouds with a V2 header whose width is 10 more than a multiple of 256 can no
+  longer be read.
+- Linux wheels need glibc 2.28 instead of 2.17.
+- Building from source needs a C++20 compiler and network access instead of Rust.
 
 ## pymcap-cli 0.37.0, mcap-codec-support 0.20.0, mcap-ros2-support-fast 0.9.0, small-mcap 0.18.0, robo-ws-bridge 0.14.0, ros-parser 0.10.0, pointcloud2 0.8.0, pureini 0.11.0
 

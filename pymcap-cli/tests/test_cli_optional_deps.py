@@ -5,8 +5,8 @@ import re
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator
 from importlib import metadata
-from types import SimpleNamespace
 
 import pytest
 from cyclopts import App, Parameter
@@ -170,65 +170,95 @@ def test_unavailable_command_accepts_command_args(capsys) -> None:
     assert "uv add 'pymcap-cli[video]'" in captured.err
 
 
-def test_load_optional_command_returns_command_when_import_succeeds(monkeypatch) -> None:
-    def command() -> int:
-        return 7
-
-    def fake_import_module(module_name: str) -> SimpleNamespace:
-        assert module_name == "pymcap_cli.cmd.fake_cmd"
-        return SimpleNamespace(fake=command)
-
-    monkeypatch.setattr(cli.importlib, "import_module", fake_import_module)
-
-    loaded = cli._load_optional_command(
-        "pymcap_cli.cmd.fake_cmd",
-        "fake",
-        expected_missing_modules=("missing_dep",),
-        message="Fake command requires an extra.",
-        install_command="uv add 'pymcap-cli[fake]'",
-    )
-
-    assert loaded() == 7
-
-
-def test_load_optional_command_returns_stub_for_expected_missing_module(
-    monkeypatch, capsys
-) -> None:
-    def fake_import_module(_module_name: str) -> SimpleNamespace:
-        raise ModuleNotFoundError("No module named 'plotly.graph_objects'", name="plotly")
-
-    monkeypatch.setattr(cli.importlib, "import_module", fake_import_module)
-
-    loaded = cli._load_optional_command(
-        "pymcap_cli.cmd.plot_cmd",
-        "plot",
-        expected_missing_modules=("plotly",),
+def test_optional_command_stays_unimported_when_its_module_is_installed() -> None:
+    command = cli._optional_command(
+        "pymcap_cli.cmd.plot_cmd:plot",
+        required_module="json",
         message="Plot command requires the 'plot' extra.",
         install_command="uv add 'pymcap-cli[plot]'",
     )
 
-    assert loaded("input.mcap", "/topic.value") == 1
+    assert command == "pymcap_cli.cmd.plot_cmd:plot"
+
+
+def test_optional_command_returns_stub_when_its_module_is_missing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    command = cli._optional_command(
+        "pymcap_cli.cmd.plot_cmd:plot",
+        required_module="module_that_is_not_installed",
+        message="Plot command requires the 'plot' extra.",
+        install_command="uv add 'pymcap-cli[plot]'",
+    )
+
+    assert not isinstance(command, str)
+    assert command("input.mcap", "/topic.value") == 1
     captured = capsys.readouterr()
     assert "Plot command requires the 'plot' extra." in captured.err
     assert "uv add 'pymcap-cli[plot]'" in captured.err
 
 
-def test_load_optional_command_reraises_unexpected_missing_module(monkeypatch) -> None:
-    def fake_import_module(_module_name: str) -> SimpleNamespace:
-        raise ModuleNotFoundError(
-            "No module named 'pymcap_cli.internal'",
-            name="pymcap_cli.internal",
-        )
+def _iter_commands(app: App, prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], App]]:
+    for name, command in app.resolved_commands().items():
+        if not name.startswith("-"):
+            yield (*prefix, name), command
+            yield from _iter_commands(command, (*prefix, name))
 
-    monkeypatch.setattr(cli.importlib, "import_module", fake_import_module)
 
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        cli._load_optional_command(
-            "pymcap_cli.cmd.plot_cmd",
-            "plot",
-            expected_missing_modules=("plotly",),
-            message="Plot command requires the 'plot' extra.",
-            install_command="uv add 'pymcap-cli[plot]'",
-        )
+def test_every_registered_command_can_be_imported() -> None:
+    commands = dict(_iter_commands(cli.app))
 
-    assert exc_info.value.name == "pymcap_cli.internal"
+    assert ("info",) in commands
+    assert ("bridge", "proxy") in commands
+    assert ("index", "scan") in commands
+    assert ("msg", "def") in commands
+    assert all(command.help for command in commands.values())
+
+
+def _run_main(*args: str, script_suffix: str = "") -> subprocess.CompletedProcess[str]:
+    script = (
+        "import sys\n"
+        "from pymcap_cli.cli import main\n"
+        f"sys.argv = ['pymcap-cli', *{args!r}]\n"
+        "try:\n    main()\nexcept SystemExit:\n    pass\n"
+        f"{script_suffix}"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+
+
+@pytest.mark.parametrize("args", [("info", "--help"), ("-v", "info", "missing.mcap")])
+def test_command_imports_no_other_command(args: tuple[str, ...]) -> None:
+    result = _run_main(
+        *args,
+        script_suffix=(
+            "print(sorted(name for name in sys.modules"
+            " if name.startswith('pymcap_cli.cmd.') and not name.startswith('pymcap_cli.cmd._')))"
+        ),
+    )
+
+    assert result.stdout.splitlines()[-1] == "['pymcap_cli.cmd.info_cmd']"
+
+
+@pytest.mark.parametrize(
+    ("args", "description"),
+    [
+        (("--help",), "Report statistics about MCAP file(s)."),
+        ((), "Report statistics about MCAP file(s)."),
+        (("bridge", "--help"), "Call a service advertised by a live"),
+        (("--help", "bridge"), "Call a service advertised by a live"),
+        (("--", "bridge", "--help"), "Call a service advertised by a live"),
+        (("--version", "--help"), "Report statistics about MCAP file(s)."),
+        (("bridge",), "Call a service advertised by a live"),
+        (("msg", "-h"), "Resolve"),
+    ],
+)
+def test_help_of_command_group_describes_its_commands(
+    args: tuple[str, ...], description: str
+) -> None:
+    assert description in _run_main(*args).stdout
+
+
+def test_unknown_command_suggests_similar_command() -> None:
+    assert 'Did you mean "info"?' in _run_main("inof").stderr

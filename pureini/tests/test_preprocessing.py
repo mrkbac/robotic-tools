@@ -66,7 +66,6 @@ def test_encode_filters_and_stably_groups_in_one_call() -> None:
     assert decoded_info.width == 3
     assert decoded_info.height == 1
     assert did_filter_invalid_xyz is True
-    assert not hasattr(encoder, "encode_preprocessed")
     assert _unpack(decoded) == [
         (1.0, 1.0, 1.0, 1, 10),
         (2.0, 2.0, 2.0, 1, 20),
@@ -273,7 +272,7 @@ def test_direct_lossless_xyz_rejects_data_count_mismatch() -> None:
         PointcloudEncoder(info).encode(struct.pack("<ffffff", 1, 2, 3, 4, 5, 6))
 
 
-def test_encode_parallel_preprocessing_is_stable() -> None:
+def test_encode_sorting_a_large_cloud_is_stable() -> None:
     points = [
         (
             0.0 if index % 5 == 0 else float(index + 1),
@@ -303,3 +302,26 @@ def test_encode_parallel_preprocessing_is_stable() -> None:
         intensities = [point[4] for point in decoded_points if point[3] == line]
         expected = [point[4] for point in points if point[0] != 0.0 and point[3] == line]
         assert intensities == expected
+
+
+def test_preprocess_sorts_floats_with_nan_last() -> None:
+    points = [(value, 0.0, 0.0, 0, index) for index, value in enumerate([2.0, math.nan, -1.0, 2.0])]
+
+    prepared, count, did_filter = PointcloudEncoder(_info(4)).preprocess(
+        _pack(points), drop_invalid=False, sort_field="x"
+    )
+
+    assert [point[4] for point in _unpack(prepared)] == [2, 0, 3, 1]
+    assert (count, did_filter) == (4, False)
+
+
+def test_encode_empty_cloud() -> None:
+    info = _info(0)
+    info.encoding_opt = EncodingOptions.LOSSY
+
+    encoded, count, did_filter = PointcloudEncoder(info).encode(
+        b"", drop_invalid=True, sort_field="line", return_metadata=True
+    )
+
+    assert PointcloudDecoder().decode(encoded) == (b"", info)
+    assert (count, did_filter) == (None, True)

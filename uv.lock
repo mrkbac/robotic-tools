@@ -2252,21 +2252,23 @@ wheels = [
 name = "pureini"
 version = "0.11.0"
 source = { editable = "pureini" }
-
-[package.dev-dependencies]
-dev = [
+dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+
+[package.dev-dependencies]
+dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
 ]
 
 [package.metadata]
+requires-dist = [{ name = "numpy", specifier = ">=1.24.0" }]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "numpy", specifier = ">=2.2.0" },
     { name = "pytest", specifier = ">=9.1.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
 ]

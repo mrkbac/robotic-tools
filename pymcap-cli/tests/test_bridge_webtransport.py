@@ -9,6 +9,7 @@ import socket
 import ssl
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -38,6 +39,9 @@ from robo_ws_bridge.webtransport import (
     create_self_signed_certificate,
 )
 from websockets.typing import Subprotocol
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_create_webtransport_options_is_none_when_disabled() -> None:
@@ -296,10 +300,11 @@ def test_bridge_proxy_serves_websocket_when_webtransport_port_is_taken(
             running = asyncio.create_task(bridge.start())
             try:
                 for _ in range(1000):
-                    if "Serving WebSocket only" in caplog.text or running.done():
+                    if bridge.downstream_server._server is not None or running.done():
                         break
                     await asyncio.sleep(0.01)
                 assert not running.done()
+                assert "Serving WebSocket only" in caplog.text
                 assert bridge.webtransport_listener is None
                 async with websockets.connect(
                     f"ws://127.0.0.1:{bridge.listen_port}",
@@ -318,3 +323,106 @@ def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+async def _wait_for(condition: Callable[[], object]) -> None:
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+def test_bridge_proxy_moves_a_websocket_client_to_webtransport(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    async def run() -> None:
+        upstream = WebSocketBridgeServer(host="127.0.0.1", port=_free_port())
+        upstream.register_channel(Channel(1, "/tf", "raw", "tf", ""))
+        await upstream.start()
+        bridge = BridgeProxy(
+            upstream_url=f"ws://127.0.0.1:{upstream._port}",
+            listen_host="127.0.0.1",
+            listen_port=_free_port(),
+            config=ProxyConfig(
+                transform=RoscompressConfig(image_format="none", pointcloud=False),
+                transform_queue_size=1,
+                throttle_hz=0,
+                max_message_size=1_048_576,
+            ),
+            webtransport=WebTransportOptions(certificate_dir=tmp_path),
+        )
+        running = asyncio.create_task(bridge.start())
+        try:
+            await _wait_for(lambda: bridge._channels)
+            listener = bridge.webtransport_listener
+            assert listener is not None
+            certificate_file = tmp_path / "server.pem"
+            certificate_file.write_bytes(listener.certificate.certificate_pem)
+            async with websockets.connect(
+                f"ws://127.0.0.1:{bridge.listen_port}",
+                subprotocols=[Subprotocol("foxglove.websocket.v1")],
+            ) as client:
+                info = json.loads(await client.recv())
+                assert info["metadata"]["webtransport.port"] == str(listener.port)
+                assert info["metadata"]["webtransport.sha256"] == listener.certificate.sha256
+                await client.send(
+                    json.dumps({"op": "subscribe", "subscriptions": [{"id": 0, "channelId": 1}]})
+                )
+                await _wait_for(lambda: upstream.get_subscriptions_for_channel(1))
+                upstream_subscriptions = upstream.get_subscriptions_for_channel(1)
+                session = await connect_webtransport(
+                    f"https://127.0.0.1:{listener.port}/", certificate_file=certificate_file
+                )
+                received: list[tuple[int, bool]] = []
+
+                async def publish() -> None:
+                    for index in range(300):
+                        await upstream.publish_message(1, b"x" * 2000, timestamp_ns=index)
+                        await asyncio.sleep(0.001)
+
+                publishing = asyncio.create_task(publish())
+                await asyncio.sleep(0.05)
+                moved_info = json.loads(await session.recv())
+                assert moved_info["sessionId"] == info["sessionId"]
+                await client.send(
+                    json.dumps(
+                        {
+                            "op": "moveConnection",
+                            "token": moved_info["metadata"]["webtransport.token"],
+                        }
+                    )
+                )
+                async for message in client:
+                    if message == json.dumps({"op": "connectionMoved"}):
+                        break
+                    if isinstance(message, bytes):
+                        received.append((int.from_bytes(message[5:13], "little"), False))
+                while len(received) < 300:
+                    message = await session.recv()
+                    if isinstance(message, bytes):
+                        received.append((int.from_bytes(message[5:13], "little"), True))
+                await publishing
+                assert [index for index, _ in received] == list(range(300))
+                assert received[0][1] is False
+                assert received[-1][1] is True
+                # The robot's subscription went on without a gap.
+                assert upstream.get_subscriptions_for_channel(1) == upstream_subscriptions
+                await session.close()
+        finally:
+            await bridge.stop()
+            running.cancel()
+            await upstream.stop()
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+    connected = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Proxy client connected")
+    ]
+    assert [message.split(":")[0] for message in connected] == [
+        "Proxy client connected over WebSocket",
+        "Proxy client connected over WebTransport",
+    ]
