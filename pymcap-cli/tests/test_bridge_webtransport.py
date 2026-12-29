@@ -300,10 +300,11 @@ def test_bridge_proxy_serves_websocket_when_webtransport_port_is_taken(
             running = asyncio.create_task(bridge.start())
             try:
                 for _ in range(1000):
-                    if "Serving WebSocket only" in caplog.text or running.done():
+                    if bridge.downstream_server._server is not None or running.done():
                         break
                     await asyncio.sleep(0.01)
                 assert not running.done()
+                assert "Serving WebSocket only" in caplog.text
                 assert bridge.webtransport_listener is None
                 async with websockets.connect(
                     f"ws://127.0.0.1:{bridge.listen_port}",

@@ -154,6 +154,11 @@ def list_changed_files(base: str) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", help="Commit to compare HEAD with. Selects everything if unset.")
+    parser.add_argument(
+        "--linux-wheel-only",
+        action="store_true",
+        help="Leave out the pureini wheels for other platforms, which need scarce macOS runners.",
+    )
     args = parser.parse_args()
 
     dependents = read_dependents(REPO_ROOT)
@@ -162,8 +167,11 @@ def main() -> None:
         if args.base
         else select_all(dependents)
     )
+    wheels = selection.wheels
+    if args.linux_wheel_only:
+        wheels = [wheel for wheel in wheels if wheel == LINUX_WHEEL]
     print(f"packages={json.dumps(selection.packages)}")
-    print(f"pureini-wheels={json.dumps(selection.wheels)}")
+    print(f"pureini-wheels={json.dumps(wheels)}")
     print(f"optional-dependencies={json.dumps(selection.has_optional_dependencies)}")
 
 

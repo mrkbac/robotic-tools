@@ -144,6 +144,11 @@ def test_select_ci_jobs_changed_files(
     assert _select(repo, "--base", "HEAD^1") == (packages, wheels, has_optional_dependencies)
 
 
+def test_select_ci_jobs_linux_wheel_only_keeps_everything_else(repo: Path) -> None:
+    assert _select(repo) == (sorted(WORKSPACE), ALL_WHEELS, True)
+    assert _select(repo, "--linux-wheel-only") == (sorted(WORKSPACE), ["linux-x86_64"], True)
+
+
 def test_select_ci_jobs_moved_file_selects_both_packages(repo: Path) -> None:
     _write(repo, "ros-parser/src/helper.py", "value = 1\n" * 20)
     _commit(repo)
