@@ -28,6 +28,8 @@ User-facing notes for releases.
   `ws://` URL. [Digitalis](https://digitalis.marko.im/) switches over by itself, without
   losing or repeating messages, and stays on WebSocket where UDP is blocked. Other
   clients are not affected.
+- `doctor` is about 2.5 times faster on chunked files: 6 instead of 15 seconds for a
+  67 MB file with 200,000 messages.
 - The status display of `bridge proxy`, `play`, `serve`, and `record` left a piece of
   itself behind whenever something was logged, for example when a client
   connected, and hid the log line. Log lines now appear above the display.

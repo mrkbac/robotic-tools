@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import pickle
 import struct
 import tracemalloc
 import zlib
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from lz4.frame import compress as lz4_compress
@@ -779,6 +781,57 @@ def test_doctor_retains_bounded_finding_samples_with_exact_counts() -> None:
 
     assert report.finding_count(FindingCode.INVALID_OPCODE_ZERO) == 20
     assert sum(finding.code is FindingCode.INVALID_OPCODE_ZERO for finding in report.findings) == 3
+
+
+def test_doctor_reads_message_indexes_back_at_most_three_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = io.BytesIO()
+    writer = McapWriter(stream, chunk_size=1)
+    writer.start(profile="", library="doctor-test")
+    writer.add_schema(1, "test", "json", b"{}")
+    writer.add_channel(1, "/test", "json", 1)
+    for log_time in range(10):
+        writer.add_message(1, log_time, b"{}", log_time, log_time)
+    writer.finish()
+    loaded: Counter[str] = Counter()
+    loads = pickle.loads
+
+    def counting_loads(data: bytes) -> object:
+        record = loads(data)
+        loaded[type(record).__name__] += 1
+        return record
+
+    monkeypatch.setattr("pymcap_cli.doctor.pickle.loads", counting_loads)
+    report = _report(stream.getvalue())
+
+    assert report.message_count == 10
+    assert 10 <= loaded["MessageIndexRecord"] <= 30
+
+
+def test_frame_store_select_supports_interleaved_iteration() -> None:
+    store = doctor_module._FrameStore()
+    for offset, opcode in enumerate((Opcode.HEADER, Opcode.CHUNK, Opcode.MESSAGE, Opcode.CHUNK)):
+        store.append(
+            doctor_module.Frame(
+                offset=offset, opcode=opcode, length=offset, body=b"raw", parsed=None
+            )
+        )
+    store.set_section_resolver(
+        lambda offset, _opcode: (
+            doctor_module.Section.SUMMARY if offset == 3 else doctor_module.Section.DATA
+        )
+    )
+
+    pairs = [
+        (outer.offset, inner.offset)
+        for outer in store.select({Opcode.CHUNK})
+        for inner in store.select({Opcode.CHUNK}, section=doctor_module.Section.SUMMARY)
+    ]
+
+    assert pairs == [(1, 3), (3, 3)]
+    assert [frame.offset for frame in store] == [0, 1, 2, 3]
+    store.close()
 
 
 def test_doctor_message_scan_memory_does_not_scale_with_message_count() -> None:
