@@ -4,6 +4,7 @@ import heapq
 import logging
 import os
 import stat
+import struct
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -103,7 +104,7 @@ TemplateFieldProvider = Callable[[OutputKey], dict[str, TemplateValue]]
 
 
 class DamagedChunkError(McapError):
-    """A chunk's content cannot be decompressed or parsed."""
+    """A chunk cannot be decompressed or parsed."""
 
 
 def _decode_chunk_records(chunk: Chunk) -> list[McapRecord]:
@@ -1707,8 +1708,18 @@ class McapProcessor:
                 if opcode == Opcode.CHUNK:
                     if pending:
                         yield pending
+                        pending = None
                     self.stats.chunks_processed += 1
-                    chunk = LazyChunk.read_from_stream(input_stream, record_start, length)
+                    try:
+                        chunk = LazyChunk.read_from_stream(input_stream, record_start, length)
+                    except (struct.error, ValueError) as e:
+                        self._skip_undecodable_chunk(
+                            stream_id, DamagedChunkError(f"damaged chunk header: {e}")
+                        )
+                        input_stream.seek(record_start + OPCODE_AND_LEN_STRUCT.size + length)
+                        # The indexes that follow belong to the skipped chunk.
+                        indexes = []
+                        continue
                     pending = PendingChunk(
                         chunk, indexes := [], stream_id, input_stream, chunk.message_start_time
                     )

@@ -154,6 +154,25 @@ def test_recover_continues_after_chunk_that_cannot_be_decompressed(
     assert all(message in intact for message in recovered)
 
 
+def test_recover_continues_after_chunk_with_damaged_header(tmp_path: Path):
+    source = tmp_path / "in.mcap"
+    damaged = _write_chunked_mcap(source)[1]
+    intact = _message_stream(source)
+    data = bytearray(source.read_bytes())
+    # Record header (9), two times (16), uncompressed size (8), and CRC (4) come before
+    # the length of the compression name.
+    length_offset = damaged.chunk_start_offset + 9 + 16 + 8 + 4
+    data[length_offset : length_offset + 4] = b"\xff" * 4
+    source.write_bytes(data)
+
+    output = tmp_path / "out.mcap"
+    exit_code = recover_cmd.recover(file=str(source), output=output, force=True)
+
+    assert exit_code == 3
+    in_damaged = range(damaged.message_start_time, damaged.message_end_time + 1)
+    assert _message_stream(output) == [m for m in intact if m[1] not in in_damaged]
+
+
 def test_filter_still_fails_on_chunk_that_cannot_be_decompressed(tmp_path: Path):
     source = tmp_path / "in.mcap"
     damaged = _write_chunked_mcap(source, compression=small_mcap.CompressionType.ZSTD)[1]
