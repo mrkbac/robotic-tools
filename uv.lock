@@ -1726,7 +1726,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "av", marker = "extra == 'video'", specifier = ">=12.0.0" },
-    { name = "dracopy", marker = "extra == 'draco'", specifier = ">=1.7.0" },
+    { name = "dracopy", marker = "extra == 'draco'", specifier = ">=2.0.0" },
     { name = "mcap-codec-support", extras = ["ros2", "video", "pointcloud", "draco"], marker = "extra == 'all'" },
     { name = "mcap-ros2-support-fast", marker = "extra == 'draco'", editable = "mcap-ros2-support-fast" },
     { name = "mcap-ros2-support-fast", marker = "extra == 'pointcloud'", editable = "mcap-ros2-support-fast" },
@@ -2568,7 +2568,7 @@ xxhash = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cyclopts", specifier = ">=4.22.3" },
+    { name = "cyclopts", specifier = ">=4.22.3,<5" },
     { name = "kaleido", marker = "extra == 'plot'", specifier = ">=1.0.0" },
     { name = "mcap-codec-support", extras = ["draco"], marker = "extra == 'draco'", editable = "mcap-codec-support" },
     { name = "mcap-codec-support", extras = ["pointcloud"], marker = "extra == 'pointcloud'", editable = "mcap-codec-support" },
