@@ -1,66 +1,25 @@
 """Main CLI entry point for pymcap-cli using Cyclopts."""
 
-import importlib
+import importlib.util
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, TypeAlias, cast
+from typing import Annotated, TypeAlias
 
 from cyclopts import App, Group, Parameter
 from rich.markup import escape
 
-from pymcap_cli.cmd import (
-    add_cmd,
-    bag2mcap_cmd,
-    cat_cmd,
-    check_cmd,
-    compress_cmd,
-    convert_cmd,
-    decompress_cmd,
-    diag_cmd,
-    diff_cmd,
-    doctor_cmd,
-    du_cmd,
-    duplicates_cmd,
-    export_csv_cmd,
-    export_geo_cmd,
-    export_json_cmd,
-    filter_cmd,
-    get_cmd,
-    hash_cmd,
-    info_cmd,
-    info_json_cmd,
-    list_cmd,
-    merge_cmd,
-    process_cmd,
-    rechunk_cmd,
-    records_cmd,
-    recover_cmd,
-    recover_inplace_cmd,
-    sort_cmd,
-    split_cmd,
-    tf_export_cmd,
-    tf_get_cmd,
-    tftree_cmd,
-    topic_chunks_cmd,
-)
-from pymcap_cli.cmd import msg as msg_pkg
 from pymcap_cli.core.input_handler import set_debug_io_default
 from pymcap_cli.log_setup import ERR, setup_logging
 
 CommandFunction: TypeAlias = Callable[..., int]
 
 
-def _is_expected_missing_module(
-    exc: ModuleNotFoundError, expected_modules: tuple[str, ...]
-) -> bool:
-    missing_name = exc.name
-    if missing_name is None:
+def _is_installed(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except ModuleNotFoundError:
         return False
-    return any(
-        missing_name == module_name or missing_name.startswith(f"{module_name}.")
-        for module_name in expected_modules
-    )
 
 
 def _unavailable_command(
@@ -84,122 +43,17 @@ def _unavailable_command(
     return command
 
 
-def _load_optional_command(
-    module_name: str,
-    function_name: str,
-    *,
-    expected_missing_modules: tuple[str, ...],
-    message: str,
-    install_command: str,
-) -> CommandFunction:
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if not _is_expected_missing_module(exc, expected_missing_modules):
-            raise
-        return _unavailable_command(
-            function_name,
-            message=message,
-            install_command=install_command,
-        )
-    return cast("CommandFunction", getattr(module, function_name))
-
-
-def _load_optional_app(
-    module_name: str,
-    app_name: str,
-    *,
-    expected_missing_modules: tuple[str, ...],
-    message: str,
-    install_command: str,
-) -> App:
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if not _is_expected_missing_module(exc, expected_missing_modules):
-            raise
-        stub = App()
-        stub.default(
-            _unavailable_command(
-                app_name,
-                message=message,
-                install_command=install_command,
-            )
-        )
-        return stub
-    return cast("App", getattr(module, app_name))
-
-
-# Modules that go missing together when a given extra is absent. Used by the
-# optional-command loader to suppress ImportError for the *expected* shape of
-# "extra not installed."
-_VIDEO_MODULES: tuple[str, ...] = ("av", "mcap_codec_support")
-_POINTCLOUD_MODULES: tuple[str, ...] = (
-    "mcap_codec_support",
-    "pureini",
-)
-_VIDEO_AND_POINTCLOUD_MODULES: tuple[str, ...] = tuple(
-    sorted({*_VIDEO_MODULES, *_POINTCLOUD_MODULES})
-)
-
-
-bridge_app = _load_optional_app(
-    "pymcap_cli.cmd.bridge",
-    "bridge_app",
-    expected_missing_modules=("robo_ws_bridge",),
-    message="Bridge command requires the 'bridge' extra.",
-    install_command="uv add 'pymcap-cli[bridge]'",
-)
-video = _load_optional_command(
-    "pymcap_cli.cmd.video_cmd",
-    "video",
-    expected_missing_modules=_VIDEO_MODULES,
-    message="Video command requires the 'video' extra.",
-    install_command="uv add 'pymcap-cli[video]'",
-)
-plot = _load_optional_command(
-    "pymcap_cli.cmd.plot_cmd",
-    "plot",
-    expected_missing_modules=("plotly",),
-    message="Plot command requires the 'plot' extra.",
-    install_command="uv add 'pymcap-cli[plot]'",
-)
-roscompress = _load_optional_command(
-    "pymcap_cli.cmd.roscompress_cmd",
-    "roscompress",
-    expected_missing_modules=_VIDEO_AND_POINTCLOUD_MODULES,
-    message="ROS compression requires the 'video' and 'pointcloud' extras.",
-    install_command="uv add 'pymcap-cli[video,pointcloud]'",
-)
-export_pcd = _load_optional_command(
-    "pymcap_cli.cmd.export_pcd_cmd",
-    "export_pcd",
-    expected_missing_modules=_POINTCLOUD_MODULES,
-    message="PCD export requires the 'pointcloud' extra.",
-    install_command="uv add 'pymcap-cli[pointcloud]'",
-)
-export_images = _load_optional_command(
-    "pymcap_cli.cmd.export_images_cmd",
-    "export_images",
-    expected_missing_modules=("PIL",),
-    message="Image export requires the 'image' extra.",
-    install_command="uv add 'pymcap-cli[image]'",
-)
-rosdecompress = _load_optional_command(
-    "pymcap_cli.cmd.rosdecompress_cmd",
-    "rosdecompress",
-    expected_missing_modules=_VIDEO_AND_POINTCLOUD_MODULES,
-    message="ROS decompression requires the 'video' and 'pointcloud' extras.",
-    install_command="uv add 'pymcap-cli[video,pointcloud]'",
-)
-index_app = _load_optional_app(
-    "pymcap_cli.cmd.index",
-    "index_app",
-    expected_missing_modules=("xxhash",),
-    message="Index command requires the 'xxhash' extra "
-    "(fingerprint stability requires a single committed hash function).",
-    install_command="uv add 'pymcap-cli[xxhash]'",
-)
+def _optional_command(
+    import_path: str, *, required_module: str, message: str, install_command: str
+) -> str | CommandFunction:
+    """Return the lazy import path, or a stub that says which extra to install."""
+    if _is_installed(required_module):
+        return import_path
+    return _unavailable_command(
+        import_path.rpartition(":")[2],
+        message=message,
+        install_command=install_command,
+    )
 
 
 app = App(
@@ -213,57 +67,135 @@ app = App(
 inspect_group = Group("Inspect", sort_key=0)
 transform_group = Group("Transform", sort_key=1)
 
+
+def _add_optional_app(
+    import_path: str, *, name: str, required_module: str, message: str, install_command: str
+) -> None:
+    command = _optional_command(
+        import_path,
+        required_module=required_module,
+        message=message,
+        install_command=install_command,
+    )
+    if isinstance(command, str):
+        app.command(command, name=name, group=inspect_group)
+        return
+    stub = App(name=name, group=inspect_group)
+    stub.default(command)
+    app.command(stub, name=name)
+
+
 # Inspect commands — read-only, extract information
-bridge_app.group = (inspect_group,)
-app.command(bridge_app, name="bridge")
-app.command(name="cat", group=inspect_group)(cat_cmd.cat)
-app.command(name="check", group=inspect_group)(check_cmd.check)
-app.command(name="diag", group=inspect_group)(diag_cmd.diag)
-app.command(name="doctor", group=inspect_group)(doctor_cmd.doctor)
-app.command(name="du", group=inspect_group)(du_cmd.du)
-app.command(name="diff", group=inspect_group)(diff_cmd.diff_cmd)
-app.command(name="duplicates", group=inspect_group)(duplicates_cmd.duplicates)
-app.command(name="hash", group=inspect_group)(hash_cmd.hash_mcap)
-app.command(name="info", group=inspect_group)(info_cmd.info)
-app.command(name="info-json", group=inspect_group)(info_json_cmd.info_json)
-msg_pkg.msg_app.group = (inspect_group,)
-app.command(msg_pkg.msg_app, name="msg")
-index_app.group = (inspect_group,)
-app.command(index_app, name="index")
-get_cmd.get_app.group = (inspect_group,)
-app.command(get_cmd.get_app, name="get")
-list_cmd.list_app.group = (inspect_group,)
-app.command(list_cmd.list_app, name="list")
-app.command(name="records", group=inspect_group)(records_cmd.records)
-app.command(name="tf-get", group=inspect_group)(tf_get_cmd.tf_get)
-app.command(name="tftree", group=inspect_group)(tftree_cmd.tftree)
-app.command(name="topic-chunks", group=inspect_group)(topic_chunks_cmd.topic_chunks)
+_add_optional_app(
+    "pymcap_cli.cmd.bridge:bridge_app",
+    name="bridge",
+    required_module="robo_ws_bridge",
+    message="Bridge command requires the 'bridge' extra.",
+    install_command="uv add 'pymcap-cli[bridge]'",
+)
+app.command("pymcap_cli.cmd.cat_cmd:cat", name="cat", group=inspect_group)
+app.command("pymcap_cli.cmd.check_cmd:check", name="check", group=inspect_group)
+app.command("pymcap_cli.cmd.diag_cmd:diag", name="diag", group=inspect_group)
+app.command("pymcap_cli.cmd.doctor_cmd:doctor", name="doctor", group=inspect_group)
+app.command("pymcap_cli.cmd.du_cmd:du", name="du", group=inspect_group)
+app.command("pymcap_cli.cmd.diff_cmd:diff_cmd", name="diff", group=inspect_group)
+app.command("pymcap_cli.cmd.duplicates_cmd:duplicates", name="duplicates", group=inspect_group)
+app.command("pymcap_cli.cmd.hash_cmd:hash_mcap", name="hash", group=inspect_group)
+app.command("pymcap_cli.cmd.info_cmd:info", name="info", group=inspect_group)
+app.command("pymcap_cli.cmd.info_json_cmd:info_json", name="info-json", group=inspect_group)
+app.command("pymcap_cli.cmd.msg:msg_app", name="msg", group=inspect_group)
+_add_optional_app(
+    "pymcap_cli.cmd.index:index_app",
+    name="index",
+    required_module="xxhash",
+    message="Index command requires the 'xxhash' extra "
+    "(fingerprint stability requires a single committed hash function).",
+    install_command="uv add 'pymcap-cli[xxhash]'",
+)
+app.command("pymcap_cli.cmd.get_cmd:get_app", name="get", group=inspect_group)
+app.command("pymcap_cli.cmd.list_cmd:list_app", name="list", group=inspect_group)
+app.command("pymcap_cli.cmd.records_cmd:records", name="records", group=inspect_group)
+app.command("pymcap_cli.cmd.tf_get_cmd:tf_get", name="tf-get", group=inspect_group)
+app.command("pymcap_cli.cmd.tftree_cmd:tftree", name="tftree", group=inspect_group)
+app.command(
+    "pymcap_cli.cmd.topic_chunks_cmd:topic_chunks", name="topic-chunks", group=inspect_group
+)
 
 # Transform commands — convert, filter, or produce new files
-add_cmd.add_app.group = (transform_group,)
-app.command(add_cmd.add_app, name="add")
-app.command(name="bag2mcap", group=transform_group)(bag2mcap_cmd.bag2mcap)
-app.command(name="compress", group=transform_group)(compress_cmd.compress)
-app.command(name="convert", group=transform_group)(convert_cmd.convert)
-app.command(name="decompress", group=transform_group)(decompress_cmd.decompress)
-app.command(name="filter", group=transform_group)(filter_cmd.filter_cmd)
-app.command(name="merge", group=transform_group)(merge_cmd.merge)
-app.command(name="process", group=transform_group)(process_cmd.process)
-app.command(name="rechunk", group=transform_group)(rechunk_cmd.rechunk)
-app.command(name="sort", group=transform_group)(sort_cmd.sort)
-app.command(name="split", group=transform_group)(split_cmd.split)
-app.command(name="recover", group=transform_group)(recover_cmd.recover)
-app.command(name="recover-inplace", group=transform_group)(recover_inplace_cmd.recover_inplace)
-app.command(name="plot", group=inspect_group)(plot)
-app.command(name="export-csv", group=transform_group)(export_csv_cmd.export_csv)
-app.command(name="export-geo", group=transform_group)(export_geo_cmd.export_geo)
-app.command(name="export-json", group=transform_group)(export_json_cmd.export_json)
-app.command(name="export-pcd", group=transform_group)(export_pcd)
-app.command(name="export-images", group=transform_group)(export_images)
-app.command(name="roscompress", group=transform_group)(roscompress)
-app.command(name="rosdecompress", group=transform_group)(rosdecompress)
-app.command(name="tf-export", group=transform_group)(tf_export_cmd.tf_export)
-app.command(name="video", group=transform_group)(video)
+app.command("pymcap_cli.cmd.add_cmd:add_app", name="add", group=transform_group)
+app.command("pymcap_cli.cmd.bag2mcap_cmd:bag2mcap", name="bag2mcap", group=transform_group)
+app.command("pymcap_cli.cmd.compress_cmd:compress", name="compress", group=transform_group)
+app.command("pymcap_cli.cmd.convert_cmd:convert", name="convert", group=transform_group)
+app.command("pymcap_cli.cmd.decompress_cmd:decompress", name="decompress", group=transform_group)
+app.command("pymcap_cli.cmd.filter_cmd:filter_cmd", name="filter", group=transform_group)
+app.command("pymcap_cli.cmd.merge_cmd:merge", name="merge", group=transform_group)
+app.command("pymcap_cli.cmd.process_cmd:process", name="process", group=transform_group)
+app.command("pymcap_cli.cmd.rechunk_cmd:rechunk", name="rechunk", group=transform_group)
+app.command("pymcap_cli.cmd.sort_cmd:sort", name="sort", group=transform_group)
+app.command("pymcap_cli.cmd.split_cmd:split", name="split", group=transform_group)
+app.command("pymcap_cli.cmd.recover_cmd:recover", name="recover", group=transform_group)
+app.command(
+    "pymcap_cli.cmd.recover_inplace_cmd:recover_inplace",
+    name="recover-inplace",
+    group=transform_group,
+)
+app.command(
+    _optional_command(
+        "pymcap_cli.cmd.plot_cmd:plot",
+        required_module="plotly",
+        message="Plot command requires the 'plot' extra.",
+        install_command="uv add 'pymcap-cli[plot]'",
+    ),
+    name="plot",
+    group=inspect_group,
+)
+app.command("pymcap_cli.cmd.export_csv_cmd:export_csv", name="export-csv", group=transform_group)
+app.command("pymcap_cli.cmd.export_geo_cmd:export_geo", name="export-geo", group=transform_group)
+app.command("pymcap_cli.cmd.export_json_cmd:export_json", name="export-json", group=transform_group)
+app.command(
+    _optional_command(
+        "pymcap_cli.cmd.export_pcd_cmd:export_pcd",
+        required_module="mcap_codec_support",
+        message="PCD export requires the 'pointcloud' extra.",
+        install_command="uv add 'pymcap-cli[pointcloud]'",
+    ),
+    name="export-pcd",
+    group=transform_group,
+)
+app.command(
+    "pymcap_cli.cmd.export_images_cmd:export_images", name="export-images", group=transform_group
+)
+app.command(
+    _optional_command(
+        "pymcap_cli.cmd.roscompress_cmd:roscompress",
+        required_module="mcap_codec_support",
+        message="ROS compression requires the 'video' and 'pointcloud' extras.",
+        install_command="uv add 'pymcap-cli[video,pointcloud]'",
+    ),
+    name="roscompress",
+    group=transform_group,
+)
+app.command(
+    _optional_command(
+        "pymcap_cli.cmd.rosdecompress_cmd:rosdecompress",
+        required_module="mcap_codec_support",
+        message="ROS decompression requires the 'video' and 'pointcloud' extras.",
+        install_command="uv add 'pymcap-cli[video,pointcloud]'",
+    ),
+    name="rosdecompress",
+    group=transform_group,
+)
+app.command("pymcap_cli.cmd.tf_export_cmd:tf_export", name="tf-export", group=transform_group)
+app.command(
+    _optional_command(
+        "pymcap_cli.cmd.video_cmd:video",
+        required_module="mcap_codec_support",
+        message="Video command requires the 'video' extra.",
+        install_command="uv add 'pymcap-cli[video]'",
+    ),
+    name="video",
+    group=transform_group,
+)
 
 
 def _normalize_time_filter_tokens(tokens: tuple[str, ...]) -> tuple[str, ...]:
@@ -326,8 +258,21 @@ def launcher(
     return app(tokens)
 
 
+def _import_listed_commands(tokens: list[str]) -> None:
+    """Import the commands that a help page or an error message is going to describe.
+
+    Cyclopts can't describe a command that is not imported yet. When the tokens name a single
+    command there is nothing to list, and all other commands stay unimported.
+    """
+    # Flags such as `--help` may stand before, between, or after the names.
+    names = [token for token in tokens if not token.startswith("-")]
+    _command_chain, apps, _unused_tokens = app.parse_commands(names)
+    apps[-1].resolved_commands()
+
+
 def main() -> None:
     sys.argv[1:] = _normalize_time_filter_tokens(tuple(sys.argv[1:]))
+    _import_listed_commands(sys.argv[1:])
     try:
         app.meta()
     except FileNotFoundError as exc:

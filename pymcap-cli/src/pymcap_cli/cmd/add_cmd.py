@@ -36,7 +36,7 @@ from pymcap_cli.utils import (
 
 logger = logging.getLogger(__name__)
 
-add_app = App(help="Add an attachment or metadata record to an MCAP file")
+add_app = App(name="add", help="Add an attachment or metadata record to an MCAP file")
 
 
 def _rewrite_with_extra(

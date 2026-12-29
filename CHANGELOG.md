@@ -11,6 +11,8 @@ User-facing notes for releases.
 - `recover` now checks every chunk against its checksum. It copied a chunk with damaged content as it was and
   reported success, unless `--always-decode-chunk` was set. Such a chunk is now left out,
   and the exit code is `3`.
+- Every command starts faster, because it no longer loads all the others. For example,
+  `info` on a small file takes 0.3 instead of 0.7 seconds.
 - Added `--cloudini-version` to `roscompress`, `process`, `bridge proxy`,
   `bridge play`, and `bridge serve`, and `cloudini-version` to
   `--pointcloud-topic-options`. `6` writes the newer Cloudini format, which made
