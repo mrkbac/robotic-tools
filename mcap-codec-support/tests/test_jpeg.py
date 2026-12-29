@@ -107,5 +107,37 @@ def test_is_self_contained_jpeg_requires_huffman_tables() -> None:
     assert not is_self_contained_jpeg(_without_segments(jpeg, 0xC4))
 
 
+@pytest.mark.parametrize("table", [0x00, 0x10, 0x01, 0x11])
+@pytest.mark.parametrize("is_progressive", [False, True])
+def test_is_self_contained_jpeg_requires_each_table(table: int, is_progressive: bool) -> None:
+    jpeg = _jpeg(progressive=is_progressive)
+    offset = 0
+    while (offset := jpeg.find(b"\xff\xc4", offset)) != -1:
+        end = offset + 2 + int.from_bytes(jpeg[offset + 2 : offset + 4], "big")
+        if jpeg[offset + 4] == table:
+            jpeg = jpeg[:offset] + jpeg[end:]
+        else:
+            offset = end
+
+    assert not is_self_contained_jpeg(jpeg)
+
+
+def test_is_self_contained_jpeg_accepts_tables_in_one_segment() -> None:
+    jpeg = _jpeg()
+    tables = b""
+    offset = 0
+    while (offset := jpeg.find(b"\xff\xc4", offset)) != -1:
+        end = offset + 2 + int.from_bytes(jpeg[offset + 2 : offset + 4], "big")
+        tables += jpeg[offset + 4 : end]
+        jpeg = jpeg[:offset] + jpeg[end:]
+    segment = b"\xff\xc4" + (len(tables) + 2).to_bytes(2, "big") + tables
+
+    assert is_self_contained_jpeg(jpeg[:2] + segment + jpeg[2:])
+
+
+def test_is_self_contained_jpeg_without_an_end_marker() -> None:
+    assert is_self_contained_jpeg(_jpeg()[:-2])
+
+
 def test_is_self_contained_jpeg_rejects_arithmetic_coding() -> None:
     assert not is_self_contained_jpeg(_jpeg().replace(b"\xff\xc0", b"\xff\xc9"))

@@ -112,6 +112,11 @@ def test_h264_sps_to_reorder_frames_rejects_a_truncated_unit() -> None:
         h264_sps_to_reorder_frames(b"\x67\x64\0\x28")
 
 
+def test_h264_sps_to_reorder_frames_rejects_an_overlong_code() -> None:
+    with pytest.raises(ValueError, match="too long"):
+        h264_sps_to_reorder_frames(b"\x67\x64\0\x28" + bytes(1_000_000) + b"\x80")
+
+
 @pytest.mark.skipif(find_ffmpeg() is None, reason="ffmpeg not available")
 @pytest.mark.parametrize(
     ("encoder", "options"),

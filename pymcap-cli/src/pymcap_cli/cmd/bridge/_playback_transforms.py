@@ -1073,7 +1073,7 @@ class _VideoDecompressTransform:
         return PlaybackOutput(self._output, meta.timestamp_ns, self._encoder(payload))
 
     def close(self) -> None:
-        return
+        self._decompressor.close()
 
 
 class _PointcloudDecompressTransform:

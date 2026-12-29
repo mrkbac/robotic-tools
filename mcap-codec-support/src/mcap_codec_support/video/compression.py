@@ -221,7 +221,8 @@ def decode_image_to_rgb24(data: bytes) -> tuple[bytes, int, int]:
 
     try:
         with Image.open(io.BytesIO(data)) as image:
-            if image.mode.startswith("I;16"):
+            # Pillow before 10.3 opens 16-bit ONGs as "I".
+            if image.mode.startswith("I;16") or (image.mode, image.format) == ("I", "PNG"):
                 # Pillow clips 16-bit values to 255 instead of scaling them.
                 rgb = image.point(lambda value: value / 256).convert("L").convert("RGB")
             else:

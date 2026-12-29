@@ -13,7 +13,12 @@ from mcap_codec_support.video import (
     VideoEncoderError,
 )
 from mcap_codec_support.video.common import CorruptImageError
-from mcap_codec_support.video.ffmpeg import check_encoder_cli, find_ffmpeg, find_ffprobe
+from mcap_codec_support.video.ffmpeg import (
+    check_encoder_cli,
+    find_ffmpeg,
+    find_ffprobe,
+    frame_sync_args,
+)
 from PIL import Image
 from pymcap_cli.exporters import video_exporter
 from pymcap_cli.exporters import video_file_writer as video_file_writer_module
@@ -65,7 +70,8 @@ def _read_video(path: Path) -> tuple[int, int, list[float], list[tuple[int, int,
     )
     width, height = probe["streams"][0]["width"], probe["streams"][0]["height"]
     times = [float(frame["best_effort_timestamp_time"]) for frame in probe["frames"]]
-    command = [ffmpeg, "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    command = [ffmpeg, "-v", "error", "-i", str(path), *frame_sync_args(ffmpeg)]
+    command += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     pixels = subprocess.run(command, capture_output=True, check=True).stdout
     size = width * height * 3
     center = (height // 2 * width + width // 2) * 3
@@ -113,6 +119,32 @@ def test_video_file_writer_keeps_uneven_message_times(tmp_path: Path) -> None:
     assert writer.close() == 5
     _, _, times, _ = _read_video(path)
     assert [time * 1e6 for time in times] == pytest.approx(offsets_us, abs=1.5)
+
+
+@needs_ffmpeg
+def test_video_file_writer_keeps_the_time_after_a_long_pause(tmp_path: Path) -> None:
+    path = tmp_path / "out.mp4"
+    writer = _create_session(path)
+    for color, time_s in ((b"\x20\x20\x20", 0), (b"\xe0\xe0\xe0", 4500), (b"\0\0\0", 4501)):
+        writer.write_message(_raw_image(64, 48, color), "sensor_msgs/Image", time_s * 10**9)
+
+    assert writer.close() == 3
+    _, _, times, colors = _read_video(path)
+    # MP4 can't hold a frame for that long, so the first one is repeated.
+    assert times == pytest.approx([0, 2000, 4000, 4500, 4501], abs=1e-5)
+    assert [color[0] for color in colors] == pytest.approx([32, 32, 32, 224, 0], abs=6)
+
+
+@needs_ffmpeg
+def test_video_file_writer_rejects_a_pause_of_days(tmp_path: Path) -> None:
+    writer = _create_session(tmp_path / "out.mp4")
+    image = _raw_image(64, 48, b"\0\0\0")
+    writer.write_message(image, "sensor_msgs/Image", 0)
+
+    with pytest.raises(VideoEncoderError, match="50 hours apart"):
+        writer.write_message(image, "sensor_msgs/Image", 50 * 3600 * 10**9)
+
+    writer.close()
 
 
 @needs_ffmpeg

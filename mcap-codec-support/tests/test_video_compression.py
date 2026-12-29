@@ -2,6 +2,7 @@
 
 import builtins
 import importlib
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
@@ -292,6 +293,14 @@ def test_decode_image_to_rgb24_scales_16_bit_png() -> None:
         2,
         1,
     )
+
+
+def test_decode_image_to_rgb24_scales_16_bit_png_of_older_pillow(monkeypatch) -> None:
+    image = Image.frombytes("I", (2, 1), struct.pack("<ii", 0x8000, 0xFFFF))
+    image.format = "PNG"
+    monkeypatch.setattr(Image, "open", lambda _stream: image)
+
+    assert compression.decode_image_to_rgb24(b"png") == (bytes((128,) * 3 + (255,) * 3), 2, 1)
 
 
 def test_decode_image_to_rgb24_rejects_damaged_jpeg() -> None:

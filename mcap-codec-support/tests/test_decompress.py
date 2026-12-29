@@ -285,6 +285,32 @@ class TestVideoDecompressFactoryTimestamp:
         else:
             raise AssertionError("No messages decoded")
 
+    def test_delayed_frames_keep_their_own_timestamp(self, monkeypatch):
+        from mcap_codec_support.video import VideoDecompressFactory
+        from mcap_codec_support.video.common import DecompressedFrame
+
+        def frame(skipped_packets: int) -> DecompressedFrame:
+            return DecompressedFrame(b"", 1, 1, is_jpeg=True, skipped_packets=skipped_packets)
+
+        # The first frame comes one packet late, and the third packet is damaged.
+        results = [None, frame(0), frame(0), None, frame(1)]
+        factory = VideoDecompressFactory()
+        monkeypatch.setattr(
+            factory,
+            "_get_decompressor",
+            lambda _channel_id: SimpleNamespace(decompress=lambda _data, _codec: results.pop(0)),
+        )
+        packets = [(sec * 1_000_000_000, b"packet", "h264") for sec in range(5)]
+
+        stamps = [
+            message.decoded_message.header.stamp.sec if message.decoded_message else None
+            for message in read_message_decoded(
+                _create_compressed_video_mcap(packets), decoder_factories=[factory]
+            )
+        ]
+
+        assert stamps == [None, 0, 1, None, 3]
+
 
 # ---------------------------------------------------------------------------
 # Pointcloud decompressor tests

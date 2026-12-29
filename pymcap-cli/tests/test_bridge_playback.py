@@ -6,6 +6,7 @@ import asyncio
 import json
 import socket
 import struct
+import threading
 import time
 from contextlib import contextmanager
 from threading import Event, Timer
@@ -1247,6 +1248,10 @@ def test_jit_video_decompress_starts_between_keyframes(
     with open_playback_messages(prepared) as messages:
         inputs = [(message.log_time, bytes(message.data)) for _, _, message in messages]
 
+    def decoder_threads(before: set[threading.Thread]) -> list[str]:
+        started = set(threading.enumerate()) - before
+        return [thread.name for thread in started if "_read_std" in thread.name]
+
     async def run() -> tuple[list[PlaybackOutput], list[PlaybackOutput]]:
         compress_session = compress_plan.create_session()
         packets: list[PlaybackOutput] = []
@@ -1268,6 +1273,13 @@ def test_jit_video_decompress_starts_between_keyframes(
             images.extend(await session.transform(packet.channel, index, packet.payload))
         images.extend(await session.finish())
         await session.close()
+
+        restarted = decompress_plan.create_session()
+        threads_before = set(threading.enumerate())
+        await restarted.transform(packets[0].channel, 0, packets[0].payload)
+        assert decoder_threads(threads_before)
+        await restarted.restart()
+        assert decoder_threads(threads_before) == []
 
         only_deltas = decompress_plan.create_session()
         for index, packet in enumerate(packets[1:3]):

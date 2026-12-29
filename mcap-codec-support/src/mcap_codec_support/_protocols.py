@@ -71,6 +71,10 @@ class VideoDecompressorProtocol(Protocol):
         """Flush any buffered frames from the decoder."""
         ...
 
+    def close(self) -> None:
+        """Stop the decoder and drop its buffered frames."""
+        ...
+
 
 class VideoCompressionBackend(Protocol):
     """Backend used by roscompress for CompressedVideo output."""

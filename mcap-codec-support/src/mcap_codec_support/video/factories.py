@@ -6,6 +6,7 @@ Uses ``VideoDecompressorProtocol`` — no direct ``subprocess`` imports.
 
 from __future__ import annotations
 
+from collections import deque
 from typing import TYPE_CHECKING, Literal
 
 from mcap_codec_support._messages import Header, Time
@@ -90,6 +91,8 @@ class VideoDecompressFactory:
             return None
 
         decompressor = self._get_decompressor(channel.id)
+        # The decoder can return a frame during a later call than its own packet's.
+        pending: deque[Header] = deque()
 
         def _decode(data: bytes | memoryview) -> CompressedImage | Image | None:
             decoded = cdr_decoder(data)
@@ -98,15 +101,20 @@ class VideoDecompressFactory:
             if isinstance(video_data, memoryview):
                 video_data = bytes(video_data)
 
+            timestamp = decoded.timestamp
+            pending.append(
+                Header(
+                    stamp=Time(sec=timestamp.sec, nanosec=timestamp.nanosec),
+                    frame_id=decoded.frame_id,
+                )
+            )
             frame: DecompressedFrame | None = decompressor.decompress(video_data, codec)
             if frame is None:
                 return None
 
-            timestamp = decoded.timestamp
-            header = Header(
-                stamp=Time(sec=timestamp.sec, nanosec=timestamp.nanosec),
-                frame_id=decoded.frame_id,
-            )
+            for _ in range(min(frame.skipped_packets, len(pending) - 1)):
+                pending.popleft()
+            header = pending.popleft()
 
             if frame.is_jpeg:
                 return CompressedImage(header=header, format="jpeg", data=frame.data)

@@ -9,11 +9,14 @@ _ASPECT_RATIO_EXTENDED = 255
 _H265_PROFILE_BITS = 88
 _H265_MAX_SUB_LAYERS = 8
 _SLICE_TYPE_MAX_BYTES = 16
+# Damaged data can look like an endless parameter set; real ones are far smaller.
+_SPS_MAX_BYTES = 1024
+_GOLOMB_MAX_ZEROS = 32
 
 
 class _BitReader:
     def __init__(self, nal_unit: bytes) -> None:
-        payload = nal_unit.replace(b"\0\0\x03", b"\0\0")
+        payload = nal_unit[:_SPS_MAX_BYTES].replace(b"\0\0\x03", b"\0\0")
         self._value = int.from_bytes(payload, "big")
         self._remaining = len(payload) * 8
 
@@ -31,6 +34,8 @@ class _BitReader:
         zeros = 0
         while not self.flag():
             zeros += 1
+            if zeros > _GOLOMB_MAX_ZEROS:
+                raise ValueError("Exp-Golomb code is too long")
         return (1 << zeros) - 1 + self.bits(zeros)
 
     def signed(self) -> int:

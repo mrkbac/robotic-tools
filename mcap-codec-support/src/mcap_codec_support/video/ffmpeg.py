@@ -1313,6 +1313,23 @@ class FFmpegVideoDecompressor:
         self._reset_process_state()
         return frames
 
+    def close(self) -> None:
+        """Stop the decoder and drop the frames that are still in it."""
+        self._pending_frames.clear()
+        self._unreported_packets = 0
+        if self._process is None:
+            return
+        self._process.kill()
+        self._process.wait(timeout=5)
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread is not None:
+                thread.join(timeout=5)
+        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        self._reset_process_state()
+
     def __del__(self) -> None:
         try:
             if self._process and self._process.poll() is None:

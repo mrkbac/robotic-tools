@@ -62,7 +62,8 @@ User-facing notes for releases.
   picks hardware encoders that work on the machine. `--quality` and
   `--crf` now set a constant quality, except on VideoToolbox. PyAV turned them into
   a few fixed bitrates, the same one for all three `--quality` presets. MP4 files are
-  much smaller with the presets, and larger with `--crf 18` or lower.
+  much smaller with the presets, and larger with `--crf 18` or lower. It stops with an
+  error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
 
@@ -86,6 +87,8 @@ User-facing notes for releases.
 - `FFmpegVideoEncoder` and `create_encoder` accept `is_low_latency=True`, which
   returns each frame's packet right away where the encoder allows it, for live
   streams. SVT-AV1 stays a few frames behind.
+- `VideoDecompressorProtocol` and `FFmpegVideoDecompressor` have a `close()` method that
+  stops the decoder at once.
 - `DecompressedFrame.skipped_packets` tells how many packets before a frame gave no
   image.
 - `FFmpegVideoDecompressor` returns each frame with its own packet instead of

@@ -6,6 +6,7 @@ simplejpeg turns those reports into errors.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Literal
 
 from mcap_codec_support.video.common import (
@@ -22,6 +23,8 @@ _SOS = 0xDA
 _DHT = 0xC4
 # Baseline, extended and progressive Huffman-coded frames.
 _HUFFMAN_FRAMES = frozenset({0xC0, 0xC1, 0xC2})
+# Scan data contains only stuffed 0xFF bytes and restart markers.
+_NEXT_MARKER = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
 
 
 def _decode_strict(
@@ -83,16 +86,49 @@ def is_self_contained_jpeg(data: bytes) -> bool:
     ffmpeg's decoder keeps Huffman tables between frames, so a JPEG that omits
     them would use those of the previous image. It also lacks arithmetic coding.
     """
-    has_huffman_tables = has_supported_frame = False
+    tables: set[int] = set()
+    has_supported_frame = has_scan = False
     offset = 2
     while offset + 4 <= len(data) and data[offset] == 0xFF:
         marker = data[offset + 1]
         if marker == 0xFF:
             offset += 1
             continue
-        if marker == _SOS:
-            break
-        has_huffman_tables |= marker == _DHT
+        end = offset + 2 + int.from_bytes(data[offset + 2 : offset + 4], "big")
+        segment = data[offset + 4 : end]
+        if marker == _DHT:
+            tables |= _defined_huffman_tables(segment)
+        elif marker == _SOS:
+            if not _used_huffman_tables(segment) <= tables:
+                return False
+            has_scan = True
+            following = _NEXT_MARKER.search(data, end)
+            if following is None:
+                break
+            end = following.start()
         has_supported_frame |= marker in _HUFFMAN_FRAMES
-        offset += 2 + int.from_bytes(data[offset + 2 : offset + 4], "big")
-    return has_huffman_tables and has_supported_frame
+        offset = end
+    return has_scan and has_supported_frame
+
+
+# A table is named by its class (0 for DC, 1 for AC) in the high bits and its id.
+def _defined_huffman_tables(segment: bytes) -> set[int]:
+    tables = set()
+    offset = 0
+    while offset + 17 <= len(segment):
+        tables.add(segment[offset])
+        offset += 17 + sum(segment[offset + 1 : offset + 17])
+    return tables
+
+
+def _used_huffman_tables(segment: bytes) -> set[int]:
+    component_count = segment[0]
+    selectors = segment[2 : 2 + 2 * component_count : 2]
+    first, last, approximation = segment[1 + 2 * component_count :][:3]
+    tables = set()
+    # Later progressive passes refine DC values with plain bits.
+    if first == 0 and approximation >> 4 == 0:
+        tables |= {selector >> 4 for selector in selectors}
+    if last > 0:
+        tables |= {0x10 | selector & 0x0F for selector in selectors}
+    return tables

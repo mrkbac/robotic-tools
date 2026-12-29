@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from mcap_codec_support._protocols import CompressedImageMsg, RawImageMessage
 
 _GOP_SIZE = 60
+# FFmpeg's MP4 writer loses the timing after a frame of 2**31 microseconds or more.
+_MAX_FRAME_DURATION_US = 2_000_000_000
+_MAX_GAP_US = 24 * 3600 * 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +124,6 @@ class FFmpegMp4Encoder:
         self.output_path = output_path
         self.config = EncoderConfig(width=output_width, height=output_height, codec_name=codec_name)
         self._stderr_lines: list[str] = []
-        self._frames_fed = 0
         self._stream_header = matroska_header(input_pix_fmt, width, height)
 
         self._process = subprocess.Popen(  # noqa: S603
@@ -156,11 +158,6 @@ class FFmpegMp4Encoder:
             stderr_tail = "\n".join(self._stderr_lines[-5:])
             raise VideoEncoderError(f"ffmpeg subprocess exited mid-stream:\n{stderr_tail}") from exc
         self._stream_header = b""
-        self._frames_fed += 1
-
-    @property
-    def frames_fed(self) -> int:
-        return self._frames_fed
 
     def close(self) -> None:
         if self._process.poll() is not None and self._process.stdin is None:
@@ -209,6 +206,8 @@ class VideoFileWriterSession:
         self._first_frame: _Frame | None = None
         self._first_log_time_ns = 0
         self._last_timestamp_us = -1
+        self._last_data = b""
+        self._frame_count = 0
 
     def write_message(
         self,
@@ -237,8 +236,26 @@ class VideoFileWriterSession:
 
         # Timestamps must increase, even when messages share a log time.
         elapsed_us = (log_time_ns - self._first_log_time_ns) // 1000
-        self._last_timestamp_us = max(elapsed_us, self._last_timestamp_us + 1)
-        self._encoder.write_frame(frame.data, self._last_timestamp_us)
+        timestamp_us = max(elapsed_us, self._last_timestamp_us + 1)
+        if self._frame_count:
+            self._hold_last_frame(self._encoder, timestamp_us)
+        self._encoder.write_frame(frame.data, timestamp_us)
+        self._last_timestamp_us = timestamp_us
+        self._last_data = frame.data
+        self._frame_count += 1
+
+    def _hold_last_frame(self, encoder: FFmpegMp4Encoder, until_us: int) -> None:
+        """Repeat the last frame during a pause that is too long for a single one."""
+        gap_us = until_us - self._last_timestamp_us
+        if gap_us > _MAX_GAP_US:
+            raise VideoEncoderError(
+                f"Two images are {gap_us / 3_600_000_000:.0f} hours apart, which is too long for "
+                "a video. Export the parts separately with --start and --end"
+            )
+        for timestamp_us in range(
+            self._last_timestamp_us + _MAX_FRAME_DURATION_US, until_us, _MAX_FRAME_DURATION_US
+        ):
+            encoder.write_frame(self._last_data, timestamp_us)
 
     def _open(self, frame: _Frame) -> FFmpegMp4Encoder:
         if find_ffmpeg() is None:
@@ -259,7 +276,7 @@ class VideoFileWriterSession:
         if self._encoder is None:
             return 0
         self._encoder.close()
-        return self._encoder.frames_fed
+        return self._frame_count
 
 
 def _even_dimensions(width: int, height: int) -> tuple[int, int]:

@@ -942,6 +942,25 @@ def _decompress_all(packets: list[bytes], codec: str) -> list[tuple[Decompressed
 
 
 @needs_ffmpeg
+def test_ffmpeg_decompressor_close_stops_the_process() -> None:
+    packets = _encode_solid("libx264", _COLORS)
+    decoder = ffmpeg.FFmpegVideoDecompressor("raw")
+    decoder.close()
+    decoder.decompress(packets[0], "h264")
+    process, threads = decoder._process, [decoder._stdout_thread, decoder._stderr_thread]
+    assert process is not None
+
+    decoder.close()
+
+    assert process.poll() is not None
+    assert not any(thread is None or thread.is_alive() for thread in threads)
+    restarted = decoder.decompress(packets[0], "h264")
+    assert restarted is not None
+    assert restarted.skipped_packets == 0
+    decoder.close()
+
+
+@needs_ffmpeg
 def test_ffmpeg_decompressor_reports_packets_before_the_first_keyframe() -> None:
     old = _encode_solid("libx264", _COLORS[:2] * 2)
     new = _encode_solid("libx264", [_BLUE, _GRAY])
