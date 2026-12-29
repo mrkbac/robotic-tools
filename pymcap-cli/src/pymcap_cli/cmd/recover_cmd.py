@@ -45,7 +45,8 @@ def recover(
     """Recover data from a potentially corrupt MCAP file.
 
     This command reads a potentially corrupt MCAP file and copies data to a new file.
-    Every chunk is checked first, and a damaged chunk is left out.
+    Every chunk is first unpacked and compared with its checksum, if it has one. A damaged
+    chunk is left out.
 
     The exit code signals how much was recovered: ``0`` when the whole input was read
     cleanly, ``3`` when output was produced but the input was truncated or corrupt so

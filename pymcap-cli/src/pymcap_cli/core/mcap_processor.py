@@ -4,7 +4,6 @@ import heapq
 import logging
 import os
 import stat
-import struct
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -98,8 +97,6 @@ from pymcap_cli.utils import (
 logger = logging.getLogger(__name__)
 console = ERR
 OUTPUT_LIBRARY = "pymcap-cli"
-# Damaged records of a chunk without a CRC fail in the parser, not in the CRC check.
-_CHUNK_DECODE_ERRORS = (EOFError, McapError, struct.error, ValueError)
 OutputStreamOpener = Callable[[OutputKey, int, int, int], tuple[str, BinaryIO]]
 TemplateFieldProvider = Callable[[OutputKey], dict[str, TemplateValue]]
 
@@ -110,7 +107,13 @@ def _decode_chunk_records(chunk: Chunk) -> list[McapRecord]:
     Runs on a ThreadPoolExecutor worker. zstd/lz4 decompression releases the
     GIL so multiple chunks genuinely decompress in parallel.
     """
-    return list(breakup_chunk(chunk, validate_crc=True))
+    try:
+        return list(breakup_chunk(chunk, validate_crc=True))
+    except McapError:
+        raise
+    except Exception as e:
+        # Damage can also surface as an error of the codec library or of the record parser.
+        raise McapError(f"damaged chunk: {e}") from e
 
 
 def _chunk_records_match_writer_view(
@@ -242,7 +245,7 @@ def _reencode_chunk(
     record list when the chunk embeds Schema/Channel records, or references a channel absent
     from ``remap`` — cases the main thread must handle in order.
     """
-    records = list(breakup_chunk(chunk, validate_crc=True))
+    records = _decode_chunk_records(chunk)
     builder = _ChunkBuilder(compression, enable_crcs, zstd_level=zstd_level)
     for record in records:
         if type(record) is not Message:
@@ -2379,7 +2382,7 @@ class McapProcessor:
             assert future is not None
             try:
                 result = cast("Future[ReencodedChunk | list[McapRecord]]", future).result()
-            except _CHUNK_DECODE_ERRORS as e:
+            except (EOFError, McapError) as e:
                 console.print(
                     f"[yellow]Warning (stream {pending.stream_id}): "
                     f"Failed to decode chunk: {e}[/yellow]"
@@ -2420,7 +2423,7 @@ class McapProcessor:
             assert future is not None
             try:
                 records = cast("Future[list[McapRecord]]", future).result()
-            except _CHUNK_DECODE_ERRORS as e:
+            except (EOFError, McapError) as e:
                 console.print(
                     f"[yellow]Warning (stream {pending.stream_id}): "
                     f"Failed to decode chunk: {e}[/yellow]"

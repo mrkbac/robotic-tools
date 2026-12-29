@@ -514,8 +514,9 @@ modifiers (`@@`) are not supported by `--where`.
 
 ### `recover` — Advanced Recovery
 
-Recover data from potentially corrupt MCAP files. Every chunk is checked, damaged ones
-are left out, and the exit code is `3` when some data was lost.
+Recover data from potentially corrupt MCAP files. Every chunk is unpacked and compared
+with its checksum, if it has one. Damaged chunks are left out, and the exit code is `3` when some
+data was lost.
 
 ```bash
 # Basic recovery

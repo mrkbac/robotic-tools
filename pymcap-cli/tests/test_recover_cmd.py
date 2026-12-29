@@ -60,13 +60,18 @@ def test_recover_inplace_preserves_valid_chunked_mcap(simple_mcap: Path, tmp_pat
     assert _message_stream(copy_path) == expected
 
 
-def _write_chunked_mcap(path: Path, *, enable_crcs: bool = True) -> list[small_mcap.ChunkIndex]:
-    """Ten messages, two per uncompressed chunk, so that a test can damage known bytes."""
+def _write_chunked_mcap(
+    path: Path,
+    *,
+    enable_crcs: bool = True,
+    compression: small_mcap.CompressionType = small_mcap.CompressionType.NONE,
+) -> list[small_mcap.ChunkIndex]:
+    """Ten messages in several chunks, so that a test can damage one of them."""
     with path.open("wb") as stream:
         writer = small_mcap.McapWriter(
             stream,
             chunk_size=1000,
-            compression=small_mcap.CompressionType.NONE,
+            compression=compression,
             enable_crcs=enable_crcs,
         )
         writer.start()
@@ -116,6 +121,35 @@ def test_recover_drops_unparsable_chunk_without_crc(tmp_path: Path):
 
     assert exit_code == 3
     recovered = _message_stream(output)
+    assert 0 < len(recovered) < len(intact)
+    assert all(message in intact for message in recovered)
+
+
+@pytest.mark.parametrize("always_decode_chunk", [False, True])
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+def test_recover_continues_after_chunk_that_cannot_be_decompressed(
+    tmp_path: Path, compression: CompressionName, always_decode_chunk: bool
+):
+    source = tmp_path / "in.mcap"
+    damaged = _write_chunked_mcap(source, compression=small_mcap.CompressionType(compression))[1]
+    intact = _message_stream(source)
+    data = bytearray(source.read_bytes())
+    chunk_end = damaged.chunk_start_offset + damaged.chunk_length
+    data[chunk_end - damaged.compressed_size : chunk_end] = bytes(damaged.compressed_size)
+    source.write_bytes(data)
+
+    output = tmp_path / "out.mcap"
+    exit_code = recover_cmd.recover(
+        file=str(source),
+        output=output,
+        compression=compression,
+        always_decode_chunk=always_decode_chunk,
+        force=True,
+    )
+
+    assert exit_code == 3
+    recovered = _message_stream(output)
+    assert recovered[-1] == intact[-1]
     assert 0 < len(recovered) < len(intact)
     assert all(message in intact for message in recovered)
 
