@@ -514,13 +514,15 @@ modifiers (`@@`) are not supported by `--where`.
 
 ### `recover` — Advanced Recovery
 
-Recover data from potentially corrupt MCAP files with intelligent error handling.
+Recover data from potentially corrupt MCAP files. Every chunk is unpacked and compared
+with its checksum, if it has one. Damaged chunks are left out, and the exit code is `3` when some
+data was lost.
 
 ```bash
 # Basic recovery
 pymcap-cli recover corrupt.mcap -o fixed.mcap
 
-# Force chunk decoding for maximum recovery
+# Also rebuild every chunk and its message index, if the result is still not readable
 pymcap-cli recover corrupt.mcap -o fixed.mcap --always-decode-chunk
 ```
 

@@ -24,6 +24,7 @@ from pymcap_cli.core.mcap_processor import (
     InputOptions,
     OutputOptions,
 )
+from pymcap_cli.core.processors.verify_chunks import VerifyChunksProcessor
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -44,6 +45,8 @@ def recover(
     """Recover data from a potentially corrupt MCAP file.
 
     This command reads a potentially corrupt MCAP file and copies data to a new file.
+    Every chunk is first unpacked and compared with its checksum, if it has one. A damaged
+    chunk is left out.
 
     The exit code signals how much was recovered: ``0`` when the whole input was read
     cleanly, ``3`` when output was produced but the input was truncated or corrupt so
@@ -60,7 +63,8 @@ def recover(
     compression
         Compression algorithm for output file.
     always_decode_chunk
-        Always decode chunks, even if the file is not chunked.
+        Rebuild every chunk and its message index instead of copying intact chunks
+        unchanged. Damaged chunks are left out either way.
     force
         Force overwrite of output file without confirmation.
     no_clobber
@@ -85,7 +89,10 @@ def recover(
         result = run_processor(
             files=[file],
             output=output,
-            input_options=InputOptions.from_args(always_decode_chunk=always_decode_chunk),
+            input_options=InputOptions.from_args(
+                always_decode_chunk=always_decode_chunk,
+                extra_processors=[VerifyChunksProcessor()],
+            ),
             output_options=OutputOptions(
                 compression=compression,
                 chunk_size=chunk_size,
