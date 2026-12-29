@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import small_mcap
-from pymcap_cli.cmd import recover_cmd
+from pymcap_cli.cmd import filter_cmd, recover_cmd
 from pymcap_cli.cmd._cli_options import CompressionName
 from pymcap_cli.cmd.recover_inplace_cmd import recover_inplace
 
@@ -152,6 +152,24 @@ def test_recover_continues_after_chunk_that_cannot_be_decompressed(
     assert recovered[-1] == intact[-1]
     assert 0 < len(recovered) < len(intact)
     assert all(message in intact for message in recovered)
+
+
+def test_filter_still_fails_on_chunk_that_cannot_be_decompressed(tmp_path: Path):
+    source = tmp_path / "in.mcap"
+    damaged = _write_chunked_mcap(source, compression=small_mcap.CompressionType.ZSTD)[1]
+    data = bytearray(source.read_bytes())
+    chunk_end = damaged.chunk_start_offset + damaged.chunk_length
+    data[chunk_end - damaged.compressed_size : chunk_end] = bytes(damaged.compressed_size)
+    source.write_bytes(data)
+
+    # A start inside the damaged chunk, so that it has to be decoded.
+    start = str(damaged.message_end_time)
+    assert damaged.message_start_time < damaged.message_end_time
+    exit_code = filter_cmd.filter_cmd(
+        file=str(source), output=tmp_path / "out.mcap", start=start, force=True
+    )
+
+    assert exit_code == 1
 
 
 def test_recover_copies_intact_chunks_unchanged(simple_mcap: Path, tmp_path: Path):

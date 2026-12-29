@@ -80,6 +80,7 @@ from pymcap_cli.core.processors.base import (
     SegmentContext,
     TemplateValue,
 )
+from pymcap_cli.core.processors.verify_chunks import VerifyChunksProcessor
 from pymcap_cli.log_setup import ERR
 from pymcap_cli.types.types_manual import (
     CompressionName,
@@ -101,6 +102,10 @@ OutputStreamOpener = Callable[[OutputKey, int, int, int], tuple[str, BinaryIO]]
 TemplateFieldProvider = Callable[[OutputKey], dict[str, TemplateValue]]
 
 
+class DamagedChunkError(McapError):
+    """A chunk's content cannot be decompressed or parsed."""
+
+
 def _decode_chunk_records(chunk: Chunk) -> list[McapRecord]:
     """Worker-side: decompress a chunk and return its records as a list.
 
@@ -113,7 +118,7 @@ def _decode_chunk_records(chunk: Chunk) -> list[McapRecord]:
         raise
     except Exception as e:
         # Damage can also surface as an error of the codec library or of the record parser.
-        raise McapError(f"damaged chunk: {e}") from e
+        raise DamagedChunkError(f"damaged chunk: {e}") from e
 
 
 def _chunk_records_match_writer_view(
@@ -2383,11 +2388,7 @@ class McapProcessor:
             try:
                 result = cast("Future[ReencodedChunk | list[McapRecord]]", future).result()
             except (EOFError, McapError) as e:
-                console.print(
-                    f"[yellow]Warning (stream {pending.stream_id}): "
-                    f"Failed to decode chunk: {e}[/yellow]"
-                )
-                self.stats.errors_encountered += 1
+                self._skip_undecodable_chunk(pending.stream_id, e)
                 return
             if isinstance(result, ReencodedChunk):
                 # Worker re-encoded the whole chunk. Its message indexes are keyed by *output*
@@ -2424,11 +2425,7 @@ class McapProcessor:
             try:
                 records = cast("Future[list[McapRecord]]", future).result()
             except (EOFError, McapError) as e:
-                console.print(
-                    f"[yellow]Warning (stream {pending.stream_id}): "
-                    f"Failed to decode chunk: {e}[/yellow]"
-                )
-                self.stats.errors_encountered += 1
+                self._skip_undecodable_chunk(pending.stream_id, e)
                 return
             if _chunk_records_match_writer_view(records, self.schemas, self.channels):
                 # Clean: emit the materialized chunk as-is, skipping re-emit.
@@ -2482,6 +2479,17 @@ class McapProcessor:
             else:
                 target_writer.add_chunk(pending.chunk, indices_by_channel)
             self.stats.chunks_copied += 1
+
+    def _skip_undecodable_chunk(self, stream_id: int, error: EOFError | McapError) -> None:
+        """Warn and go on without the chunk, or re-raise unless damaged chunks are expected."""
+        if isinstance(error, DamagedChunkError) and not any(
+            isinstance(proc, VerifyChunksProcessor) for proc in self._get_processors(stream_id)
+        ):
+            raise error
+        console.print(
+            f"[yellow]Warning (stream {stream_id}): Failed to decode chunk: {error}[/yellow]"
+        )
+        self.stats.errors_encountered += 1
 
     def _process_decoded_records(
         self,
