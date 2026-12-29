@@ -47,7 +47,7 @@ pointcloud = [
 ]
 all = ["mcap-codec-support[ros2,video,pointcloud,draco]"]
 draco = [
-    "dracopy>=1.7.0",
+    "dracopy>=2.0.0",
     "mcap-ros2-support-fast",
     "numpy>=1.24.0",
     "pointcloud2",

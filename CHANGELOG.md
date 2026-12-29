@@ -63,6 +63,8 @@ User-facing notes for releases.
   `--crf` now set a constant quality, except on VideoToolbox. PyAV turned them into
   a few fixed bitrates, the same one for all three `--quality` presets. MP4 files are
   much smaller with the presets, and larger with `--crf 18` or lower.
+- New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
+  code for wrong options from 1 to 2 on Python 3.11 and newer.
 
 ### robo-ws-bridge
 
@@ -71,6 +73,8 @@ User-facing notes for releases.
 
 ### mcap-codec-support
 
+- The `draco` extra needs DracoPy 2.0 or newer. With 1.7, compressing a point cloud
+  silently dropped every field except the position, such as `intensity`.
 - `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.
 - **Breaking:** removed `EncoderMode.PYAV`, the module
   `mcap_codec_support.video.pyav`, `video.common.get_encoder_options`, and the
