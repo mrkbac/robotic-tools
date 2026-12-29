@@ -103,6 +103,14 @@ def test_removed_command_is_not_registered(
     assert removed_command not in captured.out + captured.err
 
 
+def test_cyclopts_dependency_excludes_untested_major_version() -> None:
+    requirements = metadata.requires("pymcap-cli") or []
+
+    cyclopts = [r for r in requirements if r.startswith("cyclopts")]
+    assert len(cyclopts) == 1
+    assert "<5" in cyclopts[0]
+
+
 def test_ros_parser_dependency_requires_stream_modifier_api() -> None:
     requirements = metadata.requires("pymcap-cli") or []
 

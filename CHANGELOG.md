@@ -40,6 +40,8 @@ User-facing notes for releases.
   connection no longer stops the proxy from forwarding data.
 - `bridge proxy` without the `webtransport` extra printed the command to install
   it without the extras' names.
+- New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
+  code for wrong options from 1 to 2 on Python 3.11 and newer.
 
 ### robo-ws-bridge
 
@@ -48,6 +50,8 @@ User-facing notes for releases.
 
 ### mcap-codec-support
 
+- The `draco` extra needs DracoPy 2.0 or newer. With 1.7, compressing a point cloud
+  silently dropped every field except the position, such as `intensity`.
 - `CloudiniPointCloudCompressor` accepts `version=6` to write CloudINI V6.
 
 ### pureini
