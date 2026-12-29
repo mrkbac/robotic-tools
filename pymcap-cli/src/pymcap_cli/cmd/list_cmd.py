@@ -20,7 +20,7 @@ from pymcap_cli.utils import bytes_to_human, read_or_rebuild_info
 console = Console()
 
 # Create the list sub-app
-list_app = App(help="List records in an MCAP file")
+list_app = App(name="list", help="List records in an MCAP file")
 
 
 def _read_mcap_info(file_path: str) -> RebuildInfo:
