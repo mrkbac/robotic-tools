@@ -7,7 +7,6 @@ import io
 import json
 import subprocess
 import threading
-from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
@@ -292,11 +291,7 @@ def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path:
 
     [preview] = _index(recording, tmp_path / "cache")["previews"]
 
-    offsets = [frame["offset"] for frame in preview["frames"]]
-    assert 8 <= len(offsets) <= 10
-    assert offsets[0] == 0
-    assert offsets[-1] >= 17
-    assert max(after - before for before, after in pairwise(offsets)) <= 3
+    assert [frame["offset"] for frame in preview["frames"]] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
 
 
 def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:

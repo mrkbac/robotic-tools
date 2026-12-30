@@ -207,14 +207,43 @@ def test_spread_times_is_even_over_chunks_of_any_length() -> None:
 
 
 def test_spread_times_gives_a_long_gap_few_times() -> None:
-    chunks = [_chunk(start, start + 10) for start in (0, 10, 20, 30, 1_000_000, 1_000_010)]
+    starts = (0, 100, 200, 300, 1_000_000, 1_000_100)
+    chunks = [_chunk(start * _SECOND_NS, (start + 100) * _SECOND_NS) for start in starts]
 
-    times = spread_times(chunks, 9)
+    times = [time // _SECOND_NS for time in spread_times(chunks, 9)]
 
     # The gap weighs as much as 4 of the 5 usual chunks.
-    assert times[:3] == [0, 10, 20]
-    assert len([time for time in times if 40 < time < 1_000_000]) == 3
-    assert times[-2:] == [1_000_000, 1_000_010]
+    assert times[:3] == [0, 100, 200]
+    assert len([time for time in times if 400 < time < 1_000_000]) == 3
+    assert times[-2:] == [1_000_000, 1_000_100]
+
+
+def test_spread_times_leaves_out_times_outside_the_bounds() -> None:
+    chunks = [_chunk(0, 1020), _chunk(1010, 1020), _chunk(1020, 9_000_000)]
+
+    assert spread_times(chunks, 4, start_ns=1000, end_ns=1040) == [1000, 1010, 1020, 1030]
+
+
+def test_spread_times_with_a_last_chunk_of_one_message() -> None:
+    chunks = [_chunk(0, 599 * _SECOND_NS), _chunk(600 * _SECOND_NS, 600 * _SECOND_NS)]
+
+    assert spread_times(chunks, 4) == [0, 150 * _SECOND_NS, 300 * _SECOND_NS, 450 * _SECOND_NS]
+
+
+def test_spread_times_with_topics_in_chunks_that_start_together() -> None:
+    chunks = [
+        _chunk(start * 100 * _SECOND_NS + topic, (start + 1) * 100 * _SECOND_NS)
+        for start in range(6)
+        for topic in range(20)
+    ]
+
+    times = [round(time / _SECOND_NS) for time in spread_times(chunks, 12)]
+
+    assert times == [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550]
+
+
+def test_spread_times_with_a_chunk_that_ends_before_it_starts() -> None:
+    assert spread_times([_chunk(0, 5), _chunk(10, 3)], 2) == [0, 5]
 
 
 def test_spread_times_of_a_single_instant() -> None:

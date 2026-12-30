@@ -123,7 +123,7 @@ def _sample(
         for channel in summary.channels.values()
         if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.FIX
     }
-    sampler = SensorSampler(recording, {*gps, *cameras})
+    sampler = SensorSampler(recording, {*gps, *cameras}, start_ns=bounds[0], end_ns=bounds[1])
 
     points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
     rendered: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}

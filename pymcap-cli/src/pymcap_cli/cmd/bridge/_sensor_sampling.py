@@ -7,6 +7,7 @@ samples, not the recording's size, bounds the cost.
 from __future__ import annotations
 
 import math
+import sys
 from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ MIN_SAMPLES = 8
 MAX_SAMPLES = 120
 # How far past its time a sample may be; encoders usually place a keyframe every 1 to 3 s.
 _SEARCH_NS = 4_000_000_000
+# From this length on, a gap between chunk starts may count for less than it lasts.
+_MIN_GAP_NS = 60_000_000_000
 _MAX_GAP_FACTOR = 4
 _STATUS_NO_FIX = -1
 
@@ -41,17 +44,23 @@ def sample_count(duration_ns: int) -> int:
     return min(MAX_SAMPLES, max(MIN_SAMPLES, math.floor(duration_ns / SAMPLE_INTERVAL_NS + 0.5)))
 
 
-def spread_times(chunks: Sequence[ChunkIndex], count: int) -> list[int]:
+def spread_times(
+    chunks: Sequence[ChunkIndex], count: int, *, start_ns: int = 0, end_ns: int = sys.maxsize
+) -> list[int]:
     """``count`` ascending times over the chunks, even except for unusually long gaps.
+
+    Times outside ``start_ns`` and ``end_ns`` are known to be wrong.
 
     A message with a wrong time leaves a gap of hours or decades to the others, and so does a
     long pause. Such a gap gets few times, so that they don't miss the rest of the recording.
     """
-    edges = sorted({chunk.message_start_time for chunk in chunks})
-    edges.append(max(chunk.message_end_time for chunk in chunks))
+    edges = sorted({max(start_ns, min(end_ns, chunk.message_start_time)) for chunk in chunks})
+    last_ns = min(end_ns, max(chunk.message_end_time for chunk in chunks))
+    edges.append(max(edges[-1], last_ns))
     lengths = [end - start for start, end in pairwise(edges)]
     usual = sorted(lengths)[(len(lengths) - 1) * 9 // 10]
-    weights = [min(length, _MAX_GAP_FACTOR * usual) for length in lengths]
+    longest = max(_MIN_GAP_NS, _MAX_GAP_FACTOR * usual)
+    weights = [min(length, longest) for length in lengths]
     total = sum(weights)
     if total == 0:
         return [edges[0]]
@@ -121,12 +130,24 @@ class SensorSample:
 
 
 class SensorSampler:
-    """Samples ``topics`` of an open recording; topics that can't be decoded are left out."""
+    """Samples ``topics`` of an open recording; topics that can't be decoded are left out.
 
-    def __init__(self, recording: McapFile, topics: Collection[str]) -> None:
+    ``start_ns`` and ``end_ns`` are the recording's time bounds, if the chunks' can't be trusted.
+    """
+
+    def __init__(
+        self,
+        recording: McapFile,
+        topics: Collection[str],
+        *,
+        start_ns: int = 0,
+        end_ns: int = sys.maxsize,
+    ) -> None:
         summary = recording.summary
         assert summary is not None
         self._recording = recording
+        self._start_ns = start_ns
+        self._end_ns = end_ns
         self._decoders: dict[int, Callable[[bytes | memoryview], SensorMessage]] = {}
         self._topics: dict[int, str] = {}
         for channel in summary.channels.values():
@@ -161,7 +182,9 @@ class SensorSampler:
         Each is the first usable message from its time on; for video that is a keyframe.
         Ends early once ``stop`` is set.
         """
-        times_ns = spread_times(self._chunks, count) if self._chunks else []
+        if not self._chunks:
+            return
+        times_ns = spread_times(self._chunks, count, start_ns=self._start_ns, end_ns=self._end_ns)
         # Topics share a read, and so its decompressed chunk, where they can.
         reads: dict[tuple[int, int], dict[str, deque[int]]] = {}
         for topic in set(self._topics.values()):
