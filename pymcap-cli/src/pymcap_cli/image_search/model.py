@@ -245,10 +245,10 @@ class ImageModel:
                 crops.append(np.asarray(crop, np.float32))
         pixels = (np.stack(crops) / 127.5 - 1).transpose(0, 3, 1, 2)
         output = self._session.run(["pooler_output"], {"pixel_values": pixels})[0]
-        if not np.isfinite(output).all():
+        vectors = np.asarray(output, np.float32)
+        if not np.isfinite(vectors).all():
             raise ArithmeticError(f"the {self.device_name} computed invalid numbers")
-        vectors = normalize(np.asarray(output, np.float32))
-        return vectors.reshape(len(images), self.space.crops, self.space.dimensions)
+        return normalize(vectors).reshape(len(images), self.space.crops, self.space.dimensions)
 
     def _use_gpu(self) -> bool:
         available = ort.get_available_providers()
