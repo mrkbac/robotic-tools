@@ -9,7 +9,9 @@ import importlib.util
 import logging
 import os
 import tempfile
+import time
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -38,6 +40,7 @@ _IMAGE_SIZE = 256
 _MAX_TOKENS = 64
 _DOWNLOAD_CHUNK = 1 << 20
 _DOWNLOAD_TIMEOUT = 60
+_STALE_DOWNLOAD_S = 86_400
 _GPU_PROVIDERS = {"CUDAExecutionProvider": "CUDA", "CoreMLExecutionProvider": "Core ML"}
 _MIN_CHECK_SIMILARITY = 0.98
 
@@ -93,6 +96,11 @@ def fetch_model_file(file: ModelFile, directory: Path) -> Path:
     if path.is_file():
         return path
     directory.mkdir(parents=True, exist_ok=True)
+    # What killed processes left. Another process may be writing the younger ones.
+    for stale_path in directory.glob("*.part"):
+        with suppress(FileNotFoundError):
+            if time.time() - stale_path.stat().st_mtime > _STALE_DOWNLOAD_S:
+                stale_path.unlink()
     digest = hashlib.sha256()
     descriptor, tmp_name = tempfile.mkstemp(dir=directory, suffix=".part")
     tmp_path = Path(tmp_name)
