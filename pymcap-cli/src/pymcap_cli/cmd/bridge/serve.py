@@ -27,6 +27,7 @@ from pymcap_cli.cmd._cli_options import (
     ExcludeTopicOption,
     ImageSearchOption,
     IndexCoresOption,
+    IndexDbOption,
     NoBrowserOption,
     OptionalBackendOption,
     OptionalCodecOption,
@@ -381,6 +382,7 @@ def serve(
     early_bail: EarlyBailOption = False,
     index_cores: IndexCoresOption = None,
     image_search: ImageSearchOption = "auto",
+    db: IndexDbOption = None,
     no_browser: NoBrowserOption = False,
 ) -> int:
     """Host MCAP files or a recording directory for Digitalis and Foxglove clients.
@@ -482,7 +484,7 @@ def serve(
             library,
             _bind_host(resolved_host),
             port + 1 if 0 < port < 65535 else 0,
-            default_db_path(),
+            (db or default_db_path()).expanduser(),
             index_cores=index_cores or default_background_cores(),
             image_search=image_search_device,
         )

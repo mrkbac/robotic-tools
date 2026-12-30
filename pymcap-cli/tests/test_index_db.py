@@ -10,7 +10,7 @@ import pytest
 from pymcap_cli.index import migrations
 from pymcap_cli.index.db import (
     CURRENT_SCHEMA_VERSION,
-    IndexDbNeedsMigrationError,
+    IndexDbVersionError,
     connect,
     default_db_path,
     finish_session,
@@ -172,7 +172,7 @@ def test_read_only_open_rejects_pending_migrations_without_mutating(tmp_path: Pa
     finally:
         probe.close()
 
-    with pytest.raises(IndexDbNeedsMigrationError) as excinfo:
+    with pytest.raises(IndexDbVersionError) as excinfo:
         connect(db_path, read_only=True)
 
     assert excinfo.value.current_version == 1
@@ -213,3 +213,20 @@ def test_failed_migration_rolls_back_schema_change(
         assert version == 0
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("is_read_only", [True, False])
+def test_connect_leaves_a_database_of_a_newer_version_alone(
+    tmp_path: Path, is_read_only: bool
+) -> None:
+    db_path = tmp_path / "index.sqlite"
+    connect(db_path).close()
+    raw = sqlite3.connect(db_path)
+    raw.execute("PRAGMA user_version = 9999")
+    raw.close()
+    before = db_path.read_bytes()
+
+    with pytest.raises(IndexDbVersionError, match=r"schema v9999.*update pymcap-cli"):
+        connect(db_path, read_only=is_read_only)
+
+    assert db_path.read_bytes() == before

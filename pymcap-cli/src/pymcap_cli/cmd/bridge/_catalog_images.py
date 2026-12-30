@@ -8,6 +8,7 @@ import time
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
+from rich.markup import escape
 from small_mcap import McapFile
 
 from pymcap_cli.cmd.bridge._catalog_index import IndexPausedError, check_unchanged
@@ -30,8 +31,12 @@ from pymcap_cli.image_search.search import ImageIndex
 from pymcap_cli.image_search.store import VectorStore
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
+
+    import numpy as np
+    from numpy.typing import NDArray
+    from PIL import Image
 
     from pymcap_cli.image_search.model import Device
     from pymcap_cli.image_search.search import ImageHit
@@ -51,9 +56,44 @@ def open_vector_store(store: Path) -> VectorStore:
         raise OSError(f"{path}: {exc}") from exc
 
 
+class _WorkerModel:
+    """The image model of a worker process. Raises IndexPausedError when it can't be used.
+
+    onnxruntime's own errors have no common base class but Exception.
+    """
+
+    def __init__(self, device: Device, threads: int) -> None:
+        self._threads = threads
+        self._can_use_cpu = device == "auto"
+        self._model = _load_model(device, threads)
+
+    @property
+    def device_name(self) -> str:
+        return self._model.device_name
+
+    def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
+        try:
+            return self._model.embed(images)
+        except Exception as exc:
+            if not self._can_use_cpu or self.device_name == "CPU":
+                raise IndexPausedError(f"{self.device_name}: {exc}") from exc
+            # Such as when another program takes the GPU's memory.
+            console.print(
+                f"[yellow]Catalog image search goes on with the CPU,[/] {self.device_name} "
+                f"failed: {escape(str(exc))}",
+                soft_wrap=True,
+            )
+        self._model = _load_model("cpu", self._threads)
+        return self.embed(images)
+
+
 @lru_cache(maxsize=1)
-def _load_image_model(device: Device, threads: int) -> ImageModel:
+def _load_image_model(device: Device, threads: int) -> _WorkerModel:
     """The model of this worker process."""
+    return _WorkerModel(device, threads)
+
+
+def _load_model(device: Device, threads: int) -> ImageModel:
     if not default_model_dir().is_dir():
         console.print("[dim]Catalog image search downloads its model, about 450 MB, once.[/]")
     try:
@@ -61,7 +101,7 @@ def _load_image_model(device: Device, threads: int) -> ImageModel:
         # Searching needs these. The first search shouldn't have to wait for the download.
         for file in (TEXT_MODEL, TOKENIZER):
             fetch_model_file(file, default_model_dir())
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         raise IndexPausedError(str(exc)) from exc
     return model
 
@@ -141,14 +181,20 @@ class ImageSearcher:
         self._index: ImageIndex | None = None
 
     def search(self, text: str, limit: int, fingerprints: Collection[str]) -> list[ImageHit]:
-        """The best moments in these recordings. Raises OSError if the model can't be loaded."""
+        """The best moments in these recordings. Raises OSError if the model can't be used."""
+        if not fingerprints:
+            return []  # without waiting for the model's download
         with self._lock:
-            if self._model is None:
-                self._model = TextModel()
             if self._index is None:
                 self._index = ImageIndex(self._store)
+            try:
+                if self._model is None:
+                    self._model = TextModel()
+                vector = self._model.embed(text)
+            except Exception as exc:  # onnxruntime's own errors have no other base class
+                raise OSError(f"the model can't be used: {exc}") from exc
         self._index.refresh()
-        return self._index.search_text(self._model.embed(text), limit, fingerprints=fingerprints)
+        return self._index.search_text(vector, limit, fingerprints=fingerprints)
 
     def searchable(self) -> set[str]:
         """The fingerprints of the recordings that are indexed."""

@@ -5,13 +5,14 @@ Sampling mirrors Digitalis's local-folder catalog so served and local clips look
 
 from __future__ import annotations
 
-import shutil
+import os
 import tempfile
 import threading
 import time
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zipfile import BadZipFile, ZipFile
 
 from small_mcap import McapFile
 
@@ -79,7 +80,7 @@ def camera_topics(recording: McapFile) -> list[str]:
 
 def _sample(
     recording: McapFile,
-    out_dir: Path,
+    frames: ZipFile,
     url_prefix: str,
     bounds: tuple[int, int],
     *,
@@ -116,10 +117,9 @@ def _sample(
             jpeg = image_to_jpeg_thumbnail(image, PREVIEW_WIDTH)
         except Exception:  # noqa: BLE001, S112 - a damaged frame must not cost the others
             continue
-        clip_dir = out_dir / str(cameras.index(sample.topic))
-        clip_dir.mkdir(exist_ok=True)
-        (clip_dir / f"{len(offsets[sample.topic])}.jpg").write_bytes(jpeg)
-        offsets[sample.topic].append(round((sample.log_time_ns - bounds[0]) / 1e9, 3))
+        clip = offsets[sample.topic]
+        frames.writestr(f"{cameras.index(sample.topic)}/{len(clip)}.jpg", jpeg)
+        clip.append(round((sample.log_time_ns - bounds[0]) / 1e9, 3))
 
     fields: dict[str, JsonValue] = {}
     if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
@@ -153,45 +153,59 @@ def is_readable_version(version: int) -> bool:
     return version // 10 == _FORMAT
 
 
-def previews_dir(store: Path, fingerprint: str, version: int) -> Path:
-    """Where the frames of a recording are, which is also their URL below the catalog."""
-    return store / "previews" / fingerprint / str(version)
+def previews_file(store: Path, fingerprint: str, version: int) -> Path:
+    """The frames of a recording as ``<clip>/<index>.jpg``: one file, not hundreds of tiny ones."""
+    return store / "previews" / fingerprint / f"{version}.zip"
+
+
+def read_preview(store: Path, fingerprint: str, version: int, name: str) -> bytes | None:
+    try:
+        with ZipFile(previews_file(store, fingerprint, version)) as frames:
+            return frames.read(name)
+    except (FileNotFoundError, KeyError, BadZipFile):
+        return None
 
 
 def remove_stale_previews(store: Path) -> None:
     """Remove what killed processes left; another server may be writing the younger ones."""
-    for tmp_dir in (store / "previews").glob("*/*.tmp-*"):
-        with suppress(FileNotFoundError):
-            if time.time() - tmp_dir.stat().st_mtime > _STALE_TMP_S:
-                shutil.rmtree(tmp_dir)
+    for tmp_file in (store / "previews").glob("*/*.tmp-*"):
+        with suppress(OSError):
+            if time.time() - tmp_file.stat().st_mtime > _STALE_TMP_S:
+                tmp_file.unlink()
 
 
 def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> dict[str, JsonValue]:
     """Catalog fields from the messages of one MCAP; the frames are written below ``store``."""
-    out_dir = previews_dir(store, fingerprint, version)
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f"{version}.tmp-", dir=out_dir.parent))
+    out_file = previews_file(store, fingerprint, version)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=f"{version}.tmp-", dir=out_file.parent)
+    tmp_file = Path(name)
     try:
         fields: dict[str, JsonValue] = {}
-        with McapFile.open(path) as recording:
+        with (
+            os.fdopen(descriptor, "wb") as stream,
+            ZipFile(stream, "w") as frames,
+            McapFile.open(path) as recording,
+        ):
             bounds = None if recording.summary is None else time_bounds(recording, time.time_ns())
             if bounds is not None:
                 # The offsets of previews count from this start.
                 fields["start"] = ns_to_rfc3339(bounds[0])
                 fields["end"] = ns_to_rfc3339(bounds[1])
-                url_prefix = out_dir.relative_to(store).as_posix()
+                url_prefix = f"previews/{fingerprint}/{version}"
                 has_previews = version % 10 > 0
                 fields.update(
-                    _sample(recording, tmp_dir, url_prefix, bounds, has_previews=has_previews)
+                    _sample(recording, frames, url_prefix, bounds, has_previews=has_previews)
                 )
-        for old in out_dir.parent.iterdir():
-            if ".tmp-" not in old.name:
-                shutil.rmtree(old, ignore_errors=True)
+        for old in out_file.parent.glob("*.zip"):
+            if old != out_file:
+                with suppress(OSError):
+                    old.unlink()
         try:
-            tmp_dir.replace(out_dir)
-        except OSError:
-            if not out_dir.is_dir():  # else another server made it at the same moment
+            tmp_file.replace(out_file)
+        except PermissionError:
+            if not out_file.is_file():  # else it is being read, which Windows doesn't allow
                 raise
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_file.unlink(missing_ok=True)
     return fields

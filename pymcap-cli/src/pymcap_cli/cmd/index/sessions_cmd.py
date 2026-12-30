@@ -19,13 +19,13 @@ from pymcap_cli.cmd.index._helpers import (
     _format_ts_ns,
     _parse_time_or_exit,
     _path_prefix_where,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     _stdout_line,
     console,
 )
 from pymcap_cli.display.display_utils import _format_parts_with_colors
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 
 
 def sessions_cmd(
@@ -85,8 +85,8 @@ def sessions_cmd(
     try:
         with open_db(db_path, read_only=True) as conn:
             rows_sql = conn.execute(sql, params).fetchall()
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     rows: list[dict[str, object]] = [

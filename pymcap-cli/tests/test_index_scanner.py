@@ -704,6 +704,19 @@ def test_scan_while_another_process_writes_waits_for_it(tmp_path: Path) -> None:
 
     with ThreadPoolExecutor(3) as executor:
         assert list(executor.map(scan_root, [1, 1, 1])) == [0, 0, 0]
+    with open_db(db_path) as conn:
+        counts = conn.execute("SELECT file_count FROM content_current_file_count").fetchall()
+    assert sum(count for (count,) in counts) == 300
+
+
+def test_scan_accepts_an_inode_that_sqlite_cannot_store(tmp_path: Path) -> None:
+    [recording] = _make_mcap_tree(tmp_path, count=1)
+    inp = index_scanner._ScanInput(recording, size_bytes=1, mtime_ns=1, inode=2**64 - 1)
+    with open_db(tmp_path / "index.sqlite") as conn:
+        session_id = index_scanner.start_session(conn, tmp_path, "test")
+        index_scanner._record_observation(conn, inp, "0a", None, session_id)
+
+        assert conn.execute("SELECT inode FROM current_file").fetchone() == (None,)
 
 
 def test_scan_as_rescan_leaves_a_session_only_for_changes(tmp_path: Path) -> None:

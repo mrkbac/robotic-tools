@@ -77,12 +77,15 @@ User-facing notes for releases.
   It gives way to other programs and uses at most half of the cores, or `--index-cores`.
   New recordings are picked up within about a minute, a moved or copied one keeps its previews,
   and topics and times are there long before all previews are made. While 5,000 recordings are
-  being indexed, the catalog loads in under a second instead of 10.
+  being indexed, the catalog loads in under a second instead of 10. `--db` chooses where the
+  database and the preview images are.
 - `bridge serve` and `pymcap-cli index` now share one database, so the first start indexes
   every recording again, and `index` commands may ask for `pymcap-cli index migrate`. The
-  `bridge` extra includes `xxhash`.
+  `bridge` extra includes `xxhash`. A database from a newer pymcap-cli is refused instead of
+  being changed.
 - `index scan` now records a file with a damaged summary as an error and continues, where some
   damage stopped the whole scan, and waits for another process that writes to the database.
+  It also finds files that end in `.MCAP`.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
   also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
 - A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.

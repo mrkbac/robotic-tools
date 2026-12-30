@@ -160,6 +160,8 @@ def find_abandoned(conn: sqlite3.Connection, kind: str, gone_before_ns: int) -> 
                  SELECT 1 FROM file_observation later
                   WHERE later.file_path_id = seen.file_path_id AND later.id > seen.id
                     AND later.file_fingerprint <> seen.file_fingerprint
+                    -- An existing file that couldn't be read has no fingerprint, either.
+                    AND (later.is_deleted OR later.file_fingerprint <> '')
                     AND later.observed_at_ns < ?))""",
         (kind, gone_before_ns),
     )

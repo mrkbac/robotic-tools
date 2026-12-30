@@ -191,6 +191,7 @@ class _ScanResult:
     error_message: str | None = None
 
 
+_SQLITE_MAX_INT = 2**63 - 1
 _DEFAULT_WALKER_WORKERS = 8
 _WALKER_PROBE_DIRECTORIES = 2
 _SLOW_DIRECTORY_SCAN_NS = 250_000
@@ -541,9 +542,6 @@ def unpack_distribution_blob(blob: bytes | None) -> list[int] | None:
     return list(struct.unpack(f"<{bucket_count}I", body))
 
 
-_SQLITE_MAX_INT = 2**63 - 1
-
-
 @overload
 def _limit_time(timestamp_ns: int) -> int: ...
 @overload
@@ -750,15 +748,24 @@ def _process_file(
         )
 
 
+def _current_content_id(conn: sqlite3.Connection, file_path_id: int) -> int | None:
+    """The content of a path now, which another process may have changed since the scan began."""
+    row = conn.execute(
+        "SELECT content_id FROM file_observation WHERE file_path_id = ? ORDER BY id DESC LIMIT 1",
+        (file_path_id,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def _record_observation(
     conn: sqlite3.Connection,
     inp: _ScanInput,
     file_fp: str,
     content_id: int | None,
-    previous_content_id: int | None,
     session_id: int,
 ) -> None:
     file_path_id = intern_file_path(conn, str(inp.path))
+    previous_content_id = _current_content_id(conn, file_path_id)
     conn.execute(
         """INSERT INTO file_observation
            (file_path_id, size_bytes, mtime_ns, inode, file_fingerprint,
@@ -768,7 +775,7 @@ def _record_observation(
             file_path_id,
             inp.size_bytes,
             inp.mtime_ns,
-            inp.inode,
+            inp.inode if inp.inode <= _SQLITE_MAX_INT else None,  # such as from mergerfs
             file_fp,
             content_id,
             session_id,
@@ -849,10 +856,10 @@ def _record_error(
 def _record_deletion(
     conn: sqlite3.Connection,
     abs_path: str,
-    previous_content_id: int | None,
     session_id: int,
 ) -> None:
     file_path_id = intern_file_path(conn, abs_path)
+    previous_content_id = _current_content_id(conn, file_path_id)
     conn.execute(
         """INSERT INTO file_observation
            (file_path_id, size_bytes, mtime_ns, inode, file_fingerprint,
@@ -1216,8 +1223,6 @@ def scan(
 
     def _record_scan_error(inp: _ScanInput, kind: str, message: str, file_fp: str = "") -> None:
         active_session_id = _ensure_session()
-        previous = current_files.get(str(inp.path))
-        previous_content_id = None if previous is None else previous[2]
         conn.execute("BEGIN IMMEDIATE")
         try:
             _record_error(conn, inp, kind, message, active_session_id)
@@ -1226,7 +1231,6 @@ def scan(
                 inp,
                 file_fp,
                 None,
-                previous_content_id,
                 active_session_id,
             )
             conn.execute("COMMIT")
@@ -1237,8 +1241,6 @@ def scan(
     def _record_scan_result(result: _ScanResult) -> None:
         """Apply one scan result. Caller wraps a batch in a single BEGIN/COMMIT."""
         active_session_id = _ensure_session()
-        previous = current_files.get(str(result.inp.path))
-        previous_content_id = None if previous is None else previous[2]
         if result.error_kind is not None:
             _record_error(
                 conn,
@@ -1252,7 +1254,6 @@ def scan(
                 result.inp,
                 result.file_fingerprint or "",
                 None,
-                previous_content_id,
                 active_session_id,
             )
             stats.errored += 1
@@ -1264,7 +1265,6 @@ def scan(
                 result.inp,
                 result.file_fingerprint or "",
                 content_id,
-                previous_content_id,
                 active_session_id,
             )
             file_fp_cache[result.file_fingerprint or ""] = result.summary_fingerprint
@@ -1287,7 +1287,6 @@ def scan(
                     result.inp,
                     result.file_fingerprint or "",
                     content_id,
-                    previous_content_id,
                     active_session_id,
                 )
                 stats.fingerprint_reused += 1
@@ -1309,7 +1308,6 @@ def scan(
                     result.inp,
                     result.file_fingerprint or "",
                     content_id,
-                    previous_content_id,
                     active_session_id,
                 )
                 known_summary_fps.add(result.summary_fingerprint)
@@ -1516,7 +1514,6 @@ def scan(
                 _record_deletion(
                     conn,
                     abs_path,
-                    current_files[abs_path][2],
                     active_session_id,
                 )
                 conn.execute("COMMIT")

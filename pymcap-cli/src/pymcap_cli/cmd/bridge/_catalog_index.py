@@ -7,6 +7,7 @@ a request.
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import math
 import multiprocessing
@@ -28,6 +29,7 @@ from concurrent.futures import (
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from multiprocessing import resource_tracker
 from typing import TYPE_CHECKING
 
 import platformdirs
@@ -37,7 +39,7 @@ from pymcap_cli.cmd.bridge._catalog_previews import (
     is_readable_version,
     make_previews,
     ns_to_rfc3339,
-    previews_dir,
+    previews_file,
     previews_version,
     remove_stale_previews,
 )
@@ -70,8 +72,9 @@ if TYPE_CHECKING:
     from pymcap_cli.index.derived import JsonValue
 
 PREVIEWS_KIND = "previews"
-IMAGE_SEARCH_KIND = "image-search"
-_IMAGE_SEARCH_FORMAT = 1  # raise it, also with MODEL_VERSION, to index all pictures again
+# With the model: versions with different models can use one database and don't replace the other's.
+IMAGE_SEARCH_KIND = "image-search/siglip2-b32-256/quarters/1"
+_IMAGE_SEARCH_FORMAT = 1  # raise it to index the pictures of every recording again
 _PAUSE_S = 600
 _CLEANUP_S = 86_400
 # Long enough for a drive that is unplugged for a while.
@@ -129,7 +132,7 @@ def check_unchanged(path: Path, fingerprint: str) -> None:
     with path.open("rb") as stream:
         current = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
     if current != fingerprint:
-        raise RecordingChangedError
+        raise RecordingChangedError("the file changed while it was indexed")
 
 
 def _run_previews(job: _Job, version: int, store: Path) -> _Outcome:
@@ -180,6 +183,7 @@ class _Stage:
         # Ran when a worker process died, such as from too little memory. Each runs alone next
         # time, which shows whose fault it was.
         self._suspects: set[str] = set()
+        self._changed: set[str] = set()
         self._done = 0
         self._paused_until = -math.inf
         self._pause_reason = ""
@@ -187,6 +191,9 @@ class _Stage:
     @property
     def is_busy(self) -> bool:
         return bool(self._jobs or self.running)
+
+    def forget_failures(self) -> None:
+        self._failed.clear()
 
     def plan(
         self, conn: sqlite3.Connection, entries: Mapping[str, tuple[RecordingEntry, Path]]
@@ -259,9 +266,12 @@ class _Stage:
     def record(self, conn: sqlite3.Connection, future: Future[_Outcome]) -> None:
         job = self.running.pop(future)
         error = future.exception()
-        is_gone = isinstance(error, FileNotFoundError) and not job.path.exists()
-        if is_gone or isinstance(error, RecordingChangedError):
-            return  # the next scan finds out what became of it
+        if isinstance(error, FileNotFoundError) and not job.path.exists():
+            return
+        if isinstance(error, RecordingChangedError) and job.fingerprint not in self._changed:
+            # The next scan notices, unless the file still has the same size and time.
+            self._changed.add(job.fingerprint)
+            return
         if isinstance(error, IndexPausedError):
             self._pause(str(error))
             return
@@ -272,8 +282,8 @@ class _Stage:
                 self._jobs.insert(0, job)
                 return
         if isinstance(error, Exception):
-            self._failed.add(job.fingerprint)
             record_derived(conn, job.fingerprint, self._kind, self._version, error)
+            self._failed.add(job.fingerprint)
             console.print(
                 f"[yellow]Catalog {self._label} failed[/] {escape(job.label)}: "
                 f"{escape(str(error))}",
@@ -329,7 +339,7 @@ class RecordingIndexer:
             return {
                 fingerprint
                 for fingerprint, made_version in versions.items()
-                if previews_dir(store, fingerprint, made_version).is_dir()
+                if previews_file(store, fingerprint, made_version).is_file()
             }
 
         def remove_previews(fingerprint: str) -> None:
@@ -342,15 +352,12 @@ class RecordingIndexer:
             open_vector_store(store).delete(fingerprint)
 
         def find_embedded(versions: Mapping[str, int]) -> set[str]:
-            # A newer pymcap-cli that uses the same store made these: replacing them would make it
-            # start over, too.
-            newer = {key for key, made in versions.items() if made > image_search_version()}
             try:
                 from pymcap_cli.cmd.bridge._catalog_images import (  # noqa: PLC0415
                     open_vector_store,
                 )
 
-                return newer | (open_vector_store(store).fingerprints() & versions.keys())
+                return open_vector_store(store).fingerprints() & versions.keys()
             except (ImportError, *_INDEX_ERRORS) as exc:
                 raise IndexPausedError(f"{type(exc).__name__}: {exc}") from exc
 
@@ -388,8 +395,12 @@ class RecordingIndexer:
             with open_db(self._db_path) as conn:
                 database = self._db_path.stat()
                 while True:
-                    if not os.path.samestat(database, self._db_path.stat()):
-                        raise FileNotFoundError(f"{self._db_path} was replaced")
+                    if not self._db_path.exists() or not os.path.samestat(
+                        database, self._db_path.stat()
+                    ):
+                        for stage in self._stages:
+                            stage.forget_failures()  # their errors were in the old database
+                        raise FileNotFoundError(f"{self._db_path} was deleted")
                     pause_s = self._scan(conn, rescan_s or 0)
                     next_scan = math.inf if rescan_s is None else time.monotonic() + pause_s
                     while (
@@ -486,12 +497,13 @@ def _run_indexer(
             initargs=(cores,),
         )
 
+    indexer = RecordingIndexer(
+        library, db_path, version, create_executor, cores=cores, image_search=image_search
+    )
     last_error = ""
     while True:
         try:
-            RecordingIndexer(
-                library, db_path, version, create_executor, cores=cores, image_search=image_search
-            ).run()
+            indexer.run()
         except Exception as exc:  # noqa: BLE001 - the server runs on without anyone to restart this
             if str(exc) != last_error:
                 last_error = str(exc)
@@ -561,19 +573,29 @@ class CatalogIndex:
             target=self._supervise, args=(cores, restart_s), daemon=True
         )
         self._supervisor.start()
+        # Python waits for the process at exit, so it has to end even if close() was interrupted.
+        atexit.register(self.close)
 
     def _supervise(self, cores: int, restart_s: float) -> None:
         """Start the process, and again when it dies, such as from too little memory."""
+        if sys.platform != "win32":
+            # The process inherits this: Ctrl-C in the terminal must not end it while it starts.
+            # Python before 3.13 undoes it when it starts the resource tracker, so that comes first.
+            resource_tracker.ensure_running()
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         while True:
             with self._process_lock:
                 if self._is_closing.is_set():
                     return
-                self._process = multiprocessing.get_context("spawn").Process(
+                process = multiprocessing.get_context("spawn").Process(
                     target=_run_indexer,
                     args=(self._library, self.db_path, self._version, cores, self._image_search),
                 )
-                self._process.start()
-            self._process.join()
+                with suppress(OSError):  # such as too many processes
+                    process.start()
+                    self._process = process
+            if self._process is process:
+                process.join()
             if self._is_closing.is_set():
                 return
             console.print("[yellow]Catalog index stopped unexpectedly;[/] starting it again")

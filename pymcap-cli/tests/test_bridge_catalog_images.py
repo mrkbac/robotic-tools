@@ -6,6 +6,7 @@ import base64
 import http.client
 import io
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
@@ -13,7 +14,6 @@ from urllib.parse import urlencode
 import numpy as np
 import pymcap_cli.cmd.bridge._catalog_images as images_module
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
-import pymcap_cli.image_search.store as store_module
 import pytest
 from PIL import Image
 from pymcap_cli.cmd.bridge._catalog import CatalogServer
@@ -25,8 +25,9 @@ from pymcap_cli.cmd.bridge._catalog_index import (
     RecordingIndexer,
 )
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
-from pymcap_cli.image_search.model import CROPS, DIMENSIONS
+from pymcap_cli.image_search.model import CROPS, DIMENSIONS, MODEL_VERSION
 from pymcap_cli.index.db import open_db
+from pymcap_cli.index.derived import find_abandoned
 from pymcap_cli.index.fingerprint import fingerprint_stream
 from small_mcap import McapFile, McapWriter
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from numpy.typing import NDArray
+    from pymcap_cli.image_search.model import Device
 
 _START_NS = 1_700_000_000_000_000_000
 _SECOND = 1_000_000_000
@@ -213,7 +215,8 @@ def test_catalog_server_search_posted_without_recordings_searches_all(
 
 
 @pytest.mark.parametrize(
-    "body", [b"", b"[]", b"{", b"{}", b'{"q": 1}', b'{"q": "red", "recordings": "scene-2.mcap"}']
+    "body",
+    [b"", b"[]", b"{", b"{}", b'{"q": 1}', b'{"q": "\\ud83d"}', b'{"q": "red", "recordings": 1}'],
 )
 def test_catalog_server_search_rejects_bad_bodies(server: CatalogServer, body: bytes) -> None:
     assert _post(server, body)[0].status == 400
@@ -232,7 +235,7 @@ def test_catalog_server_search_reports_a_missing_model(
     server: CatalogServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fail() -> None:
-        raise OSError("offline")
+        raise RuntimeError("damaged")  # as onnxruntime's errors
 
     monkeypatch.setattr(images_module, "TextModel", fail)
 
@@ -310,21 +313,50 @@ def test_recording_indexer_embeds_after_all_previews_and_only_once(
     assert [kind for kind, _ in steps[4:]] == ["image search"] * 2
 
 
-def test_recording_indexer_keeps_vectors_of_a_newer_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_image_search_kind_names_the_model() -> None:
+    """Results of another model must not count as those of this one."""
+    assert f"image-search/{MODEL_VERSION}" == catalog_index_module.IMAGE_SEARCH_KIND
+
+
+class _LostGpuModel(_ColorModel):
+    device_name = "CUDA"
+
+    def embed(self, _images: Sequence[Image.Image]) -> NDArray[np.float32]:
+        raise RuntimeError("out of memory")
+
+
+@pytest.mark.parametrize(("device", "indexed"), [("auto", 2), ("gpu", 0)])
+def test_recording_indexer_blames_no_recording_for_a_lost_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    device: Device,
+    indexed: int,
 ) -> None:
+    monkeypatch.setattr(
+        images_module,
+        "_load_model",
+        lambda device, _threads: _ColorModel() if device == "cpu" else _LostGpuModel(),
+    )
+    worker_model = images_module._WorkerModel(device, 1)
+    monkeypatch.setattr(images_module, "_load_image_model", lambda _device, _threads: worker_model)
     root = tmp_path / "recordings"
     _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
-    with monkeypatch.context() as newer:
-        newer.setattr(store_module, "MODEL_VERSION", "newer model")
-        newer.setattr(catalog_index_module, "_IMAGE_SEARCH_FORMAT", 2)
-        _index(root, tmp_path)
+    _write(root / "b.mcap", {"/CAM_FRONT": ["blue"]})
 
     _index(root, tmp_path)
 
-    assert open_vector_store(tmp_path).fingerprints() == set()
-    monkeypatch.setattr(store_module, "MODEL_VERSION", "newer model")
-    assert len(open_vector_store(tmp_path).fingerprints()) == 1
+    assert len(open_vector_store(tmp_path).fingerprints()) == indexed
+    assert capsys.readouterr().out.count("out of memory") == 1
+    with open_db(tmp_path / "index.sqlite") as conn:
+        assert conn.execute("SELECT error FROM derived WHERE error IS NOT NULL").fetchall() == []
+
+
+def test_image_searcher_does_not_load_its_model_without_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(images_module, "TextModel", None)
+    assert images_module.ImageSearcher(tmp_path).search("red", 5, set()) == []
 
 
 def test_recording_indexer_pauses_image_search_without_a_model(
@@ -445,3 +477,20 @@ def test_recording_indexer_removes_results_long_after_the_last_copy_is_gone(
     with open_db(tmp_path / "index.sqlite") as conn:
         rows = conn.execute("SELECT DISTINCT file_fingerprint FROM derived").fetchall()
     assert {fingerprint for (fingerprint,) in rows} == kept
+
+
+def test_find_abandoned_spares_a_file_that_could_not_be_read(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
+    _index(root, tmp_path)
+    observe = """INSERT INTO file_observation (file_path_id, size_bytes, mtime_ns, file_fingerprint,
+                                               is_deleted, scan_session_id, observed_at_ns)
+                 SELECT file_path_id, size_bytes, 0, '', ?, scan_session_id, observed_at_ns
+                   FROM file_observation"""
+    kind = catalog_index_module.IMAGE_SEARCH_KIND
+
+    with open_db(tmp_path / "index.sqlite") as conn:
+        conn.execute(observe, (0,))
+        assert find_abandoned(conn, kind, time.time_ns()) == []
+        conn.execute(observe, (1,))
+        assert find_abandoned(conn, kind, time.time_ns()) == [_fingerprint(root / "a.mcap")]

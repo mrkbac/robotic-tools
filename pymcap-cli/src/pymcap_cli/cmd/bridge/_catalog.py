@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from small_mcap import McapError
 
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, catalog_recordings
-from pymcap_cli.cmd.bridge._catalog_previews import ns_to_rfc3339
+from pymcap_cli.cmd.bridge._catalog_previews import ns_to_rfc3339, read_preview
 from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ _MAX_HITS = 500
 _MAX_SEARCH_BYTES = 1 << 25
 _LISTING_AGE_S = 30
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/(previews/[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
+_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32})/(\d{1,4})/(\d/\d{1,4}\.jpg)")
 
 
 def has_catalog_recordings(library: RecordingLibrary) -> bool:
@@ -120,6 +120,10 @@ def _create_search_request(
 ) -> _SearchRequest:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("q must have a text")
+    try:
+        text.encode()
+    except UnicodeEncodeError as exc:
+        raise ValueError("q is not valid text") from exc
     if not isinstance(limit, int) or not 1 <= limit <= _MAX_HITS:
         raise ValueError(f"limit must be 1 to {_MAX_HITS}")
     if recordings is None:
@@ -257,7 +261,11 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             elif path == "/catalog.json":
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
-                self._send_preview(self.index.store / preview.group(1), send_body=send_body)
+                fingerprint, version, name = preview.groups()
+                self._send_preview(
+                    read_preview(self.index.store, fingerprint, int(version), name),
+                    send_body=send_body,
+                )
             elif path == _SEARCH_PATH and self.index.image_searcher is not None:
                 query = parse_qs(url.query)
                 limit = query.get("limit", [str(_DEFAULT_HITS)])[0]
@@ -367,10 +375,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             return
         self._send_jpeg(payload, "private, max-age=3600", send_body=send_body)
 
-    def _send_preview(self, path: Path, *, send_body: bool) -> None:
-        try:
-            payload = path.read_bytes()
-        except FileNotFoundError:
+    def _send_preview(self, payload: bytes | None, *, send_body: bool) -> None:
+        if payload is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         # The URL has the recording's fingerprint and the format, so its content stays the same.

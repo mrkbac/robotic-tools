@@ -87,13 +87,24 @@ def default_model_dir() -> Path:
     return Path(user_cache_dir("pymcap-cli")) / "image-search-models"
 
 
+def _has_content(path: Path, sha256: str) -> bool:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            while chunk := stream.read(_DOWNLOAD_CHUNK):
+                digest.update(chunk)
+    except FileNotFoundError:
+        return False
+    return digest.hexdigest() == sha256
+
+
 def fetch_model_file(file: ModelFile, directory: Path) -> Path:
-    """The local path of ``file``, downloaded and checked first if it is missing.
+    """The local path of ``file``, downloaded first if it is missing or damaged.
 
     Raises OSError if the download fails or its content is not the expected one.
     """
     path = directory / f"{file.sha256[:12]}-{file.name}"
-    if path.is_file():
+    if _has_content(path, file.sha256):
         return path
     directory.mkdir(parents=True, exist_ok=True)
     # What killed processes left. Another process may be writing the younger ones.

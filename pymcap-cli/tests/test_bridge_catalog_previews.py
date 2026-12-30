@@ -17,6 +17,7 @@ from PIL import Image
 from pymcap_cli.cmd.bridge._catalog_previews import (
     make_previews,
     previews_version,
+    read_preview,
     remove_stale_previews,
 )
 from small_mcap import CompressionType, McapWriter, Schema
@@ -115,6 +116,12 @@ def _make(recording: Path, store: Path) -> dict[str, JsonValue]:
     return make_previews(recording, "0a", previews_version(), store)
 
 
+def _frame(store: Path, url: str) -> bytes | None:
+    """The frame at ``previews/<fingerprint>/<version>/<clip>/<index>.jpg``."""
+    _, fingerprint, version, name = url.split("/", 3)
+    return read_preview(store, fingerprint, int(version), name)
+
+
 def test_make_previews_samples_tracks_and_previews(tmp_path: Path) -> None:
     recording = tmp_path / "example.mcap"
     _write_recording(recording, duration_s=60)
@@ -141,9 +148,10 @@ def test_make_previews_samples_tracks_and_previews(tmp_path: Path) -> None:
     clip = fields["thumbnail"].rpartition("/")[0]
     assert previews[0]["url"] == f"{clip}/{{index}}.jpg"
     assert fields["thumbnail"] == f"{clip}/{len(offsets) // 4}.jpg"
-    clip_dir = tmp_path / clip
-    assert len(list(clip_dir.iterdir())) == len(offsets)
-    jpeg = (clip_dir / "0.jpg").read_bytes()
+    assert _frame(tmp_path, f"{clip}/{len(offsets) - 1}.jpg") is not None
+    assert _frame(tmp_path, f"{clip}/{len(offsets)}.jpg") is None
+    jpeg = _frame(tmp_path, f"{clip}/0.jpg")
+    assert jpeg is not None
     assert Image.open(io.BytesIO(jpeg)).size == (240, 120)
 
 
@@ -173,7 +181,8 @@ def test_make_previews_samples_json_encoded_foxglove_topics(tmp_path: Path) -> N
     [preview] = fields["previews"]
     assert preview["topic"] == "/camera/front"
     url = preview["url"].replace("{index}", "0")
-    jpeg = (tmp_path / url).read_bytes()
+    jpeg = _frame(tmp_path, url)
+    assert jpeg is not None
     assert Image.open(io.BytesIO(jpeg)).size == (240, 180)
 
 
@@ -240,7 +249,7 @@ def test_make_previews_links_the_second_camera_when_the_first_is_damaged(tmp_pat
     assert preview["topic"] == "/CAM_FRONT"
     for index in range(len(preview["offsets"])):
         url = preview["url"].replace("{index}", str(index))
-        assert (tmp_path / url).is_file()
+        assert _frame(tmp_path, url) is not None
 
 
 def test_make_previews_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
@@ -341,7 +350,9 @@ def test_make_previews_previews_video_keyframes_and_raw_images(tmp_path: Path) -
     assert len(raw["offsets"]) == 8
     for preview, expected in ((video, (254, 0, 0)), (raw, (0, 0, 254))):
         url = preview["url"].replace("{index}", "7")
-        pixel = Image.open(tmp_path / url).convert("RGB").getpixel((1, 0))
+        jpeg = _frame(tmp_path, url)
+        assert jpeg is not None
+        pixel = Image.open(io.BytesIO(jpeg)).convert("RGB").getpixel((1, 0))
         assert pixel == pytest.approx(expected, abs=6)
 
 
@@ -371,8 +382,9 @@ def test_make_previews_replaces_older_ones_but_not_those_in_the_making(tmp_path:
     recording = tmp_path / "example.mcap"
     _write_images(recording, {"/CAM_FRONT": [(_START_NS, _png(4, 2))]}, [])
     recording_dir = tmp_path / "previews" / "0a"
-    for name in ("3", "12.tmp-new", "12.tmp-stale"):
-        (recording_dir / name).mkdir(parents=True)
+    recording_dir.mkdir(parents=True)
+    for name in ("3.zip", "12.tmp-new", "12.tmp-stale"):
+        (recording_dir / name).touch()
     two_days_ago = time.time() - 2 * 86_400
     os.utime(recording_dir / "12.tmp-stale", (two_days_ago, two_days_ago))
 
@@ -382,7 +394,7 @@ def test_make_previews_replaces_older_ones_but_not_those_in_the_making(tmp_path:
 
     assert {path.name for path in recording_dir.iterdir()} == {
         "12.tmp-new",
-        str(previews_version()),
+        f"{previews_version()}.zip",
     }
 
 
@@ -391,3 +403,10 @@ def test_make_previews_leaves_nothing_behind_when_it_fails(tmp_path: Path) -> No
         _make(tmp_path / "missing.mcap", tmp_path)
 
     assert list((tmp_path / "previews" / "0a").iterdir()) == []
+
+
+def test_read_preview_of_a_damaged_file(tmp_path: Path) -> None:
+    (tmp_path / "previews" / "0a").mkdir(parents=True)
+    (tmp_path / "previews" / "0a" / "12.zip").write_bytes(b"")
+
+    assert read_preview(tmp_path, "0a", 12, "0/0.jpg") is None

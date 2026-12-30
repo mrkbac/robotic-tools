@@ -466,3 +466,22 @@ def test_serve_names_the_extra_for_a_requested_image_search(
 
     assert serve_module.serve([str(tmp_path)], image_search="gpu", no_browser=True) == 1
     assert "pymcap-cli[bridge,image-search]" in capsys.readouterr().err
+
+
+def test_serve_keeps_the_index_where_db_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    db_paths: list[Path] = []
+
+    class RecordedCatalogServer(_CatalogServer):
+        def __init__(self, *args, index_cores: int, image_search: str | None) -> None:
+            super().__init__(*args, index_cores=index_cores, image_search=image_search)
+            db_paths.append(args[3])
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(catalog_module, "CatalogServer", RecordedCatalogServer)
+
+    db_path = tmp_path / "store" / "index.sqlite"
+    assert serve_module.serve([str(tmp_path)], db=db_path, no_browser=True) == 0
+    assert db_paths == [db_path]

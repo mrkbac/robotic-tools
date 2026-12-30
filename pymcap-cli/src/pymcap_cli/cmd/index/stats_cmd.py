@@ -29,7 +29,7 @@ from pymcap_cli.cmd._cli_options import (
 from pymcap_cli.cmd._message_path_options import create_message_path_variables
 from pymcap_cli.cmd.index._helpers import (
     _path_prefix_predicate,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     _stdout_line,
     console,
@@ -41,7 +41,7 @@ from pymcap_cli.core.named_message_path import (
 from pymcap_cli.display.cat_helpers import SchemaCache
 from pymcap_cli.display.display_utils import _format_parts_with_colors
 from pymcap_cli.display.message_render import BytesMode, message_to_dict
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 
 JsonValue: TypeAlias = (
     str | int | float | bool | Sequence["JsonValue"] | Mapping[str, "JsonValue"] | None
@@ -223,8 +223,8 @@ def stats_cmd(
 
     try:
         paths = _matching_paths(db_path, tuple(parsed_queries), folder, limit)
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     validated_queries: set[tuple[str, str, bytes, str]] = set()
