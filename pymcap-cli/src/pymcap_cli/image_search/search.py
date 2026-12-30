@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pymcap_cli.image_search.embed import vectors_to_bits
-from pymcap_cli.image_search.model import CROPS, load_centers, normalize
-from pymcap_cli.image_search.store import BIT_WORDS, RecordingBits
+from pymcap_cli.image_search.model import load_centers, normalize
+from pymcap_cli.image_search.store import RecordingBits
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -68,8 +68,7 @@ class _Snapshot:
 
 def _create_block(recordings: list[RecordingBits]) -> _Block:
     # Views into one array, so that no recording's bits are held twice.
-    empty = np.empty((0, CROPS, BIT_WORDS), np.uint64)
-    bits = np.concatenate([empty, *(recording.bits for recording in recordings)])
+    bits = np.concatenate([recording.bits for recording in recordings])
     ends = np.cumsum([0, *(len(recording.bits) for recording in recordings)])
     views = [
         RecordingBits(recording.id, recording.fingerprint, bits[start:end], recording.log_times_ns)
@@ -105,12 +104,13 @@ def _create_snapshot(blocks: list[_Block]) -> _Snapshot:
 def _count_different_bits(
     bits: NDArray[np.uint64], wanted: NDArray[np.uint64]
 ) -> NDArray[np.int32]:
-    """Per frame, for the whole picture plus its best quarter."""
+    """Per frame, for the whole picture plus its best part."""
     different = np.empty(len(bits), np.int32)
     for start in range(0, len(bits), _SCAN_FRAMES):
         part = np.bitwise_count(bits[start : start + _SCAN_FRAMES] ^ wanted)
         per_crop = part.sum(axis=-1, dtype=np.int32)
-        different[start : start + _SCAN_FRAMES] = per_crop[:, 0] + per_crop[:, 1:].min(axis=1)
+        best_part = per_crop[:, 1:].min(axis=1) if per_crop.shape[1] > 1 else per_crop[:, 0]
+        different[start : start + _SCAN_FRAMES] = per_crop[:, 0] + best_part
     return different
 
 
@@ -145,7 +145,7 @@ class ImageIndex:
 
     def __init__(self, store: VectorStore) -> None:
         self._store = store
-        self._centers = load_centers()
+        self._centers = load_centers(store.space)
         self._refresh_lock = threading.Lock()
         self._threads = ThreadPoolExecutor(min(os.cpu_count() or 1, _MAX_THREADS))
         self._snapshot = _create_snapshot([])
@@ -230,7 +230,8 @@ class ImageIndex:
             return []
         precise = normalize(np.stack([frame.vectors for _, frame in found]).astype(np.float32))
         per_crop = precise @ vector
-        scores = (per_crop[:, 0] + per_crop[:, 1:].max(axis=1)) / 2
+        best_part = per_crop[:, 1:].max(axis=1) if per_crop.shape[1] > 1 else per_crop[:, 0]
+        scores = (per_crop[:, 0] + best_part) / 2
 
         hits: list[ImageHit] = []
         for row in np.argsort(-scores, kind="stable"):
