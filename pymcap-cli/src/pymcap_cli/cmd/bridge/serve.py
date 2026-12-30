@@ -370,7 +370,7 @@ def serve(
     for Foxglove instead. Each Foxglove connection gets an independent playback timeline
     and accepts repeated ``file=`` query parameters at ``/ws``. Presets, filters and
     playback options only apply there, so with one of them that page opens. It also opens
-    with a ``--host`` that is not this machine's own localhost.
+    for a ``--host`` address other than localhost.
 
     Examples
     --------
@@ -431,7 +431,7 @@ def serve(
         )
         from pymcap_cli.cmd.bridge._catalog import (  # noqa: PLC0415
             CatalogServer,
-            catalog_recordings,
+            has_catalog_recordings,
         )
         from pymcap_cli.cmd.bridge._library import (  # noqa: PLC0415
             RecordingLibrary,
@@ -496,7 +496,7 @@ def serve(
                     or speed != 1.0
                     or not should_loop
                     or hosts[0] not in {"localhost", "127.0.0.1", "[::1]"}
-                    or next(catalog_recordings(library), None) is None
+                    or not has_catalog_recordings(library)
                 )
                 _launch_url(urls[0] if needs_foxglove else digitalis_url)
             stop_requested = asyncio.Event()

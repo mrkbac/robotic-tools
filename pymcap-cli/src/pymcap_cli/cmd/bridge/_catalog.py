@@ -41,6 +41,13 @@ def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEnt
             yield entry, path
 
 
+def has_catalog_recordings(library: RecordingLibrary) -> bool:
+    try:
+        return any(True for _ in catalog_recordings(library))
+    except ValueError:  # two files for the same split of a bag
+        return False
+
+
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
     """Build a v1 catalog of every single-file recording in ``library``.
 

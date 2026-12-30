@@ -1170,7 +1170,7 @@ a proxy can add. For example, `tailscale serve --bg 8767` makes it available to 
 `--port` itself serves a minimal recording launcher for Foxglove, which streams the
 recordings. Only this converts, filters, and paces messages, so with `--preset`, a filter
 such as `--topic`, `--speed`, or `--no-loop`, it opens instead of Digitalis. The same goes
-for a `--host` other than localhost, and for a folder with only split ROS 2 bags, which
+for a `--host` address other than localhost, and for a folder with only split ROS 2 bags, which
 the catalog can't list yet. Passing explicit
 files shows only those files; passing a directory discovers recordings beneath it.
 Opening one file or a multi-file selection launches Foxglove Desktop through
