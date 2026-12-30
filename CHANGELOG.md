@@ -75,7 +75,7 @@ User-facing notes for releases.
   `--no-loop`, a `--host` address other than localhost, or only split ROS 2 bags.
 - `bridge serve` now indexes the recordings for the Digitalis catalog in a process of its own.
   It gives way to other programs and uses at most half of the cores, or `--index-cores`.
-  New recordings are picked up about every 30 seconds, a moved or copied one keeps its previews,
+  New recordings are picked up within about a minute, a moved or copied one keeps its previews,
   and topics and times are there long before all previews are made. While 5,000 recordings are
   being indexed, the catalog loads in under a second instead of 10.
 - `bridge serve` and `pymcap-cli index` now share one database, so the first start indexes

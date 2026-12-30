@@ -38,7 +38,7 @@ from concurrent.futures import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, overload
 
 import xxhash
 from small_mcap import (
@@ -239,7 +239,7 @@ def _iter_mcap_files(
             return
         with scan_it:
             for entry in scan_it:
-                if not entry.name.endswith(".mcap"):
+                if not entry.name.lower().endswith(".mcap"):
                     continue
                 try:
                     st = entry.stat()
@@ -322,7 +322,7 @@ def _scan_directory(
                     if entry.is_dir(follow_symlinks=False):
                         new_dirs.append(entry.path)
                         continue
-                    if not entry.name.endswith(".mcap"):
+                    if not entry.name.lower().endswith(".mcap"):
                         continue
                     st = entry.stat()
                 except OSError:
@@ -354,7 +354,7 @@ def _iter_mcap_files_serial(
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
                         continue
-                    if not entry.name.endswith(".mcap"):
+                    if not entry.name.lower().endswith(".mcap"):
                         continue
                     st = entry.stat()
                 except OSError:
@@ -541,6 +541,31 @@ def unpack_distribution_blob(blob: bytes | None) -> list[int] | None:
     return list(struct.unpack(f"<{bucket_count}I", body))
 
 
+_SQLITE_MAX_INT = 2**63 - 1
+
+
+@overload
+def _limit_time(timestamp_ns: int) -> int: ...
+@overload
+def _limit_time(timestamp_ns: int | None) -> int | None: ...
+def _limit_time(timestamp_ns: int | None) -> int | None:
+    """SQLite has no room for times after 2262, such as -1 written as unsigned."""
+    return None if timestamp_ns is None else min(timestamp_ns, _SQLITE_MAX_INT)
+
+
+def _check_range(content: _ContentRow) -> None:
+    """Reject numbers that SQLite can't store and only a damaged summary has."""
+    numbers = [
+        content.message_count,
+        content.compressed_size_bytes,
+        content.uncompressed_size_bytes,
+        *(channel.message_count for channel in content.channels),
+        *(channel.uncompressed_size_bytes for channel in content.channels),
+    ]
+    if any(number is not None and number > _SQLITE_MAX_INT for number in numbers):
+        raise McapError("MCAP summary has a count or size that is out of range")
+
+
 def _build_content_row(
     summary_fp: str,
     info: RebuildInfo,
@@ -566,8 +591,8 @@ def _build_content_row(
             metadata=json.dumps(ch.metadata) if ch.metadata else None,
             message_count=channel_message_counts.get(ch.id),
             uncompressed_size_bytes=channel_sizes.get(ch.id),
-            message_start_time=metrics.message_start_time.get(ch.id),
-            message_end_time=metrics.message_end_time.get(ch.id),
+            message_start_time=_limit_time(metrics.message_start_time.get(ch.id)),
+            message_end_time=_limit_time(metrics.message_end_time.get(ch.id)),
             distribution_blob=(
                 _pack_distribution_counts(distribution)
                 if (distribution := metrics.per_channel_distributions.get(ch.id)) is not None
@@ -632,10 +657,10 @@ def _build_content_row(
         attachment_count=(stats.attachment_count if stats is not None else 0),
         metadata_count=(stats.metadata_count if stats is not None else 0),
         chunk_count=(stats.chunk_count if stats is not None else len(summary.chunk_indexes)),
-        message_start_time=(stats.message_start_time if stats is not None else 0),
-        message_end_time=(stats.message_end_time if stats is not None else 0),
-        sane_message_start_time=min(sane_starts) if sane_starts else None,
-        sane_message_end_time=max(sane_ends) if sane_ends else None,
+        message_start_time=_limit_time(stats.message_start_time if stats is not None else 0),
+        message_end_time=_limit_time(stats.message_end_time if stats is not None else 0),
+        sane_message_start_time=_limit_time(min(sane_starts, default=None)),
+        sane_message_end_time=_limit_time(max(sane_ends, default=None)),
         compression=compression,
         compressed_size_bytes=compressed_size_bytes,
         uncompressed_size_bytes=uncompressed_size_bytes,
@@ -688,6 +713,7 @@ def _process_file(
             )
 
         content = _build_content_row(summary_fp, info, inp.size_bytes, scan_kind, schema_hash_by_id)
+        _check_range(content)
         return _ScanResult(
             inp=inp,
             file_fingerprint=file_fp,
@@ -1442,6 +1468,7 @@ def scan(
                 if (
                     not force_rebuild
                     and not retry_errors
+                    and previous is not None  # else it was gone and needs a new observation
                     and _error_skip(conn, inp, rebuild_missing=rebuild_missing)
                 ):
                     stats.error_skipped += 1

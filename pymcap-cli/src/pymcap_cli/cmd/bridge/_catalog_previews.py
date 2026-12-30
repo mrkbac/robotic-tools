@@ -186,8 +186,12 @@ def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> di
                 )
         for old in out_dir.parent.iterdir():
             if ".tmp-" not in old.name:
-                shutil.rmtree(old)
-        tmp_dir.replace(out_dir)
+                shutil.rmtree(old, ignore_errors=True)
+        try:
+            tmp_dir.replace(out_dir)
+        except OSError:
+            if not out_dir.is_dir():  # else another server made it at the same moment
+                raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return fields

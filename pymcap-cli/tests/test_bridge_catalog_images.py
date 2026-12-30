@@ -17,9 +17,15 @@ import pytest
 from PIL import Image
 from pymcap_cli.cmd.bridge._catalog import CatalogServer
 from pymcap_cli.cmd.bridge._catalog_images import open_vector_store
-from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, IndexPausedError, RecordingIndexer
+from pymcap_cli.cmd.bridge._catalog_index import (
+    CatalogIndex,
+    IndexPausedError,
+    RecordingChangedError,
+    RecordingIndexer,
+)
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from pymcap_cli.image_search.model import CROPS, DIMENSIONS
+from pymcap_cli.index.fingerprint import fingerprint_stream
 from small_mcap import McapFile, McapWriter
 
 if TYPE_CHECKING:
@@ -85,6 +91,11 @@ def _write(path: Path, frames: dict[str, list[str]], *, step_ns: int = 20 * _SEC
                     publish_time=time_ns,
                 )
         writer.finish()
+
+
+def _fingerprint(path: Path) -> str:
+    with path.open("rb") as stream:
+        return fingerprint_stream(stream, path.stat().st_size)
 
 
 @pytest.fixture(autouse=True)
@@ -320,7 +331,7 @@ def test_embed_recording_ignores_the_gap_to_a_wrong_time(tmp_path: Path) -> None
     years = 5 * 365 * 86_400 * _SECOND
     _write(recording, {"/CAM_FRONT": ["red", "blue"]}, step_ns=-years)
 
-    fields = images_module.embed_recording(recording, "0", tmp_path, "cpu", 1)
+    fields = images_module.embed_recording(recording, _fingerprint(recording), tmp_path, "cpu", 1)
 
     assert fields["frames"] == 2
 
@@ -329,6 +340,16 @@ def test_embed_recording_takes_a_frame_every_two_seconds(tmp_path: Path) -> None
     recording = tmp_path / "scene-1.mcap"
     _write(recording, {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}, step_ns=_SECOND)
 
-    fields = images_module.embed_recording(recording, "0", tmp_path, "cpu", 1)
+    fields = images_module.embed_recording(recording, _fingerprint(recording), tmp_path, "cpu", 1)
 
     assert fields == {"frames": 6, "device": "CPU"}
+
+
+def test_embed_recording_stores_nothing_for_a_replaced_file(tmp_path: Path) -> None:
+    recording = tmp_path / "current.mcap"
+    _write(recording, {"/CAM_FRONT": ["red"]})
+
+    with pytest.raises(RecordingChangedError):
+        images_module.embed_recording(recording, "fingerprint of the old file", tmp_path, "cpu", 1)
+
+    assert open_vector_store(tmp_path).fingerprints() == set()

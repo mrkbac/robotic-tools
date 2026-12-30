@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from small_mcap import McapFile
 
-from pymcap_cli.cmd.bridge._catalog_index import IndexPausedError
+from pymcap_cli.cmd.bridge._catalog_index import IndexPausedError, check_unchanged
 from pymcap_cli.cmd.bridge._catalog_previews import camera_topics, time_bounds
 from pymcap_cli.cmd.bridge._sensor_sampling import SensorSampler
 from pymcap_cli.cmd.bridge._shared import console
@@ -107,6 +107,7 @@ def embed_recording(
     model = _load_image_model(device, threads)
     with McapFile.open(path) as recording:
         vectors = embed_frames(_read_frames(recording), model)
+    check_unchanged(path, fingerprint)
     try:
         open_vector_store(store).put(fingerprint, vectors)
     except (OSError, sqlite3.Error) as exc:  # such as a full disk
