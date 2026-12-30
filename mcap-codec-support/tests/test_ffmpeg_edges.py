@@ -1219,12 +1219,15 @@ def test_ffmpeg_encoder_low_latency_reports_a_dead_process() -> None:
     assert encoder.encode(b"frame") is None
 
 
+@needs_ffmpeg
 def test_decode_video_keyframe_does_not_wait_for_reordered_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    ffmpeg_path = ffmpeg.find_ffmpeg()
+    assert ffmpeg_path is not None
     keyframe = subprocess.run(
         [
-            *("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x96"),
+            *(ffmpeg_path, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x96"),
             *("-frames:v", "1", "-c:v", "libx264", "-bf", "3", "-f", "h264", "-"),
         ],
         check=True,
