@@ -1125,10 +1125,10 @@ pymcap-cli bridge play first.mcap second.mcap --target localhost --speed 2
 # The bridge target can come from the environment
 PYMCAP_BRIDGE=localhost pymcap-cli bridge play recording.mcap -t '/camera/.*'
 
-# Host an MCAP through the minimal Foxglove launcher
+# Host an MCAP and open it in Digitalis
 pymcap-cli bridge serve recording.mcap
 
-# Browse a directory and open one or more recordings in Foxglove
+# Browse a directory of recordings in Digitalis
 pymcap-cli bridge serve /data/recordings --port 9090
 
 # Compress images and point clouds just in time while serving (no temporary MCAP)
@@ -1159,7 +1159,19 @@ measurements.
 and releases per-channel codec state after the last subscriber leaves. For
 `bridge play`, `--only-subscribed` uses the target's `connectionGraph` capability to
 follow consumers dynamically and pauses playback while no selected topic has one.
-`bridge serve` always serves the same minimal recording launcher. Passing explicit
+`bridge serve` opens the recordings as a catalog in
+[Digitalis](https://digitalis.marko.im/), which reads the files directly from your machine.
+Use Chrome, Edge, or Firefox; Safari blocks a website from reading `http://localhost`.
+The catalog is on the next port after `--port` (8767 by default), and opening that
+address in a browser leads to it in Digitalis. From another device this needs HTTPS, which
+a proxy can add. For example, `tailscale serve --bg 8767` makes it available to your other devices at
+`https://<machine>.<tailnet>.ts.net/`.
+
+`--port` itself serves a minimal recording launcher for Foxglove, which streams the
+recordings. Only this converts, filters, and paces messages, so with `--preset`, a filter
+such as `--topic`, `--speed`, or `--no-loop`, it opens instead of Digitalis. The same goes
+for a `--host` address other than localhost, and for a folder with only split ROS 2 bags, which
+the catalog can't list yet. Passing explicit
 files shows only those files; passing a directory discovers recordings beneath it.
 Opening one file or a multi-file selection launches Foxglove Desktop through
 `foxglove://open`. Pass `--no-browser` for headless operation. Playback loops by

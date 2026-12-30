@@ -8,7 +8,7 @@ import json
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pytest
@@ -268,7 +268,6 @@ def test_catalog_server_answers_range_preflight(server: CatalogServer) -> None:
         "/files/../outside.mcap",
         "/files/%2E%2E/outside.mcap",
         "/files/missing.mcap",
-        "/",
         "/previews/../summary.json",
         "/previews/0123456789abcdef0123456789abcdef/0/000.jpg",
         f"/previews/0123456789abcdef0123456789abcdef/0/{'1' * 300}.jpg",
@@ -282,6 +281,43 @@ def test_catalog_server_does_not_serve_unknown_paths(
     response, _ = _request(server, path)
 
     assert response.status == 404
+
+
+@pytest.mark.parametrize(
+    ("headers", "catalog"),
+    [
+        ({"Host": "localhost:8767"}, "http://localhost:8767/catalog.json"),
+        (
+            {
+                "Host": "127.0.0.1:8767",
+                "X-Forwarded-Host": "example.ts.net",
+                "X-Forwarded-Proto": "https",
+            },
+            "https://example.ts.net/catalog.json",
+        ),
+    ],
+)
+def test_catalog_server_root_opens_digitalis_with_the_visited_address(
+    server: CatalogServer, headers: dict[str, str], catalog: str
+) -> None:
+    response, _ = _request(server, "/", headers=headers)
+
+    assert response.status == 302
+    url = urlsplit(response.getheader("Location"))
+    assert f"{url.scheme}://{url.netloc}{url.path}" == "https://digitalis.marko.im/"
+    assert parse_qs(url.query) == {"catalog": [catalog]}
+
+
+def test_create_catalog_skips_a_link_to_a_file_with_another_suffix(tmp_path: Path) -> None:
+    _write_mcap(tmp_path / "example.mcap", "/LIDAR_TOP", [1_700_000_000_000_000_000])
+    (tmp_path / "blob").write_bytes(b"")
+    (tmp_path / "link.mcap").symlink_to(tmp_path / "blob")
+    index = CatalogIndex(tmp_path / "cache")
+
+    catalog = create_catalog(RecordingLibrary(tmp_path), index)
+
+    index.close()
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
 
 
 def test_create_catalog_skips_a_recording_deleted_while_serving(tmp_path: Path) -> None:

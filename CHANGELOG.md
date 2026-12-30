@@ -66,6 +66,13 @@ User-facing notes for releases.
   error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
+- `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
+  instead of the launcher page for Foxglove, which stays available at the printed address.
+  The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
+  `--no-loop`, a `--host` address other than localhost, or only split ROS 2 bags.
+- Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
+  also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
+- A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.
 - The Digitalis catalog of `bridge serve` now has previews and GPS tracks for ROS 1 and
   protobuf recordings, and previews of video (`CompressedVideo`) and raw images. Before, only
   JPEG or PNG images in ROS 2 and JSON recordings had them. Previews are also spread
