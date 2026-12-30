@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import threading
@@ -137,6 +138,15 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
             },
         ],
     }
+
+
+def test_catalog_server_compresses_the_catalog_on_request(server: CatalogServer) -> None:
+    _, plain = _request(server, "/catalog.json")
+    response, body = _request(server, "/catalog.json", headers={"Accept-Encoding": "gzip, br"})
+
+    assert response.getheader("Content-Encoding") == "gzip"
+    assert response.getheader("Vary") == "Accept-Encoding"
+    assert gzip.decompress(body) == plain
 
 
 def test_catalog_server_lists_recordings_while_indexing(

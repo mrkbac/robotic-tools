@@ -141,14 +141,17 @@ def test_catalog_index_samples_tracks_and_previews(tmp_path: Path) -> None:
 
     previews = fields["previews"]
     assert [preview["topic"] for preview in previews] == ["/camera/front", "/camera/rear"]
-    frames = previews[0]["frames"]
-    assert 20 <= len(frames) <= 30
-    offsets = [frame["offset"] for frame in frames]
+    offsets = previews[0]["offsets"]
+    assert 20 <= len(offsets) <= 30
     assert offsets == sorted(offsets)
     assert 0 <= offsets[0] < 3
     assert offsets[-1] <= 59.5
-    assert fields["thumbnail"] == frames[len(frames) // 4]["url"]
-    jpeg = (tmp_path / "cache" / frames[0]["url"].removeprefix("previews/")).read_bytes()
+    clip = fields["thumbnail"].rpartition("/")[0]
+    assert previews[0]["url"] == f"{clip}/{{index}}.jpg"
+    assert fields["thumbnail"] == f"{clip}/{len(offsets) // 4}.jpg"
+    clip_dir = tmp_path / "cache" / clip.removeprefix("previews/")
+    assert len(list(clip_dir.iterdir())) == len(offsets)
+    jpeg = (clip_dir / "0.jpg").read_bytes()
     assert Image.open(io.BytesIO(jpeg)).size == (240, 120)
 
 
@@ -217,7 +220,8 @@ def test_catalog_index_samples_json_encoded_foxglove_topics(tmp_path: Path) -> N
     assert len(track["points"]) >= 8
     [preview] = fields["previews"]
     assert preview["topic"] == "/camera/front"
-    jpeg = (tmp_path / "cache" / preview["frames"][0]["url"].removeprefix("previews/")).read_bytes()
+    url = preview["url"].replace("{index}", "0").removeprefix("previews/")
+    jpeg = (tmp_path / "cache" / url).read_bytes()
     assert Image.open(io.BytesIO(jpeg)).size == (240, 180)
 
 
@@ -281,7 +285,7 @@ def test_catalog_index_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
     [preview] = _index(recording, tmp_path / "cache")["previews"]
 
     # Ten samples over 19 s; those at 0 and 4 s are the damaged ones.
-    assert [frame["offset"] for frame in preview["frames"]] == [2, 6, 8, 10, 12, 14, 16, 18]
+    assert preview["offsets"] == [2, 6, 8, 10, 12, 14, 16, 18]
 
 
 def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
@@ -291,7 +295,7 @@ def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path:
 
     [preview] = _index(recording, tmp_path / "cache")["previews"]
 
-    assert [frame["offset"] for frame in preview["frames"]] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+    assert preview["offsets"] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
 
 
 def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:
@@ -381,11 +385,11 @@ def test_catalog_index_previews_video_keyframes_and_raw_images(tmp_path: Path) -
     assert fields is not None
     video, raw = fields["previews"]
     assert video["topic"] == "/CAM_FRONT/video"
-    assert [frame["offset"] for frame in video["frames"]] == [0, 2, 3, 4, 5, 7, 8, 9]
+    assert video["offsets"] == [0, 2, 3, 4, 5, 7, 8, 9]
     assert raw["topic"] == "/CAM_BACK/image_raw"
-    assert len(raw["frames"]) == 8
+    assert len(raw["offsets"]) == 8
     for preview, expected in ((video, (254, 0, 0)), (raw, (0, 0, 254))):
-        url = preview["frames"][-1]["url"].removeprefix("previews/")
+        url = preview["url"].replace("{index}", "7").removeprefix("previews/")
         pixel = Image.open(tmp_path / "cache" / url).convert("RGB").getpixel((1, 0))
         assert pixel == pytest.approx(expected, abs=6)
 

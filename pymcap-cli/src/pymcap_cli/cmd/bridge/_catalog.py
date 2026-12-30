@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d+/\d{3}\.jpg)")
+_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d+/\d+\.jpg)")
 
 
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
@@ -136,8 +137,12 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             pass  # Digitalis aborts its initial whole-file GET once headers arrive.
 
     def _send_json(self, body: dict[str, JsonValue], *, send_body: bool) -> None:
-        payload = json.dumps(body).encode()
+        payload = json.dumps(body, separators=(",", ":")).encode()
         self.send_response(HTTPStatus.OK)
+        self.send_header("Vary", "Accept-Encoding")
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            payload = gzip.compress(payload, compresslevel=1)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")

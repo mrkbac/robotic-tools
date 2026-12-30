@@ -31,7 +31,7 @@ MAX_IMAGE_TOPICS = 2
 PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
-_CACHE_FORMAT = "catalog-index-v3"
+_CACHE_FORMAT = "catalog-index-v4"
 
 
 class IndexingStoppedError(Exception):
@@ -126,7 +126,7 @@ def _sample(
     sampler = SensorSampler(recording, {*gps, *cameras}, start_ns=bounds[0], end_ns=bounds[1])
 
     points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
-    rendered: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
+    offsets: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
     count = sample_count(min(sampler.duration_ns, bounds[1] - bounds[0]))
     for sample in sampler.sample(count, stop):
         if stop.is_set():
@@ -137,7 +137,7 @@ def _sample(
             if not track or track[-1] != point:
                 track.append(point)
             continue
-        if sample.topic not in rendered:
+        if sample.topic not in offsets:
             continue  # a GPS topic that also carries images
         if not bounds[0] <= sample.log_time_ns <= bounds[1]:
             continue  # a wrong time, which has no place on the timeline
@@ -146,27 +146,29 @@ def _sample(
             jpeg = image_to_jpeg_thumbnail(image, PREVIEW_WIDTH)
         except Exception:  # noqa: BLE001, S112 - a damaged frame must not cost the others
             continue
-        frames = rendered[sample.topic]
-        name = f"{cameras.index(sample.topic)}/{len(frames):03d}.jpg"
-        (out_dir / name).parent.mkdir(parents=True, exist_ok=True)
-        (out_dir / name).write_bytes(jpeg)
-        offset_ns = sample.log_time_ns - bounds[0]
-        frames.append({"offset": round(offset_ns / 1e9, 3), "url": f"{url_prefix}/{name}"})
+        clip_dir = out_dir / str(cameras.index(sample.topic))
+        clip_dir.mkdir(exist_ok=True)
+        (clip_dir / f"{len(offsets[sample.topic])}.jpg").write_bytes(jpeg)
+        offsets[sample.topic].append(round((sample.log_time_ns - bounds[0]) / 1e9, 3))
     if stop.is_set():
         raise IndexingStoppedError
 
     fields: dict[str, JsonValue] = {}
     if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
         fields["tracks"] = tracks
-    previews: list[JsonValue] = [
-        {"topic": topic, "frames": frames} for topic, frames in rendered.items() if frames
+    clips = [
+        (topic, clip, f"{url_prefix}/{index}")
+        for index, (topic, clip) in enumerate(offsets.items())
+        if clip
     ]
-    if previews:
-        fields["previews"] = previews
-        first_frames = next(frames for frames in rendered.values() if frames)
-        thumbnail = first_frames[len(first_frames) // 4]
-        assert isinstance(thumbnail, dict)
-        fields["thumbnail"] = thumbnail["url"]
+    if clips:
+        # One URL for all frames of a clip: spelled out, they would be most of a large catalog.
+        fields["previews"] = [
+            {"topic": topic, "offsets": clip, "url": f"{url}/{{index}}.jpg"}
+            for topic, clip, url in clips
+        ]
+        _, first_clip, url = clips[0]
+        fields["thumbnail"] = f"{url}/{len(first_clip) // 4}.jpg"
     return fields
 
 
