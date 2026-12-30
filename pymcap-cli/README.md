@@ -1203,7 +1203,7 @@ the preview images are in `previews/` next to it.
 #### Search by what the cameras show
 
 With the `image-search` extra, the catalog also finds moments from a description such as
-"a bicycle" or "in Lastwagen":
+"a bicycle", also in other languages than English:
 
 ```bash
 uvx "pymcap-cli[bridge,video,image-search]" bridge serve /data/recordings

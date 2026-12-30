@@ -68,6 +68,7 @@ class _CatalogServer:
         image_search: str | None,
     ) -> None:
         self.index_cores = index_cores
+        self.image_search = image_search
         self.library = library
         self.host = host
         self.port = port

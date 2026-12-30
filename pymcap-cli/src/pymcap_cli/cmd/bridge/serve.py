@@ -132,6 +132,21 @@ def _library_root(files: list[str]) -> Path | None:
     return candidate
 
 
+def _resolve_image_search(
+    option: Literal["auto", "cpu", "gpu", "off"],
+) -> Literal["auto", "cpu", "gpu"] | None:
+    """The device to index images on, or None to leave image search off."""
+    from pymcap_cli.cmd.bridge._catalog_index import has_image_search  # noqa: PLC0415
+
+    if option == "off":
+        return None
+    if has_image_search():
+        return option
+    if option == "auto":
+        return None
+    raise ValueError("--image-search needs an extra: use pymcap-cli\\[bridge,image-search]")
+
+
 def _bind_host(host: str) -> str:
     """An empty ``--host`` binds every interface, like ``vite --host``."""
     return "0.0.0.0" if host == "" else host  # noqa: S104
@@ -438,20 +453,12 @@ def serve(
             CatalogServer,
             has_catalog_recordings,
         )
-        from pymcap_cli.cmd.bridge._catalog_index import has_image_search  # noqa: PLC0415
         from pymcap_cli.cmd.bridge._library import (  # noqa: PLC0415
             RecordingLibrary,
             RecordingLibraryServer,
         )
 
-        image_search_device = None if image_search == "off" else image_search
-        if not has_image_search():
-            if image_search_device in {"cpu", "gpu"}:
-                raise ValueError(
-                    "--image-search needs an extra: use pymcap-cli\\[bridge,image-search]"
-                )
-            image_search_device = None
-
+        image_search_device = _resolve_image_search(image_search)
         library_root = _library_root(files)
         library = (
             RecordingLibrary(library_root)
