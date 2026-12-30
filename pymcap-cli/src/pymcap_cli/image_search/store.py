@@ -29,10 +29,10 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS recording (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     model TEXT NOT NULL,
-    content_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
     bits BLOB NOT NULL,
     log_times_ns BLOB NOT NULL,
-    UNIQUE (model, content_id)
+    UNIQUE (model, fingerprint)
 );
 CREATE TABLE IF NOT EXISTS frame (
     recording_id INTEGER NOT NULL REFERENCES recording (id) ON DELETE CASCADE,
@@ -64,7 +64,7 @@ class RecordingVectors:
 @dataclass(frozen=True, slots=True)
 class RecordingBits:
     id: int
-    content_id: str
+    fingerprint: str
     bits: NDArray[np.uint64]
     log_times_ns: NDArray[np.int64]
 
@@ -83,7 +83,7 @@ def _enable_wal(db: sqlite3.Connection) -> None:
 
 
 class VectorStore:
-    """Vectors by content id, so a moved or renamed recording keeps them.
+    """Vectors by file fingerprint, so a moved or renamed recording keeps them.
 
     Only for local disks: SQLite's write-ahead log does not work on network drives. Methods may be
     called from any thread, and other processes may use the same file.
@@ -101,25 +101,26 @@ class VectorStore:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def content_ids(self) -> set[str]:
+    def fingerprints(self) -> set[str]:
         """The recordings that have vectors of the current model, also those without a frame."""
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT content_id FROM recording WHERE model = ?", (MODEL_VERSION,))
-            return {content_id for (content_id,) in rows}
+            rows = db.execute("SELECT fingerprint FROM recording WHERE model = ?", (MODEL_VERSION,))
+            return {fingerprint for (fingerprint,) in rows}
 
-    def put(self, content_id: str, recording: RecordingVectors) -> None:
+    def put(self, fingerprint: str, recording: RecordingVectors) -> None:
         """Store all of a recording at once, replacing what was there."""
         with closing(self._connect()) as db, db:
             db.execute(
-                "DELETE FROM recording WHERE model = ? AND content_id = ?",
-                (MODEL_VERSION, content_id),
+                "DELETE FROM recording WHERE model = ? AND fingerprint = ?",
+                (MODEL_VERSION, fingerprint),
             )
             log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
             recording_id = db.execute(
-                "INSERT INTO recording (model, content_id, bits, log_times_ns) VALUES (?, ?, ?, ?)",
+                "INSERT INTO recording (model, fingerprint, bits, log_times_ns)"
+                " VALUES (?, ?, ?, ?)",
                 (
                     MODEL_VERSION,
-                    content_id,
+                    fingerprint,
                     recording.bits.astype("<u8").tobytes(),
                     log_times_ns.tobytes(),
                 ),
@@ -132,10 +133,10 @@ class VectorStore:
                 ),
             )
 
-    def delete(self, content_id: str) -> None:
+    def delete(self, fingerprint: str) -> None:
         """Forget a recording, for every model."""
         with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM recording WHERE content_id = ?", (content_id,))
+            db.execute("DELETE FROM recording WHERE fingerprint = ?", (fingerprint,))
 
     def recording_ids(self) -> set[int]:
         with closing(self._connect()) as db:
@@ -148,7 +149,7 @@ class VectorStore:
         with closing(self._connect()) as db:
             for recording_id in recording_ids:
                 row = db.execute(
-                    "SELECT content_id, bits, log_times_ns FROM recording WHERE id = ?",
+                    "SELECT fingerprint, bits, log_times_ns FROM recording WHERE id = ?",
                     (recording_id,),
                 ).fetchone()
                 if row is not None:

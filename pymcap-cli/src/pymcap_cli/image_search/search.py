@@ -30,7 +30,7 @@ _SCAN_FRAMES = 50_000
 
 @dataclass(frozen=True, slots=True)
 class ImageHit:
-    content_id: str
+    fingerprint: str
     topic: str
     log_time_ns: int
     score: float
@@ -60,7 +60,7 @@ def _create_snapshot(recordings: list[RecordingBits]) -> _Snapshot:
         [np.empty(0, np.int64), *(recording.log_times_ns for recording in recordings)]
     )
     views = [
-        RecordingBits(recording.id, recording.content_id, bits[start:end], log_times_ns[start:end])
+        RecordingBits(recording.id, recording.fingerprint, bits[start:end], log_times_ns[start:end])
         for recording, start, end in zip(recordings, ends[:-1], ends[1:], strict=True)
     ]
     return _Snapshot(views, bits, log_times_ns, ends[:-1])
@@ -124,32 +124,40 @@ class ImageIndex:
                 self._snapshot = _create_snapshot([*kept, *self._store.read_bits(sorted(added))])
 
     def search_text(
-        self, vector: NDArray[np.float32], limit: int, *, content_ids: Collection[str] | None = None
+        self,
+        vector: NDArray[np.float32],
+        limit: int,
+        *,
+        fingerprints: Collection[str] | None = None,
     ) -> list[ImageHit]:
         """The best moments for the vector of a text, the best first, one per scene.
 
-        ``content_ids`` limits the search to these recordings.
+        ``fingerprints`` limits the search to these recordings.
         """
-        return self._search(vector, self._centers.text, limit, content_ids)
+        return self._search(vector, self._centers.text, limit, fingerprints)
 
     def search_image(
-        self, vector: NDArray[np.float32], limit: int, *, content_ids: Collection[str] | None = None
+        self,
+        vector: NDArray[np.float32],
+        limit: int,
+        *,
+        fingerprints: Collection[str] | None = None,
     ) -> list[ImageHit]:
         """Like ``search_text``, for the vector of a whole picture."""
-        return self._search(vector, self._centers.image, limit, content_ids)
+        return self._search(vector, self._centers.image, limit, fingerprints)
 
     def _search(
         self,
         vector: NDArray[np.float32],
         center: NDArray[np.float32],
         limit: int,
-        content_ids: Collection[str] | None,
+        fingerprints: Collection[str] | None,
     ) -> list[ImageHit]:
         snapshot = self._snapshot
         different = _count_different_bits(snapshot.bits, vectors_to_bits(vector, center))
         rows = np.arange(len(different))
-        if content_ids is not None:
-            is_wanted = [recording.content_id in content_ids for recording in snapshot.recordings]
+        if fingerprints is not None:
+            is_wanted = [recording.fingerprint in fingerprints for recording in snapshot.recordings]
             lengths = [len(recording.bits) for recording in snapshot.recordings]
             rows = rows[np.repeat(np.array(is_wanted, bool), lengths)]
         rows = _choose_candidates(snapshot, rows, different[rows])
@@ -164,7 +172,7 @@ class ImageIndex:
             for recording, position in zip(recordings, positions, strict=True)
         ]
         found = [
-            (recording.content_id, frame)
+            (recording.fingerprint, frame)
             for recording, frame in zip(recordings, self._store.read_frames(keys), strict=True)
             if frame is not None
         ]
@@ -178,12 +186,12 @@ class ImageIndex:
         for row in np.argsort(-scores, kind="stable"):
             if len(hits) == limit:
                 break
-            content_id, frame = found[row]
+            fingerprint, frame = found[row]
             if any(
-                hit.content_id == content_id
+                hit.fingerprint == fingerprint
                 and abs(hit.log_time_ns - frame.log_time_ns) < _SCENE_NS
                 for hit in hits
             ):
                 continue
-            hits.append(ImageHit(content_id, frame.topic, frame.log_time_ns, float(scores[row])))
+            hits.append(ImageHit(fingerprint, frame.topic, frame.log_time_ns, float(scores[row])))
         return hits
