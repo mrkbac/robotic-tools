@@ -172,10 +172,9 @@ def create_sensor_decoder(
 
         def decode_ros2(data: bytes | memoryview) -> SensorMessage:
             try:
-                message = ros2_decoder(data)
-            except (IndexError, struct.error) as exc:
-                raise ValueError(f"message is truncated: {exc}") from exc
-            return _from_ros2(kind, message, has_status=has_status)
+                return _from_ros2(kind, ros2_decoder(data), has_status=has_status)
+            except (AttributeError, IndexError, struct.error) as exc:
+                raise ValueError(f"message does not match {schema.name}: {exc}") from exc
 
         return decode_ros2
     if message_encoding == "json":
@@ -189,6 +188,14 @@ def create_sensor_decoder(
         fields = _protobuf_fields(schema)
         return lambda data: _from_fields(kind, _read_protobuf_message(bytes(data), fields))
     return None
+
+
+def is_decodable(message_encoding: str, schema: Schema | None) -> bool:
+    """Whether ``create_sensor_decoder`` gives a decoder for the channel."""
+    try:
+        return create_sensor_decoder(message_encoding, schema) is not None
+    except ValueError:
+        return False
 
 
 def _from_ros2(kind: SensorKind, message: object, *, has_status: bool) -> SensorMessage:
@@ -223,11 +230,18 @@ def _from_json(kind: SensorKind, message: object) -> SensorMessage:
     return _from_fields(kind, fields)
 
 
-def _number(fields: _Fields, name: str) -> int | float:
-    value = fields.get(name, 0)  # protobuf leaves out zeros
-    if isinstance(value, bytes):
-        raise ValueError(f"{name} is not a number")  # noqa: TRY004 - malformed data
-    return value
+def _float(fields: _Fields, name: str) -> float:
+    try:
+        return float(fields.get(name, 0))  # protobuf leaves out zeros
+    except OverflowError as exc:
+        raise ValueError(f"{name} is out of range") from exc
+
+
+def _int(fields: _Fields, name: str) -> int:
+    try:
+        return int(fields.get(name, 0))
+    except OverflowError as exc:
+        raise ValueError(f"{name} is out of range") from exc
 
 
 def _bytes(fields: _Fields, name: str) -> bytes:
@@ -239,15 +253,15 @@ def _bytes(fields: _Fields, name: str) -> bytes:
 
 def _from_fields(kind: SensorKind, fields: _Fields) -> SensorMessage:
     if kind is SensorKind.FIX:
-        status = int(_number(fields, "status")) if "status" in fields else None
-        return GeoFix(_number(fields, "latitude"), _number(fields, "longitude"), status)
+        status = _int(fields, "status") if "status" in fields else None
+        return GeoFix(_float(fields, "latitude"), _float(fields, "longitude"), status)
     data = _bytes(fields, "data")
     if kind is SensorKind.RAW_IMAGE:
         return RawImage(
-            width=int(_number(fields, "width")),
-            height=int(_number(fields, "height")),
+            width=_int(fields, "width"),
+            height=_int(fields, "height"),
             encoding=_bytes(fields, "encoding").decode(),
-            step=int(_number(fields, "step")),
+            step=_int(fields, "step"),
             data=data,
         )
     image_format = _bytes(fields, "format").decode()

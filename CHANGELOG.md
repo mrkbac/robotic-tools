@@ -96,6 +96,7 @@ User-facing notes for releases.
   stops the decoder at once.
 - `DecompressedFrame.skipped_packets` tells how many packets before a frame gave no
   image.
+- Added `decode_video_keyframe`, which decodes a single keyframe to JPEG.
 - `FFmpegVideoDecompressor` returns each frame with its own packet instead of
   several packets later, and follows changes of the resolution of H.264 and H.265.
 

@@ -209,6 +209,22 @@ def test_create_sensor_decoder_json(
         ("json", _schema("foxglove.LocationFix", "jsonschema"), b'{"latitude": "north"}'),
         ("json", _schema("foxglove.CompressedImage", "jsonschema"), b'{"data": 3}'),
         (
+            "json",
+            _schema("foxglove.LocationFix", "jsonschema"),
+            b'{"latitude": 1' + b"0" * 400 + b"}",
+        ),
+        ("json", _schema("foxglove.RawImage", "jsonschema"), b'{"width": 1e999}'),
+        (
+            "cdr",
+            Schema(
+                id=1,
+                name="foxglove_msgs/msg/LocationFix",
+                encoding="ros2msg",
+                data=b"float64 altitude\n",
+            ),
+            b"\x00\x01\x00\x00" + bytes(8),
+        ),
+        (
             "protobuf",
             _protobuf_schema("foxglove.CompressedImage", [("data", 2, 12)]),
             b"\x12\x05ab",

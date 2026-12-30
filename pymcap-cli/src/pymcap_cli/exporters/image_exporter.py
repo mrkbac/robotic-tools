@@ -90,6 +90,8 @@ _COMPRESSED_FORMAT_MARKERS: tuple[tuple[str, str], ...] = (
     ("qoi", "qoi"),
 )
 
+_JPEG_MAX_SIZE = 65_500
+
 
 @cache
 def _pil_image() -> ModuleType:
@@ -164,6 +166,8 @@ def has_pillow() -> bool:
 def image_to_jpeg_thumbnail(image: PILImage, width: int) -> bytes:
     """Encode ``image`` as a JPEG scaled to ``width`` pixels."""
     height = max(1, round(image.height * width / image.width))
+    if height > _JPEG_MAX_SIZE:
+        raise ValueError(f"image of {image.width}x{image.height} is too narrow for a thumbnail")
     buf = io.BytesIO()
     image.resize((width, height)).save(buf, format="JPEG", quality=75)
     return buf.getvalue()
@@ -179,6 +183,9 @@ def raw_image_to_pil(message: _RawImage) -> PILImage:
         raise ValueError("Image has no data")
 
     bytes_per_pixel = 1 if encoding in {"mono", "mono8", "8uc1"} else 3
+    # Checked before Pillow allocates the picture; a damaged header can ask for any size.
+    if width <= 0 or height <= 0 or len(data) < width * height * bytes_per_pixel:
+        raise ValueError(f"{len(data)} bytes are not a {width}x{height} image ({encoding})")
     stride = message.step
     if stride < width * bytes_per_pixel:
         if stride:

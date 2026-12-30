@@ -37,17 +37,12 @@ def decode_camera_image(image: CameraImage) -> PILImage:
 
 def _decode_keyframe(packet: VideoPacket) -> PILImage:
     from mcap_codec_support.video.common import VideoEncoderError  # noqa: PLC0415
-    from mcap_codec_support.video.compression import create_video_decompressor  # noqa: PLC0415
+    from mcap_codec_support.video.compression import decode_video_keyframe  # noqa: PLC0415
 
-    # A decoder may hold a frame back until the next packet, so each keyframe gets its own.
-    decompressor = create_video_decompressor()
     try:
-        frame = decompressor.decompress(packet.data, packet.format)
-        frames = decompressor.flush() if frame is None else [frame]
+        frame = decode_video_keyframe(packet.data, packet.format)
     except VideoEncoderError as exc:
         raise ValueError(f"video keyframe does not decode: {exc}") from exc
-    finally:
-        decompressor.close()
-    if not frames:
+    if frame is None:
         raise ValueError("video keyframe gave no picture")
-    return decode_compressed_image(frames[0].data)
+    return decode_compressed_image(frame.data)

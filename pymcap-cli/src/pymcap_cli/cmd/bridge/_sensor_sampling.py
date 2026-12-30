@@ -20,6 +20,7 @@ from pymcap_cli.core.sensor_decoder import (
 from pymcap_cli.core.video_keyframe import is_video_keyframe
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Collection, Iterator, Sequence
 
     from small_mcap import ChunkIndex, McapFile
@@ -82,9 +83,15 @@ class SensorSample:
 
 
 class SensorSampler:
-    """Samples ``topics`` of an open recording; topics that can't be decoded are left out."""
+    """Samples ``topics`` of an open recording; topics that can't be decoded are left out.
 
-    def __init__(self, recording: McapFile, topics: Collection[str]) -> None:
+    Only messages from ``start_ns`` to ``end_ns``, both inclusive, are used, so that a message
+    with a wrong time can't stretch the range the samples are spread over.
+    """
+
+    def __init__(
+        self, recording: McapFile, topics: Collection[str], *, start_ns: int, end_ns: int
+    ) -> None:
         summary = recording.summary
         assert summary is not None
         self._recording = recording
@@ -93,36 +100,38 @@ class SensorSampler:
         for channel in summary.channels.values():
             if channel.topic not in topics:
                 continue
-            schema = summary.schemas.get(channel.schema_id)
             try:
-                decoder = create_sensor_decoder(channel.message_encoding, schema)
+                decoder = create_sensor_decoder(
+                    channel.message_encoding, summary.schemas.get(channel.schema_id)
+                )
             except ValueError:
                 continue  # a damaged schema; the other topics can still be shown
-            if decoder is None:
-                continue
-            self._decoders[channel.id] = decoder
-            self._topics[channel.id] = channel.topic
+            if decoder is not None:
+                self._decoders[channel.id] = decoder
+                self._topics[channel.id] = channel.topic
         self._chunks = [
             chunk
             for chunk in summary.chunk_indexes
-            if any(channel_id in chunk.message_index_offsets for channel_id in self._decoders)
+            if chunk.message_end_time >= start_ns
+            and chunk.message_start_time <= end_ns
+            and any(channel_id in chunk.message_index_offsets for channel_id in self._decoders)
         ]
+        first_ns = min((chunk.message_start_time for chunk in self._chunks), default=start_ns)
+        last_ns = max((chunk.message_end_time for chunk in self._chunks), default=start_ns)
+        self._start_ns = max(start_ns, first_ns)
+        self._end_ns = min(end_ns, last_ns)
 
     @property
     def duration_ns(self) -> int:
-        if not self._chunks:
-            return 0
-        return max(chunk.message_end_time for chunk in self._chunks) - min(
-            chunk.message_start_time for chunk in self._chunks
-        )
+        return self._end_ns - self._start_ns
 
-    def sample(self, count: int) -> Iterator[SensorSample]:
+    def sample(self, count: int, stop: threading.Event | None = None) -> Iterator[SensorSample]:
         """Up to ``count`` samples per topic, spread evenly over time and in time order per topic.
 
         Each is the first usable message from its time on; for video that is a keyframe.
+        Ends early once ``stop`` is set.
         """
-        start_ns = min((chunk.message_start_time for chunk in self._chunks), default=0)
-        times_ns = [start_ns + index * self.duration_ns // count for index in range(count)]
+        times_ns = [self._start_ns + index * self.duration_ns // count for index in range(count)]
         # Topics share a read, and so its decompressed chunk, where they can.
         reads: dict[tuple[int, int], dict[str, deque[int]]] = {}
         for topic in set(self._topics.values()):
@@ -137,20 +146,36 @@ class SensorSampler:
             )
             for chunk, wanted in assigned:
                 # The next message, or keyframe, may be in a later chunk.
-                end_ns = max(chunk.message_end_time + 1, wanted[-1] + _SEARCH_NS)
-                reads.setdefault((chunk.message_start_time, end_ns), {})[topic] = deque(wanted)
+                end_ns = max(chunk.message_end_time, wanted[-1] + _SEARCH_NS)
+                read = (max(chunk.message_start_time, self._start_ns), min(end_ns, self._end_ns))
+                reads.setdefault(read, {})[topic] = deque(wanted)
 
-        last_ns = dict.fromkeys(self._topics.values(), -1)  # chunks may overlap in time
-        for (read_start_ns, end_ns), wanted_by_topic in sorted(
-            reads.items(), key=lambda read: read[0]
-        ):
-            for sample in self._read(read_start_ns, end_ns, wanted_by_topic):
-                if sample.log_time_ns > last_ns[sample.topic]:
-                    last_ns[sample.topic] = sample.log_time_ns
-                    yield sample
+        sampled_ns = dict.fromkeys(self._topics.values(), -1)
+        searched_ns = dict.fromkeys(self._topics.values(), -1)  # nothing usable is left up to here
+        for (start_ns, end_ns), wanted_by_topic in sorted(reads.items(), key=lambda read: read[0]):
+            for topic, wanted in list(wanted_by_topic.items()):
+                # Chunks may overlap, and a late sample may already cover this read's times.
+                while wanted and wanted[0] <= sampled_ns[topic]:
+                    wanted.popleft()
+                if not wanted:
+                    del wanted_by_topic[topic]
+            if not wanted_by_topic:
+                continue
+            unread_ns = min(searched_ns[topic] for topic in wanted_by_topic) + 1
+            for sample in self._read(max(start_ns, unread_ns), end_ns, wanted_by_topic, stop):
+                sampled_ns[sample.topic] = searched_ns[sample.topic] = sample.log_time_ns
+                yield sample
+            if stop is not None and stop.is_set():
+                return
+            for topic in wanted_by_topic:  # those that found too little
+                searched_ns[topic] = max(searched_ns[topic], end_ns)
 
     def _read(
-        self, start_ns: int, end_ns: int, wanted_by_topic: dict[str, deque[int]]
+        self,
+        start_ns: int,
+        end_ns: int,
+        wanted_by_topic: dict[str, deque[int]],
+        stop: threading.Event | None,
     ) -> Iterator[SensorSample]:
         channel_ids = {
             channel_id for channel_id, topic in self._topics.items() if topic in wanted_by_topic
@@ -158,9 +183,11 @@ class SensorSampler:
         messages = self._recording.read_message(
             lambda channel, _schema: channel.id in channel_ids,
             start_time_ns=start_ns,
-            end_time_ns=end_ns,
+            end_time_ns=end_ns + 1,
         )
         for _schema, channel, message in messages:
+            if stop is not None and stop.is_set():
+                return
             wanted = wanted_by_topic.get(channel.topic)
             if wanted is None or message.log_time < wanted[0]:
                 continue

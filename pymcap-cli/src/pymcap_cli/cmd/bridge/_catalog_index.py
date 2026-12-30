@@ -18,7 +18,7 @@ from small_mcap import McapFile
 
 from pymcap_cli.cmd.bridge._sensor_sampling import SensorSampler, sample_count
 from pymcap_cli.cmd.bridge._shared import console
-from pymcap_cli.core.sensor_decoder import GeoFix, SensorKind, sensor_kind
+from pymcap_cli.core.sensor_decoder import GeoFix, SensorKind, is_decodable, sensor_kind
 from pymcap_cli.exporters.frame_image import decode_camera_image, has_video_support
 from pymcap_cli.exporters.image_exporter import has_pillow, image_to_jpeg_thumbnail
 
@@ -86,13 +86,16 @@ def _camera_topics(recording: McapFile) -> list[str]:
     summary = recording.summary
     assert summary is not None
     counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
+    is_counted = bool(counts)
     kinds = {SensorKind.COMPRESSED_IMAGE, SensorKind.RAW_IMAGE}
     if has_video_support():
         kinds.add(SensorKind.VIDEO)
     ranks: dict[str, tuple[bool, int]] = {}
     for channel in summary.channels.values():
-        kind = sensor_kind(summary.schemas.get(channel.schema_id))
-        if kind in kinds:
+        schema = summary.schemas.get(channel.schema_id)
+        kind = sensor_kind(schema)
+        is_empty = is_counted and not counts.get(channel.id)
+        if kind in kinds and not is_empty and is_decodable(channel.message_encoding, schema):
             _, messages = ranks.get(channel.topic, (False, 0))
             is_raw = kind is SensorKind.RAW_IMAGE
             ranks[channel.topic] = (is_raw, messages - counts.get(channel.id, 0))
@@ -103,7 +106,7 @@ def _sample(
     recording: McapFile,
     out_dir: Path,
     url_prefix: str,
-    origin_ns: int | None,
+    bounds: tuple[int, int],
     *,
     has_previews: bool,
     stop: threading.Event,
@@ -120,12 +123,11 @@ def _sample(
         for channel in summary.channels.values()
         if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.FIX
     }
-    sampler = SensorSampler(recording, {*gps, *cameras})
+    sampler = SensorSampler(recording, {*gps, *cameras}, start_ns=bounds[0], end_ns=bounds[1])
 
     points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
     rendered: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
-    first_ns: dict[str, int] = {}
-    for sample in sampler.sample(sample_count(sampler.duration_ns)):
+    for sample in sampler.sample(sample_count(sampler.duration_ns), stop):
         if stop.is_set():
             raise IndexingStoppedError
         if isinstance(sample.message, GeoFix):
@@ -136,15 +138,17 @@ def _sample(
             continue
         try:
             image = decode_camera_image(sample.message)
-        except (OSError, ValueError):
-            continue  # frames that fail to decode are left out
+            jpeg = image_to_jpeg_thumbnail(image, PREVIEW_WIDTH)
+        except Exception:  # noqa: BLE001, S112 - a damaged frame must not cost the others
+            continue
         frames = rendered[sample.topic]
         name = f"{cameras.index(sample.topic)}/{len(frames):03d}.jpg"
         (out_dir / name).parent.mkdir(parents=True, exist_ok=True)
-        (out_dir / name).write_bytes(image_to_jpeg_thumbnail(image, PREVIEW_WIDTH))
-        origin = first_ns.setdefault(sample.topic, sample.log_time_ns)
-        offset_ns = sample.log_time_ns - (origin if origin_ns is None else origin_ns)
+        (out_dir / name).write_bytes(jpeg)
+        offset_ns = sample.log_time_ns - bounds[0]
         frames.append({"offset": round(offset_ns / 1e9, 3), "url": f"{url_prefix}/{name}"})
+    if stop.is_set():
+        raise IndexingStoppedError
 
     fields: dict[str, JsonValue] = {}
     if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
@@ -185,10 +189,11 @@ def index_recording(
         if bounds is not None:
             fields["start"] = ns_to_rfc3339(bounds[0])
             fields["end"] = ns_to_rfc3339(bounds[1])
-        origin_ns = None if bounds is None else bounds[0]
-        fields.update(
-            _sample(recording, out_dir, url_prefix, origin_ns, has_previews=has_previews, stop=stop)
-        )
+            fields.update(
+                _sample(
+                    recording, out_dir, url_prefix, bounds, has_previews=has_previews, stop=stop
+                )
+            )
         return fields
 
 

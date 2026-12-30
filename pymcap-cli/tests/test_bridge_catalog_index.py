@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from pymcap_cli.cmd.bridge._library import JsonValue
+
 _TIME = """
 ================================================================================
 MSG: std_msgs/Header
@@ -238,6 +240,70 @@ def test_catalog_index_without_pillow_keeps_topics_and_tracks(
     assert "thumbnail" not in fields
 
 
+def _png(width: int, height: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (200, 30, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _write_images(path: Path, images: dict[str, list[tuple[int, bytes]]], empty: list[str]) -> None:
+    """JSON images per topic as (log time, data), and channels without any message."""
+    with path.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
+        for channel_id, topic in enumerate([*images, *empty], start=1):
+            writer.add_channel(channel_id, topic, "json", 1)
+        for channel_id, messages in enumerate(images.values(), start=1):
+            for log_time, data in messages:
+                message = json.dumps({"format": "", "data": base64.b64encode(data).decode()})
+                writer.add_message(channel_id, log_time, message.encode(), publish_time=log_time)
+        writer.finish()
+
+
+def _index(recording: Path, cache_dir: Path) -> dict[str, JsonValue]:
+    index = CatalogIndex(cache_dir)
+    index.get(recording, "example.mcap")
+    index.wait()
+    fields = index.get(recording, "example.mcap")
+    assert fields is not None
+    return fields
+
+
+def test_catalog_index_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    frames = [_png(4, 2)] * 20
+    frames[0] = b"damaged"
+    frames[4] = _png(1, 2000)  # too tall for a JPEG once scaled
+    messages = [(_START_NS + i * _SECOND_NS, frame) for i, frame in enumerate(frames)]
+    _write_images(recording, {"/CAM_FRONT": messages}, [])
+
+    [preview] = _index(recording, tmp_path / "cache")["previews"]
+
+    # Ten samples over 19 s; those at 0 and 4 s are the damaged ones.
+    assert [frame["offset"] for frame in preview["frames"]] == [2, 6, 8, 10, 12, 14, 16, 18]
+
+
+def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(21)]
+    _write_images(recording, {"/CAM_FRONT": [(0, _png(4, 2)), *messages]}, [])
+
+    [preview] = _index(recording, tmp_path / "cache")["previews"]
+
+    assert [frame["offset"] for frame in preview["frames"]] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+
+
+def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(4)]
+    _write_images(recording, {"/CAM_FRONT": messages}, ["/CAM_BACK", "/CAM_BACK_LEFT"])
+
+    previews = _index(recording, tmp_path / "cache")["previews"]
+
+    assert [preview["topic"] for preview in previews] == ["/CAM_FRONT"]
+
+
 def _write_video_recording(path: Path) -> None:
     """A 10 s H.264 stream at 10 Hz with a keyframe every second, next to a raw camera."""
     stream = subprocess.run(
@@ -342,10 +408,12 @@ def test_catalog_index_close_stops_a_running_job(
     release = threading.Event()
     original_sample = SensorSampler.sample
 
-    def blocking_sample(sampler: SensorSampler, count: int) -> Iterator[SensorSample]:
+    def blocking_sample(
+        sampler: SensorSampler, count: int, stop: threading.Event
+    ) -> Iterator[SensorSample]:
         started.set()
         release.wait(5)
-        return original_sample(sampler, count)
+        return original_sample(sampler, count, stop)
 
     monkeypatch.setattr(SensorSampler, "sample", blocking_sample)
     recording = tmp_path / "example.mcap"

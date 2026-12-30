@@ -12,6 +12,7 @@ import mcap_codec_support.video.ffmpeg as ffmpeg
 import portable_ffmpeg
 import pytest
 from mcap_codec_support.video.common import PROBE_JPEG, DecompressedFrame, VideoEncoderError
+from mcap_codec_support.video.compression import decode_video_keyframe
 from PIL import Image
 
 needs_ffmpeg = pytest.mark.skipif(ffmpeg.find_ffmpeg() is None, reason="ffmpeg not available")
@@ -1216,3 +1217,28 @@ def test_ffmpeg_encoder_low_latency_reports_a_dead_process() -> None:
     encoder._process = _FakeProcess(returncode=None)
     encoder._output_queue.put(None)
     assert encoder.encode(b"frame") is None
+
+
+def test_decode_video_keyframe_does_not_wait_for_reordered_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keyframe = subprocess.run(
+        [
+            *("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x96"),
+            *("-frames:v", "1", "-c:v", "libx264", "-bf", "3", "-f", "h264", "-"),
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    def fail_wait(*_args: object) -> None:
+        raise AssertionError("no other packet follows, so there is nothing to wait for")
+
+    monkeypatch.setattr(ffmpeg._FrameWait, "get", fail_wait)
+
+    frame = decode_video_keyframe(keyframe, "h264")
+
+    assert frame is not None
+    assert (frame.width, frame.height) == (160, 96)
+    assert frame.data.startswith(b"\xff\xd8")
+    assert decode_video_keyframe(b"\x00\x00\x00\x01\x65\x88", "h264") is None

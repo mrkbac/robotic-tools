@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
+from pymcap_cli.cmd.bridge import _sensor_sampling
 from pymcap_cli.cmd.bridge._sensor_sampling import (
     SensorSampler,
     assign_times,
@@ -53,6 +55,12 @@ def _write(path: Path, messages: Sequence[tuple[int, str, Mapping[str, str | flo
             data = json.dumps(message).encode()
             writer.add_message(channel_id, log_time, data, publish_time=log_time)
         writer.finish()
+
+
+def _sampler(
+    recording: McapFile, topics: set[str], *, start_ns: int = 0, end_ns: int = 3600 * _SECOND_NS
+) -> SensorSampler:
+    return SensorSampler(recording, topics, start_ns=start_ns, end_ns=end_ns)
 
 
 @pytest.mark.parametrize(
@@ -107,7 +115,7 @@ def test_sensor_sampler_sample_spreads_samples_and_skips_unusable_fixes(tmp_path
     )
 
     with McapFile.open(path) as recording:
-        sampler = SensorSampler(recording, {"/gps/fix"})
+        sampler = _sampler(recording, {"/gps/fix"})
         samples = list(sampler.sample(4))
 
     assert sampler.duration_ns == 20 * _SECOND_NS
@@ -134,7 +142,7 @@ def test_sensor_sampler_sample_takes_the_next_video_keyframe(tmp_path: Path) -> 
     )
 
     with McapFile.open(path) as recording:
-        samples = list(SensorSampler(recording, {"/CAM_FRONT"}).sample(6))
+        samples = list(_sampler(recording, {"/CAM_FRONT"}).sample(6))
 
     # Wanted at 0, 2, 4, 6, 8 and 10 s; 4 and 6 s share a keyframe, none follows 8 s.
     assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [0, 3, 7]
@@ -154,7 +162,7 @@ def test_sensor_sampler_sample_is_in_time_order_per_topic(tmp_path: Path) -> Non
     _write(path, fixes + video)  # the topics' chunks overlap in time
 
     with McapFile.open(path) as recording:
-        samples = list(SensorSampler(recording, {"/gps/fix", "/CAM_FRONT"}).sample(10))
+        samples = list(_sampler(recording, {"/gps/fix", "/CAM_FRONT"}).sample(10))
 
     for topic in ("/gps/fix", "/CAM_FRONT"):
         times = [sample.log_time_ns // _SECOND_NS for sample in samples if sample.topic == topic]
@@ -166,6 +174,68 @@ def test_sensor_sampler_without_matching_topics_is_empty(tmp_path: Path) -> None
     _write(path, [(0, "/gps/fix", {"latitude": 1.0, "longitude": 1.0})])
 
     with McapFile.open(path) as recording:
-        sampler = SensorSampler(recording, {"/CAM_BACK"})
+        sampler = _sampler(recording, {"/CAM_BACK"})
         assert sampler.duration_ns == 0
         assert list(sampler.sample(8)) == []
+
+
+def test_sensor_sampler_ignores_messages_outside_the_time_range(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    seconds = [0, *range(1000, 1021), 9_000]  # the first and last have a wrong time
+    _write(
+        path,
+        [
+            (second * _SECOND_NS, "/gps/fix", {"latitude": 1.0, "longitude": 1.0})
+            for second in seconds
+        ],
+    )
+
+    with McapFile.open(path) as recording:
+        sampler = _sampler(
+            recording, {"/gps/fix"}, start_ns=1000 * _SECOND_NS, end_ns=1020 * _SECOND_NS
+        )
+        samples = list(sampler.sample(4))
+
+    assert sampler.duration_ns == 20 * _SECOND_NS
+    assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [1000, 1005, 1010, 1015]
+
+
+def test_sensor_sampler_sample_stops_while_nothing_is_usable(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    no_fix = {"latitude": 0.0, "longitude": 0.0}
+    fix = {"latitude": 1.0, "longitude": 1.0}
+    _write(
+        path,
+        [(second * _SECOND_NS, "/gps/fix", fix if second else no_fix) for second in range(20)],
+    )
+    stop = threading.Event()
+    stop.set()
+
+    with McapFile.open(path) as recording:
+        sampler = _sampler(recording, {"/gps/fix"})
+        assert list(sampler.sample(8, stop)) == []
+        assert len(list(sampler.sample(8))) == 8
+
+
+def test_sensor_sampler_sample_reads_unusable_messages_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "example.mcap"
+    _write(
+        path,
+        [
+            (second * _SECOND_NS, "/gps/fix", {"latitude": 0.0, "longitude": 0.0})
+            for second in range(40)
+        ],
+    )
+    checked: list[GeoFix] = []
+
+    def record_fix(fix: GeoFix) -> bool:
+        checked.append(fix)
+        return False
+
+    monkeypatch.setattr(_sensor_sampling, "is_usable_fix", record_fix)
+    with McapFile.open(path) as recording:
+        assert list(_sampler(recording, {"/gps/fix"}).sample(20)) == []
+
+    assert len(checked) <= 40
