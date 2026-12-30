@@ -63,6 +63,16 @@ SCENARIOS = (
     ),
     Scenario("draco", ("python", "-c", "import DracoPy; import mcap_codec_support.pointcloud")),
     Scenario("image", ("pymcap-cli", "export-images", "--help")),
+    Scenario(
+        "image-search",
+        (
+            "python",
+            "-c",
+            "import pymcap_cli.image_search.search; "
+            "from pymcap_cli.image_search.model import ImageModel, load_centers; "
+            "assert load_centers().text.shape == (768,)",
+        ),
+    ),
     Scenario("plot", ("pymcap-cli", "plot", "--help")),
     Scenario(
         "pointcloud",

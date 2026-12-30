@@ -55,6 +55,15 @@ bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]
 bridge-proxy = ["pymcap-cli[bridge-codecs]"]
 draco = ["mcap-codec-support[draco]"]
 image = ["pillow>=10.0"]
+image-search = [
+    "pymcap-cli[image]",
+    "numpy>=2.0",
+    # 1.24 has no wheels for Python 3.10.
+    "onnxruntime>=1.23,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.24.4; python_version >= '3.11'",
+    # 1.0 replaced `Tokenizer.encode`.
+    "tokenizers>=0.20,<1",
+]
 plot = [
     "kaleido>=1.0.0",
     "plotly>=6.0.0",

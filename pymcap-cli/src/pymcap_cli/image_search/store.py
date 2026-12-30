@@ -1,0 +1,149 @@
+"""Keeps the vectors of all recordings in one SQLite database."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pymcap_cli.image_search.model import CROPS, DIMENSIONS, MODEL_VERSION
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+
+BIT_WORDS = DIMENSIONS // 64
+
+# A recording's 1-bit vectors are one value, because searching holds them all in memory. The precise
+# ones are read only for the best frames. AUTOINCREMENT: a replaced recording must get a new id, or
+# an open index would miss the change.
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS recording (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    bits BLOB NOT NULL,
+    UNIQUE (model, content_id)
+);
+CREATE TABLE IF NOT EXISTS frame (
+    recording_id INTEGER NOT NULL REFERENCES recording (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    log_time_ns INTEGER NOT NULL,
+    vectors BLOB NOT NULL,
+    PRIMARY KEY (recording_id, position)
+);
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class FrameVectors:
+    topic: str
+    log_time_ns: int
+    vectors: NDArray[np.int8]
+    """(CROPS, DIMENSIONS); each row is scaled to use the full range."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingVectors:
+    """The frames of one recording, and ``bits``: (frames, CROPS, BIT_WORDS) of the same frames."""
+
+    frames: Sequence[FrameVectors]
+    bits: NDArray[np.uint64]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingBits:
+    id: int
+    content_id: str
+    bits: NDArray[np.uint64]
+
+
+class VectorStore:
+    """Vectors by content id, so a moved or renamed recording keeps them.
+
+    Only for local disks: SQLite's write-ahead log does not work on network drives. Methods may be
+    called from any thread, and other processes may use the same file.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(_SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self._path, timeout=30)
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def content_ids(self) -> set[str]:
+        """The recordings that have vectors of the current model, also those without a frame."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT content_id FROM recording WHERE model = ?", (MODEL_VERSION,))
+            return {content_id for (content_id,) in rows}
+
+    def put(self, content_id: str, recording: RecordingVectors) -> None:
+        """Store all of a recording at once, replacing what was there."""
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "DELETE FROM recording WHERE model = ? AND content_id = ?",
+                (MODEL_VERSION, content_id),
+            )
+            recording_id = db.execute(
+                "INSERT INTO recording (model, content_id, bits) VALUES (?, ?, ?)",
+                (MODEL_VERSION, content_id, recording.bits.astype("<u8").tobytes()),
+            ).lastrowid
+            db.executemany(
+                "INSERT INTO frame VALUES (?, ?, ?, ?, ?)",
+                (
+                    (recording_id, position, f.topic, f.log_time_ns, f.vectors.tobytes())
+                    for position, f in enumerate(recording.frames)
+                ),
+            )
+
+    def delete(self, content_id: str) -> None:
+        """Forget a recording, for every model."""
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM recording WHERE content_id = ?", (content_id,))
+
+    def recording_ids(self) -> set[int]:
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT id FROM recording WHERE model = ?", (MODEL_VERSION,))
+            return {recording_id for (recording_id,) in rows}
+
+    def read_bits(self, recording_ids: Collection[int]) -> list[RecordingBits]:
+        """Leaves out the ids that no longer exist."""
+        found = []
+        with closing(self._connect()) as db:
+            for recording_id in recording_ids:
+                row = db.execute(
+                    "SELECT content_id, bits FROM recording WHERE id = ?", (recording_id,)
+                ).fetchone()
+                if row is not None:
+                    bits = np.frombuffer(row[1], "<u8").reshape(-1, CROPS, BIT_WORDS)
+                    found.append(RecordingBits(recording_id, row[0], bits))
+        return found
+
+    def read_frames(self, keys: Sequence[tuple[int, int]]) -> list[FrameVectors | None]:
+        """The frames at (recording id, position); None for those deleted meanwhile."""
+        frames: list[FrameVectors | None] = []
+        with closing(self._connect()) as db:
+            for key in keys:
+                row = db.execute(
+                    "SELECT topic, log_time_ns, vectors FROM frame"
+                    " WHERE recording_id = ? AND position = ?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    frames.append(None)
+                    continue
+                vectors = np.frombuffer(row[2], np.int8).reshape(CROPS, DIMENSIONS)
+                frames.append(FrameVectors(row[0], row[1], vectors))
+        return frames
