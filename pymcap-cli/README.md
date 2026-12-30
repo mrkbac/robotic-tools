@@ -1215,9 +1215,9 @@ curl "http://localhost:8767/search?q=a+bicycle&limit=5"
 Each hit has the recording, the camera topic, the time, and the link of a picture. The
 background process looks at one frame of every camera each 2 seconds, after it has made all the
 previews, and skips frames in which nothing changed. On 4 CPU cores that takes about 4 minutes
-per hour of one camera. An Apple GPU is used right away. For an Intel
-GPU, add `--with onnxruntime-ep-openvino`; for others, `--with onnxruntime-ep-webgpu`. A GPU that
-computes wrong results is not used. `--image-search cpu` leaves the GPU alone, and `--image-search off`
+per hour of one camera. An NVIDIA GPU is used if `onnxruntime` supports it, and an Intel
+one with `--with onnxruntime-ep-openvino`. On a Mac the CPU is the faster choice. A GPU that computes
+wrong results is not used. `--image-search cpu` leaves the GPU alone, and `--image-search off`
 turns all of this off. Things that are in view for less than 2 seconds can be missed.
 
 The model is [SigLIP 2](https://huggingface.co/google/siglip2-base-patch32-256) and runs on
