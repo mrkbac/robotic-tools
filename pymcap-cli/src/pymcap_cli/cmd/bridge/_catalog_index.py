@@ -137,6 +137,8 @@ def _sample(
             if not track or track[-1] != point:
                 track.append(point)
             continue
+        if sample.topic not in rendered:
+            continue  # a GPS topic that also carries images
         if not bounds[0] <= sample.log_time_ns <= bounds[1]:
             continue  # a wrong time, which has no place on the timeline
         try:
@@ -223,8 +225,7 @@ class CatalogIndex:
         else:
             previews = "previews"
             console.print(
-                "[yellow]Catalog previews of video need ffmpeg:[/] install it, "
-                "or use pymcap-cli\\[bridge,video]"
+                "[yellow]Catalog previews of video need ffmpeg:[/] use pymcap-cli\\[bridge,video]"
             )
         self._format = f"{_CACHE_FORMAT}-{previews}"
 

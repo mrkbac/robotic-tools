@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from pymcap_cli.core.sensor_decoder import (
     GeoFix,
+    RawImage,
     SensorMessage,
     VideoPacket,
     create_sensor_decoder,
@@ -119,6 +120,9 @@ def _is_usable(message: SensorMessage) -> bool:
         return is_usable_fix(message)
     if isinstance(message, VideoPacket):
         return is_video_keyframe(message.data, message.format)
+    if isinstance(message, RawImage):
+        last_row = message.step * (message.height - 1)
+        return min(message.width, message.height) > 0 and len(message.data) > last_row
     return len(message.data) > 0
 
 

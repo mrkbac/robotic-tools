@@ -227,6 +227,8 @@ def _from_json(kind: SensorKind, message: object) -> SensorMessage:
             fields[name] = value.encode()
         elif isinstance(value, int | float):
             fields[name] = value
+    if kind is SensorKind.FIX and not {"latitude", "longitude"} <= fields.keys():
+        raise ValueError("a fix needs a latitude and a longitude")
     return _from_fields(kind, fields)
 
 

@@ -192,6 +192,25 @@ def test_sensor_sampler_sample_is_in_time_order_per_topic(tmp_path: Path) -> Non
         assert times == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
 
 
+def test_sensor_sampler_sample_passes_over_a_truncated_raw_image(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    raw = {"width": 2, "height": 2, "encoding": "rgb8", "step": 6}
+    with path.open("wb") as stream:
+        writer = McapWriter(stream, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.RawImage", "jsonschema", b"{}")
+        writer.add_channel(1, "/CAM_FRONT", "json", 1)
+        for log_time, data in ((0, "c2hvcnQ="), (1, "YWJjZGVmYWJjZGVm")):
+            message = json.dumps({**raw, "data": data}).encode()
+            writer.add_message(1, log_time, message, publish_time=log_time)
+        writer.finish()
+
+    with McapFile.open(path) as recording:
+        samples = list(SensorSampler(recording, {"/CAM_FRONT"}).sample(1))
+
+    assert [sample.log_time_ns for sample in samples] == [1]
+
+
 def test_sensor_sampler_without_matching_topics_is_empty(tmp_path: Path) -> None:
     path = tmp_path / "example.mcap"
     _write(path, [(0, "/gps/fix", {"latitude": 1.0, "longitude": 1.0})])

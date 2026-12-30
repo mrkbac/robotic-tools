@@ -304,6 +304,35 @@ def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:
     assert [preview["topic"] for preview in previews] == ["/CAM_FRONT"]
 
 
+def test_catalog_index_ignores_images_on_a_gps_topic(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    image = json.dumps({"format": "", "data": base64.b64encode(_png(4, 2)).decode()}).encode()
+    with recording.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
+        writer.add_schema(2, "foxglove.LocationFix", "jsonschema", b"{}")
+        writer.add_channel(1, "/CAM_FRONT", "json", 1)
+        writer.add_channel(2, "/CAM_BACK", "json", 1)
+        writer.add_channel(3, "/mixed", "json", 1)
+        writer.add_channel(4, "/mixed", "json", 2)
+        for second in range(20):
+            log_time = _START_NS + second * _SECOND_NS
+            writer.add_message(1, log_time, image, publish_time=log_time)
+            writer.add_message(2, log_time, image, publish_time=log_time)
+            fix = b'{"latitude": 1, "longitude": 1}'
+            is_fix = second < 2
+            writer.add_message(
+                4 if is_fix else 3, log_time, fix if is_fix else image, publish_time=log_time
+            )
+        writer.finish()
+
+    fields = _index(recording, tmp_path / "cache")
+
+    assert [preview["topic"] for preview in fields["previews"]] == ["/CAM_BACK", "/CAM_FRONT"]
+    assert fields["tracks"] == [{"topic": "/mixed", "points": [[1.0, 1.0]]}]
+
+
 def _write_video_recording(path: Path) -> None:
     """A 10 s H.264 stream at 10 Hz with a keyframe every second, next to a raw camera."""
     stream = subprocess.run(

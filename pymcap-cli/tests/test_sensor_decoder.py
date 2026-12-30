@@ -214,6 +214,12 @@ def test_create_sensor_decoder_json(
             b'{"latitude": 1' + b"0" * 400 + b"}",
         ),
         ("json", _schema("foxglove.RawImage", "jsonschema"), b'{"width": 1e999}'),
+        ("json", _schema("foxglove.LocationFix", "jsonschema"), b'{"longitude": 13.4}'),
+        (
+            "json",
+            _schema("foxglove.LocationFix", "jsonschema"),
+            b'{"latitude": null, "longitude": 13.4}',
+        ),
         (
             "cdr",
             Schema(

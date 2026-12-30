@@ -69,7 +69,7 @@ User-facing notes for releases.
 - The Digitalis catalog of `bridge serve` now has previews and GPS tracks for ROS 1 and
   protobuf recordings, and previews of video (`CompressedVideo`) and raw images. Before, only
   JPEG or PNG images in ROS 2 and JSON recordings had them. Previews are also spread
-  evenly over the recording. Video needs `ffmpeg` or the `video` extra.
+  evenly over the recording. Video needs the `video` extra.
   Each recording is indexed once more after the update.
 
 ### robo-ws-bridge

@@ -439,7 +439,7 @@ def test_csv_exporter_skips_blob_schemas_by_default():
     assert CsvExporter(include_blobs=True).accepts(channel, _Schema()) is True  # type: ignore[arg-type]
 
 
-def testraw_image_to_pil_honors_padded_row_step() -> None:
+def test_raw_image_to_pil_honors_padded_row_step() -> None:
     # 2x2 rgb8 with 4-byte-aligned step=8 (2 padding bytes per row)
     data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0])
     raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=8, data=data)
@@ -451,7 +451,7 @@ def testraw_image_to_pil_honors_padded_row_step() -> None:
 
 
 @pytest.mark.parametrize("step", [0, 2])
-def testraw_image_to_pil_reads_packed_rows_when_step_is_too_small(step: int, caplog) -> None:
+def test_raw_image_to_pil_reads_packed_rows_when_step_is_too_small(step: int, caplog) -> None:
     data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
     raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=step, data=data)
     img = raw_image_to_pil(raw_img)

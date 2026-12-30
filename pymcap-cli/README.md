@@ -1177,8 +1177,8 @@ It also prints a link that opens the same recordings as a catalog in
 [Digitalis](https://digitalis.marko.im/), with camera previews and GPS tracks. These come
 from ROS 1, ROS 2, protobuf, and JSON messages with the standard `sensor_msgs` and
 Foxglove schemas: `NavSatFix` and `LocationFix`, compressed and raw images, and
-`CompressedVideo`. Previews need the `image` extra, and video also needs `ffmpeg` on
-`PATH` or the `video` extra. They are read in the background and cached.
+`CompressedVideo`. Previews need the `image` extra, or the `video` extra to
+include video. They are read in the background and cached.
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted
