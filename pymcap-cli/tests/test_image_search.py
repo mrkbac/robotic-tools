@@ -270,18 +270,32 @@ def test_image_index_finds_the_right_recordings_over_many_blocks(
                 assert (best.fingerprint, best.log_time_ns) == (fingerprint, position * 60 * SECOND)
 
 
-def test_vector_store_replaces_vectors_of_another_model(
+def test_vector_store_keeps_the_vectors_of_another_model(
     store: VectorStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with monkeypatch.context() as context:
-        context.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
+    for model in ("one", "other"):
+        monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", model)
         _put(store, "scene-0061", _vectors(1, (1, CROPS)))
-        _put(store, "scene-0103", _vectors(1, (1, CROPS)))
-    _put(store, "scene-0061", _vectors(1, (1, CROPS)))
+    store.delete("scene-0061")
 
+    assert store.fingerprints() == set()
+    monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "one")
     assert store.fingerprints() == {"scene-0061"}
-    monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
-    assert store.fingerprints() == {"scene-0103"}
+
+
+def test_image_index_refresh_notices_a_file_that_was_made_again(tmp_path: Path) -> None:
+    path = tmp_path / "vectors.sqlite"
+    old, new = _vectors(1, (1, CROPS)), _vectors(2, (1, CROPS))
+    store = VectorStore(path)
+    _put(store, "scene-0061", old)
+    index = ImageIndex(store)
+    for file in tmp_path.iterdir():
+        file.unlink()
+    _put(VectorStore(path), "scene-0103", new)
+
+    index.refresh()
+
+    assert [hit.fingerprint for hit in index.search_image(new[0, 0], 5)] == ["scene-0103"]
 
 
 def test_vector_store_leaves_the_file_of_a_newer_version_alone(tmp_path: Path) -> None:

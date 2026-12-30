@@ -101,6 +101,14 @@ def test_fetch_model_file_removes_old_unfinished_downloads(tmp_path: Path) -> No
     assert young.exists()
 
 
+def test_fetch_model_file_replaces_a_damaged_one(tmp_path: Path) -> None:
+    file = _model_file(tmp_path, "model.onnx")
+    path = fetch_model_file(file, tmp_path / "models")
+    path.write_bytes(b"damaged")
+
+    assert fetch_model_file(file, tmp_path / "models").read_bytes() == b"model.onnx"
+
+
 def test_fetch_model_file_rejects_changed_content(tmp_path: Path) -> None:
     file = _model_file(tmp_path, "model.onnx", sha256="0" * 64)
 

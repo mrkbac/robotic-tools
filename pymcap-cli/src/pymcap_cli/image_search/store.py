@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -28,10 +29,11 @@ _SCHEMA_VERSION = 1
 
 # A recording's 1-bit vectors are one value, and so are its log times, because searching holds them
 # all in memory. The precise vectors are read only for the best frames.
-# AUTOINCREMENT: a replaced recording must get a new id, or an open index would miss the change.
+# Ids are random and never used twice, also not in a file that was deleted and made again: an open
+# index knows recordings by them.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS recording (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     model TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     bits BLOB NOT NULL,
@@ -116,20 +118,25 @@ class VectorStore:
             return {fingerprint for (fingerprint,) in rows}
 
     def put(self, fingerprint: str, recording: RecordingVectors) -> None:
-        """Store all of a recording at once, replacing what was there, also of other models."""
+        """Store all of a recording at once, replacing what was there.
+
+        Vectors of other models stay, because another version of pymcap-cli may use them.
+        """
         with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM recording WHERE fingerprint = ?", (fingerprint,))
+            self._delete(db, fingerprint)
             log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
-            recording_id = db.execute(
-                "INSERT INTO recording (model, fingerprint, bits, log_times_ns)"
-                " VALUES (?, ?, ?, ?)",
+            recording_id = secrets.randbits(63)
+            db.execute(
+                "INSERT INTO recording (id, model, fingerprint, bits, log_times_ns)"
+                " VALUES (?, ?, ?, ?, ?)",
                 (
+                    recording_id,
                     MODEL_VERSION,
                     fingerprint,
                     recording.bits.astype("<u8").tobytes(),
                     log_times_ns.tobytes(),
                 ),
-            ).lastrowid
+            )
             db.executemany(
                 "INSERT INTO frame VALUES (?, ?, ?, ?, ?)",
                 (
@@ -139,9 +146,14 @@ class VectorStore:
             )
 
     def delete(self, fingerprint: str) -> None:
-        """Forget a recording, for every model."""
         with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM recording WHERE fingerprint = ?", (fingerprint,))
+            self._delete(db, fingerprint)
+
+    def _delete(self, db: sqlite3.Connection, fingerprint: str) -> None:
+        db.execute(
+            "DELETE FROM recording WHERE fingerprint = ? AND model = ?",
+            (fingerprint, MODEL_VERSION),
+        )
 
     def recording_ids(self) -> set[int]:
         with closing(self._connect()) as db:
