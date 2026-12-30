@@ -5,196 +5,42 @@ Sampling mirrors Digitalis's local-folder catalog so served and local clips look
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import json
-import math
 import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING
 
-from mcap_ros2_support_fast.decoder import DecoderFactory as Ros2DecoderFactory
 from rich.markup import escape
-from small_mcap import JSONDecoderFactory, McapFile
+from small_mcap import McapFile
 
+from pymcap_cli.cmd.bridge._sensor_sampling import SensorSampler, sample_count
 from pymcap_cli.cmd.bridge._shared import console
-from pymcap_cli.exporters._common import normalize_schema_name
-from pymcap_cli.exporters.image_exporter import compressed_image_to_jpeg_thumbnail
+from pymcap_cli.core.sensor_decoder import GeoFix, SensorKind, sensor_kind
+from pymcap_cli.exporters.frame_image import decode_camera_image, has_video_support
+from pymcap_cli.exporters.image_exporter import has_pillow, image_to_jpeg_thumbnail
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
     from pathlib import Path
-
-    from small_mcap import Channel, ChunkIndex, Schema
 
     from pymcap_cli.cmd.bridge._library import JsonValue
 
-SAMPLE_INTERVAL_NS = 2_000_000_000
-MIN_SAMPLES = 8
-MAX_SAMPLES = 120
 MAX_IMAGE_TOPICS = 2
 PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
-_FIX_SCHEMAS = frozenset(
-    {"sensor_msgs/NavSatFix", "foxglove_msgs/LocationFix", "foxglove.LocationFix"}
-)
-_IMAGE_SCHEMAS = frozenset(
-    {"sensor_msgs/CompressedImage", "foxglove_msgs/CompressedImage", "foxglove.CompressedImage"}
-)
-_STATUS_NO_FIX = -1
-_CACHE_FORMAT = "catalog-index-v2"
+_CACHE_FORMAT = "catalog-index-v3"
 
 
 class IndexingStoppedError(Exception):
     """Raised inside an indexing job once its ``CatalogIndex`` is closed."""
 
 
-@runtime_checkable
-class _FixMessage(Protocol):
-    """A decoded ROS 2 ``NavSatFix`` or ``LocationFix``."""
-
-    latitude: float
-    longitude: float
-
-
-class _NavSatStatus(Protocol):
-    status: int
-
-
-@runtime_checkable
-class _NavSatFixMessage(_FixMessage, Protocol):
-    status: _NavSatStatus
-
-
-class _ImageMessage(Protocol):
-    """A decoded ROS 2 ``CompressedImage``."""
-
-    data: bytes
-
-
-# ROS 2 CDR messages decode to objects; JSON messages (foxglove schemas) decode to dicts.
-_DecodedFix: TypeAlias = "_FixMessage | dict[str, JsonValue]"
-_DecodedImage: TypeAlias = "_ImageMessage | dict[str, JsonValue]"
-
-
-def sample_count(duration_ns: int) -> int:
-    """One sample per ``SAMPLE_INTERVAL_NS`` of recording, within ``[MIN, MAX]_SAMPLES``."""
-    return min(MAX_SAMPLES, max(MIN_SAMPLES, math.floor(duration_ns / SAMPLE_INTERVAL_NS + 0.5)))
-
-
-def pick_chunks(
-    chunk_indexes: Sequence[ChunkIndex], channel_ids: Sequence[int], count: int
-) -> list[ChunkIndex]:
-    """Up to ``count`` chunks spread evenly over the chunks holding any of ``channel_ids``.
-
-    When the evenly spaced chunk lacks some channels, a neighbor within half the spacing that
-    has more of them is taken instead, so GPS and camera samples share a chunk where possible.
-    """
-
-    def coverage(chunk: ChunkIndex) -> int:
-        return sum(channel_id in chunk.message_index_offsets for channel_id in channel_ids)
-
-    chunks = sorted(
-        (chunk for chunk in chunk_indexes if coverage(chunk) > 0),
-        key=lambda chunk: chunk.message_start_time,
-    )
-    n = min(count, len(chunks))
-    if n == 0:
-        return []
-    spacing = len(chunks) / n
-    radius = math.floor(spacing / 2)
-    picked: list[int] = []
-    for i in range(n):
-        target = math.floor(i * spacing)
-        best = target
-        distance = 1
-        while distance <= radius and coverage(chunks[best]) < len(channel_ids):
-            for candidate in (target + distance, target - distance):
-                if 0 <= candidate < len(chunks) and coverage(chunks[candidate]) > coverage(
-                    chunks[best]
-                ):
-                    best = candidate
-            distance += 1
-        if best not in picked:
-            picked.append(best)
-    return [chunks[i] for i in picked]
-
-
-def fix_to_point(
-    latitude: float, longitude: float, status: int | None
-) -> tuple[float, float] | None:
-    """A ``(lon, lat)`` point rounded to ~1 m, or None for an unusable fix."""
-    if (
-        not math.isfinite(latitude)
-        or not math.isfinite(longitude)
-        or abs(latitude) > 90
-        or abs(longitude) > 180
-        or (latitude == 0 and longitude == 0)
-        or status == _STATUS_NO_FIX
-    ):
-        return None
-    return round(longitude, 5), round(latitude, 5)
-
-
 def ns_to_rfc3339(timestamp_ns: int) -> str:
     seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanoseconds:09d}Z"
-
-
-class _Decoders:
-    def __init__(self) -> None:
-        self._factories = (Ros2DecoderFactory(), JSONDecoderFactory())
-
-    def fix_decoder_for(
-        self, message_encoding: str, schema: Schema | None
-    ) -> Callable[[bytes | memoryview], _DecodedFix] | None:
-        for factory in self._factories:
-            if (decoder := factory.decoder_for(message_encoding, schema)) is not None:
-                return decoder
-        return None
-
-    def image_decoder_for(
-        self, message_encoding: str, schema: Schema | None
-    ) -> Callable[[bytes | memoryview], _DecodedImage] | None:
-        for factory in self._factories:
-            if (decoder := factory.decoder_for(message_encoding, schema)) is not None:
-                return decoder
-        return None
-
-
-def _fix_to_point(decoded: _DecodedFix) -> tuple[float, float] | None:
-    if isinstance(decoded, dict):
-        latitude, longitude = decoded.get("latitude"), decoded.get("longitude")
-        status = decoded.get("status")
-        status = status.get("status") if isinstance(status, dict) else None
-    elif isinstance(decoded, _FixMessage):
-        latitude, longitude = decoded.latitude, decoded.longitude
-        status = decoded.status.status if isinstance(decoded, _NavSatFixMessage) else None
-    else:
-        return None
-    if not isinstance(latitude, int | float) or not isinstance(longitude, int | float):
-        return None
-    if status is not None and not isinstance(status, int):
-        return None
-    return fix_to_point(float(latitude), float(longitude), status)
-
-
-def _frame_data(decoded: _DecodedImage) -> bytes:
-    if not isinstance(decoded, dict):
-        return bytes(decoded.data)
-    data = decoded.get("data")
-    try:
-        return base64.b64decode(data) if isinstance(data, str) else b""
-    except binascii.Error:
-        return b""
-
-
-def _schema_name(schema: Schema | None) -> str:
-    return "" if schema is None else normalize_schema_name(schema.name)
 
 
 def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
@@ -232,6 +78,27 @@ def _topics(recording: McapFile) -> list[JsonValue]:
     return [topics[name] for name in sorted(topics)]
 
 
+def _camera_topics(recording: McapFile) -> list[str]:
+    """The busiest cameras, which skips low rate copies such as throttled streams.
+
+    Raw images come last: they are often another copy of a compressed topic.
+    """
+    summary = recording.summary
+    assert summary is not None
+    counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
+    kinds = {SensorKind.COMPRESSED_IMAGE, SensorKind.RAW_IMAGE}
+    if has_video_support():
+        kinds.add(SensorKind.VIDEO)
+    ranks: dict[str, tuple[bool, int]] = {}
+    for channel in summary.channels.values():
+        kind = sensor_kind(summary.schemas.get(channel.schema_id))
+        if kind in kinds:
+            _, messages = ranks.get(channel.topic, (False, 0))
+            is_raw = kind is SensorKind.RAW_IMAGE
+            ranks[channel.topic] = (is_raw, messages - counts.get(channel.id, 0))
+    return sorted(ranks, key=lambda topic: (ranks[topic], topic))[:MAX_IMAGE_TOPICS]
+
+
 def _sample(
     recording: McapFile,
     out_dir: Path,
@@ -247,107 +114,47 @@ def _sample(
     """
     summary = recording.summary
     assert summary is not None
-    decoders = _Decoders()
-    counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
-
-    schema_by_channel = {
-        channel.id: _schema_name(summary.schemas.get(channel.schema_id))
+    cameras = _camera_topics(recording) if has_previews else []
+    gps = {
+        channel.topic
         for channel in summary.channels.values()
+        if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.FIX
     }
+    sampler = SensorSampler(recording, {*gps, *cameras})
 
-    def is_sampled(channel: Channel) -> bool:
-        if schema_by_channel[channel.id] not in _FIX_SCHEMAS | _IMAGE_SCHEMAS:
-            return False
-        schema = summary.schemas.get(channel.schema_id)
-        return decoders.fix_decoder_for(channel.message_encoding, schema) is not None
-
-    channels = [channel for channel in summary.channels.values() if is_sampled(channel)]
-    gps = [channel for channel in channels if schema_by_channel[channel.id] in _FIX_SCHEMAS]
-    image_messages: dict[str, int] = {}
-    for channel in channels if has_previews else ():
-        if schema_by_channel[channel.id] in _IMAGE_SCHEMAS:
-            image_messages[channel.topic] = image_messages.get(channel.topic, 0) + counts.get(
-                channel.id, 0
-            )
-    cameras = sorted(image_messages, key=lambda topic: (-image_messages[topic], topic))[
-        :MAX_IMAGE_TOPICS
-    ]
-    sampled = [*gps, *(channel for channel in channels if channel.topic in cameras)]
-    channel_ids = [channel.id for channel in sampled]
-    topics = {channel.topic for channel in sampled}
-    relevant = [
-        chunk
-        for chunk in summary.chunk_indexes
-        if any(channel_id in chunk.message_index_offsets for channel_id in channel_ids)
-    ]
-    if not relevant:
-        return {}
-    start_ns = min(chunk.message_start_time for chunk in relevant)
-    end_ns = max(chunk.message_end_time for chunk in relevant)
-    chunks = pick_chunks(relevant, channel_ids, sample_count(end_ns - start_ns))
-
-    points: dict[str, list[list[float]]] = {channel.topic: [] for channel in gps}
-    frames: dict[str, list[tuple[int, bytes]]] = {topic: [] for topic in cameras}
-    for chunk in chunks:
+    points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
+    rendered: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
+    first_ns: dict[str, int] = {}
+    for sample in sampler.sample(sample_count(sampler.duration_ns)):
         if stop.is_set():
             raise IndexingStoppedError
-        done: set[str] = set()
-        for schema, channel, message in recording.read_message(
-            lambda channel, _schema: channel.id in channel_ids,
-            start_time_ns=chunk.message_start_time,
-            end_time_ns=chunk.message_end_time + 1,
-        ):
-            if channel.topic in done:
-                continue
-            if channel.topic in points:
-                fix_decoder = decoders.fix_decoder_for(channel.message_encoding, schema)
-                assert fix_decoder is not None
-                point = _fix_to_point(fix_decoder(message.data))
-                if point is None:
-                    continue  # a later fix in this chunk may be valid
-                track = points[channel.topic]
-                if not track or track[-1] != list(point):
-                    track.append(list(point))
-            else:
-                image_decoder = decoders.image_decoder_for(channel.message_encoding, schema)
-                assert image_decoder is not None
-                data = _frame_data(image_decoder(message.data))
-                if not data:
-                    continue
-                frames[channel.topic].append((message.log_time, data))
-            done.add(channel.topic)
-            if len(done) == len(topics):
-                break
+        if isinstance(sample.message, GeoFix):
+            track = points[sample.topic]
+            point = [round(sample.message.longitude, 5), round(sample.message.latitude, 5)]
+            if not track or track[-1] != point:
+                track.append(point)
+            continue
+        try:
+            image = decode_camera_image(sample.message)
+        except (OSError, ValueError):
+            continue  # frames that fail to decode are left out
+        frames = rendered[sample.topic]
+        name = f"{cameras.index(sample.topic)}/{len(frames):03d}.jpg"
+        (out_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (out_dir / name).write_bytes(image_to_jpeg_thumbnail(image, PREVIEW_WIDTH))
+        origin = first_ns.setdefault(sample.topic, sample.log_time_ns)
+        offset_ns = sample.log_time_ns - (origin if origin_ns is None else origin_ns)
+        frames.append({"offset": round(offset_ns / 1e9, 3), "url": f"{url_prefix}/{name}"})
 
     fields: dict[str, JsonValue] = {}
-    tracks = [{"topic": topic, "points": points[topic]} for topic in sorted(points)]
-    if tracks := [track for track in tracks if track["points"]]:
+    if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
         fields["tracks"] = tracks
-    previews: list[JsonValue] = []
-    for camera_index, topic in enumerate(cameras):
-        rendered: list[JsonValue] = []
-        for log_time_ns, data in frames[topic]:
-            if stop.is_set():
-                raise IndexingStoppedError
-            try:
-                jpeg = compressed_image_to_jpeg_thumbnail(data, PREVIEW_WIDTH)
-            except (OSError, ValueError):
-                continue  # frames that fail to decode are left out
-            name = f"{camera_index}/{len(rendered):03d}.jpg"
-            (out_dir / name).parent.mkdir(parents=True, exist_ok=True)
-            (out_dir / name).write_bytes(jpeg)
-            origin = frames[topic][0][0] if origin_ns is None else origin_ns
-            rendered.append(
-                {"offset": round((log_time_ns - origin) / 1e9, 3), "url": f"{url_prefix}/{name}"}
-            )
-        if rendered:
-            previews.append({"topic": topic, "frames": rendered})
+    previews: list[JsonValue] = [
+        {"topic": topic, "frames": frames} for topic, frames in rendered.items() if frames
+    ]
     if previews:
         fields["previews"] = previews
-        first = previews[0]
-        assert isinstance(first, dict)
-        first_frames = first["frames"]
-        assert isinstance(first_frames, list)
+        first_frames = next(frames for frames in rendered.values() if frames)
         thumbnail = first_frames[len(first_frames) // 4]
         assert isinstance(thumbnail, dict)
         fields["thumbnail"] = thumbnail["url"]
@@ -385,16 +192,6 @@ def index_recording(
         return fields
 
 
-def _has_pillow() -> bool:
-    try:
-        compressed_image_to_jpeg_thumbnail(b"", PREVIEW_WIDTH)
-    except ImportError:
-        return False
-    except (OSError, ValueError):
-        return True
-    return True
-
-
 class CatalogIndex:
     """Index recordings in the background and cache each one by path, size and mtime."""
 
@@ -407,11 +204,21 @@ class CatalogIndex:
         self._failed: set[str] = set()
         self._done = 0
         self._stop = threading.Event()
-        # Previews depend on Pillow, so an index made without it is redone once it is installed.
-        self._has_previews = _has_pillow()
-        self._format = f"{_CACHE_FORMAT}-{'previews' if self._has_previews else 'no-previews'}"
+        # Previews depend on optional tools, so an index made without them is redone once
+        # they are installed.
+        self._has_previews = has_pillow()
+        previews = "no-previews"
         if not self._has_previews:
-            console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli[bridge,image]")
+            console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli\\[bridge,image]")
+        elif has_video_support():
+            previews = "video-previews"
+        else:
+            previews = "previews"
+            console.print(
+                "[yellow]Catalog previews of video need ffmpeg:[/] install it, "
+                "or use pymcap-cli\\[bridge,video]"
+            )
+        self._format = f"{_CACHE_FORMAT}-{previews}"
 
     def get(self, path: Path, label: str) -> dict[str, JsonValue] | None:
         """Cached fields for ``path``, or None while it is (re)indexed in the background."""

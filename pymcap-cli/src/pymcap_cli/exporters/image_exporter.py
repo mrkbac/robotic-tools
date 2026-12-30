@@ -45,11 +45,20 @@ _IMAGE_SCHEMAS: frozenset[str] = _COMPRESSED_IMAGE_SCHEMAS | _RAW_IMAGE_SCHEMAS
 class _RawImage(Protocol):
     """Structural shape of a decoded ROS ``sensor_msgs/Image`` message."""
 
-    width: int
-    height: int
-    encoding: str
-    step: int
-    data: bytes
+    @property
+    def width(self) -> int: ...
+
+    @property
+    def height(self) -> int: ...
+
+    @property
+    def encoding(self) -> str: ...
+
+    @property
+    def step(self) -> int: ...
+
+    @property
+    def data(self) -> bytes: ...
 
 
 _IMAGE_FORMATS: dict[str, tuple[str, str]] = {
@@ -139,21 +148,28 @@ def _resolve_raw_encoder(
     return extension, encode
 
 
-def _decode_compressed_image(data: bytes) -> PILImage:
+def decode_compressed_image(data: bytes) -> PILImage:
     """Decode compressed image bytes via Pillow into an RGB ``PIL.Image``."""
     return _pil_image().open(io.BytesIO(data)).convert("RGB")
 
 
-def compressed_image_to_jpeg_thumbnail(data: bytes, width: int) -> bytes:
-    """Decode a compressed image and re-encode it as a JPEG scaled to ``width`` pixels."""
-    image = _decode_compressed_image(data)
+def has_pillow() -> bool:
+    try:
+        _pil_image()
+    except ImportError:
+        return False
+    return True
+
+
+def image_to_jpeg_thumbnail(image: PILImage, width: int) -> bytes:
+    """Encode ``image`` as a JPEG scaled to ``width`` pixels."""
     height = max(1, round(image.height * width / image.width))
     buf = io.BytesIO()
     image.resize((width, height)).save(buf, format="JPEG", quality=75)
     return buf.getvalue()
 
 
-def _raw_image_to_pil(message: _RawImage) -> PILImage:
+def raw_image_to_pil(message: _RawImage) -> PILImage:
     """Build a PIL Image from a ROS ``sensor_msgs/Image`` message."""
     width = message.width
     height = message.height
@@ -220,7 +236,7 @@ class _CompressedImageWriter:
                 with path.open("wb") as fh:
                     encode = self._encode
                     assert encode is not None
-                    fh.write(encode(_decode_compressed_image(data)))
+                    fh.write(encode(decode_compressed_image(data)))
                 return
 
         path = unique_message_path(self.dir_path, int(msg.message.log_time), ext, self._used_counts)
@@ -245,7 +261,7 @@ class _RawImageWriter:
         if self._extension is None or self._encode is None:
             self._extension, self._encode = _resolve_raw_encoder(self._raw_format)
 
-        img = _raw_image_to_pil(msg.decoded_message)
+        img = raw_image_to_pil(msg.decoded_message)
         path = unique_message_path(
             self.dir_path,
             int(msg.message.log_time),
