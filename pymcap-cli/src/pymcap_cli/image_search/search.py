@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,7 +16,7 @@ from pymcap_cli.image_search.model import CROPS, load_centers, normalize
 from pymcap_cli.image_search.store import BIT_WORDS, RecordingBits
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterable
 
     from numpy.typing import NDArray
 
@@ -26,6 +29,10 @@ _CANDIDATES_PER_SCENE = 10
 # Hits closer together show the same scene.
 _SCENE_NS = 10_000_000_000
 _SCAN_FRAMES = 50_000
+# Recordings are held in blocks of at least this many frames: few enough to scan quickly, and small
+# enough that adding a recording copies little.
+_BLOCK_FRAMES = 50_000
+_MAX_THREADS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,12 +45,20 @@ class ImageHit:
 
 
 @dataclass(frozen=True, slots=True)
-class _Snapshot:
+class _Block:
     recordings: list[RecordingBits]
     bits: NDArray[np.uint64]
+    """Of all recordings, one after the other."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    blocks: list[_Block]
+    recordings: list[RecordingBits]
+    """Of all blocks."""
     log_times_ns: NDArray[np.int64]
     starts: NDArray[np.int64]
-    """Where each recording starts in the arrays."""
+    """The row of each recording's first frame, counted over all blocks."""
 
     def find_owners(self, rows: NDArray[np.intp]) -> NDArray[np.intp]:
         """The index of the recording of each row."""
@@ -51,19 +66,40 @@ class _Snapshot:
         return np.searchsorted(self.starts, rows, side="right") - 1
 
 
-def _create_snapshot(recordings: list[RecordingBits]) -> _Snapshot:
+def _create_block(recordings: list[RecordingBits]) -> _Block:
     # Views into one array, so that no recording's bits are held twice.
     empty = np.empty((0, CROPS, BIT_WORDS), np.uint64)
     bits = np.concatenate([empty, *(recording.bits for recording in recordings)])
+    ends = np.cumsum([0, *(len(recording.bits) for recording in recordings)])
+    views = [
+        RecordingBits(recording.id, recording.fingerprint, bits[start:end], recording.log_times_ns)
+        for recording, start, end in zip(recordings, ends[:-1], ends[1:], strict=True)
+    ]
+    return _Block(views, bits)
+
+
+def _create_blocks(recordings: Iterable[RecordingBits]) -> list[_Block]:
+    blocks: list[_Block] = []
+    group: list[RecordingBits] = []
+    frames = 0
+    for recording in recordings:
+        group.append(recording)
+        frames += len(recording.bits)
+        if frames >= _BLOCK_FRAMES:
+            blocks.append(_create_block(group))
+            group, frames = [], 0
+    if group:
+        blocks.append(_create_block(group))
+    return blocks
+
+
+def _create_snapshot(blocks: list[_Block]) -> _Snapshot:
+    recordings = [recording for block in blocks for recording in block.recordings]
     ends = np.cumsum([0, *(len(recording.bits) for recording in recordings)], dtype=np.int64)
     log_times_ns = np.concatenate(
         [np.empty(0, np.int64), *(recording.log_times_ns for recording in recordings)]
     )
-    views = [
-        RecordingBits(recording.id, recording.fingerprint, bits[start:end], log_times_ns[start:end])
-        for recording, start, end in zip(recordings, ends[:-1], ends[1:], strict=True)
-    ]
-    return _Snapshot(views, bits, log_times_ns, ends[:-1])
+    return _Snapshot(blocks, recordings, log_times_ns, ends[:-1])
 
 
 def _count_different_bits(
@@ -111,6 +147,7 @@ class ImageIndex:
         self._store = store
         self._centers = load_centers()
         self._refresh_lock = threading.Lock()
+        self._threads = ThreadPoolExecutor(min(os.cpu_count() or 1, _MAX_THREADS))
         self._snapshot = _create_snapshot([])
         self.refresh()
 
@@ -118,10 +155,19 @@ class ImageIndex:
         """Take over what was added to and deleted from the store since the last time."""
         with self._refresh_lock:
             stored = self._store.recording_ids()
-            kept = [recording for recording in self._snapshot.recordings if recording.id in stored]
-            added = stored - {recording.id for recording in kept}
-            if added or len(kept) < len(self._snapshot.recordings):
-                self._snapshot = _create_snapshot([*kept, *self._store.read_bits(sorted(added))])
+            known = {recording.id for recording in self._snapshot.recordings}
+            if stored == known:
+                return
+            blocks: list[_Block] = []
+            rest: list[RecordingBits] = []
+            for block in self._snapshot.blocks:
+                kept = [recording for recording in block.recordings if recording.id in stored]
+                if len(kept) == len(block.recordings) and len(block.bits) >= _BLOCK_FRAMES:
+                    blocks.append(block)
+                else:
+                    rest += kept
+            added = self._store.read_bits(sorted(stored - known))
+            self._snapshot = _create_snapshot([*blocks, *_create_blocks(chain(rest, added))])
 
     def search_text(
         self,
@@ -154,7 +200,11 @@ class ImageIndex:
         fingerprints: Collection[str] | None,
     ) -> list[ImageHit]:
         snapshot = self._snapshot
-        different = _count_different_bits(snapshot.bits, vectors_to_bits(vector, center))
+        wanted = vectors_to_bits(vector, center)
+        per_block = self._threads.map(
+            lambda block: _count_different_bits(block.bits, wanted), snapshot.blocks
+        )
+        different = np.concatenate([np.empty(0, np.int32), *per_block])
         rows = np.arange(len(different))
         if fingerprints is not None:
             is_wanted = [recording.fingerprint in fingerprints for recording in snapshot.recordings]
