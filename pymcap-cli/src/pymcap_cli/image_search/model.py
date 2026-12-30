@@ -1,0 +1,293 @@
+"""SigLIP 2 (ViT-B/32, 256 px): turns pictures and texts into vectors that can be compared."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import importlib.resources
+import importlib.util
+import logging
+import os
+import tempfile
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+import numpy as np
+import onnxruntime as ort
+from PIL import Image
+from platformdirs import user_cache_dir
+from tokenizers import Tokenizer
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
+
+Device = Literal["auto", "cpu", "gpu"]
+
+# Stored with every vector. Change it with the weights, the crops, or the preprocessing: vectors of
+# different versions cannot be compared.
+MODEL_VERSION = "siglip2-b32-256/quarters/1"
+DIMENSIONS = 768
+CROPS = 5
+"""The whole picture, then its four quarters, which find small objects."""
+
+_IMAGE_SIZE = 256
+_MAX_TOKENS = 64
+_DOWNLOAD_CHUNK = 1 << 20
+_DOWNLOAD_TIMEOUT = 60
+_GPU_PROVIDERS = {"CUDAExecutionProvider": "CUDA", "CoreMLExecutionProvider": "Core ML"}
+_MIN_CHECK_SIMILARITY = 0.98
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelFile:
+    name: str
+    url: str
+    sha256: str
+
+
+_HUGGING_FACE = (
+    "https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX/resolve/"
+    "7efccb86b5b6601bfe9e14326e1c11b40b68d44c"
+)
+IMAGE_MODEL = ModelFile(
+    "image-fp16.onnx",
+    f"{_HUGGING_FACE}/onnx/vision_model_fp16.onnx",
+    "44fcd984cf4ac4baba5b4776192c0b141a120c6981df49732c681d4fe8ddc718",
+)
+# Three times faster on CPUs. Not the int8 file on Hugging Face, whose vectors are far off: here the
+# second MLP layers of blocks 0, 5 and 9 stay float, so the vectors match those of IMAGE_MODEL.
+IMAGE_MODEL_CPU = ModelFile(
+    "image-int8.onnx",
+    "https://github.com/mrkbac/robotic-tools/releases/download/image-search-model-1/"
+    "siglip2-b32-256-vision-int8.onnx",
+    "4d818a3351dcff1745c2ee6ee52be4ad09bced9c9d0d0d4120fb75c02868d610",
+)
+TEXT_MODEL = ModelFile(
+    "text-int8.onnx",
+    f"{_HUGGING_FACE}/onnx/text_model_int8.onnx",
+    "a65f51ba64196b88b58566de1ac8dcc09437701c02094606da70fad27723fbb7",
+)
+TOKENIZER = ModelFile(
+    "tokenizer.json",
+    f"{_HUGGING_FACE}/tokenizer.json",
+    "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+)
+
+
+def default_model_dir() -> Path:
+    return Path(user_cache_dir("pymcap-cli")) / "image-search-models"
+
+
+def fetch_model_file(file: ModelFile, directory: Path) -> Path:
+    """The local path of ``file``, downloaded and checked first if it is missing.
+
+    Raises OSError if the download fails or its content is not the expected one.
+    """
+    path = directory / f"{file.sha256[:12]}-{file.name}"
+    if path.is_file():
+        return path
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    descriptor, tmp_name = tempfile.mkstemp(dir=directory, suffix=".part")
+    tmp_path = Path(tmp_name)
+    try:
+        with (
+            os.fdopen(descriptor, "wb") as output,
+            urllib.request.urlopen(file.url, timeout=_DOWNLOAD_TIMEOUT) as response,  # noqa: S310
+        ):
+            while chunk := response.read(_DOWNLOAD_CHUNK):
+                digest.update(chunk)
+                output.write(chunk)
+        if digest.hexdigest() != file.sha256:
+            raise OSError(f"downloaded {file.name} is damaged or was changed: {file.url}")
+        tmp_path.replace(path)
+    except http.client.HTTPException as exc:
+        raise OSError(f"download of {file.name} broke off: {exc!r}") from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return path
+
+
+def normalize(vectors: NDArray[np.float32]) -> NDArray[np.float32]:
+    return vectors / np.linalg.norm(vectors, axis=-1, keepdims=True)
+
+
+def _read_reference_vectors() -> NDArray[np.float32]:
+    """Average image vector, average text vector, and the vector of the check picture.
+
+    The averages come from 10,000 crops of COCO and BDD100K pictures and from 1,105 texts.
+    """
+    resource = importlib.resources.files("pymcap_cli.image_search") / "reference_vectors.bin"
+    return np.frombuffer(resource.read_bytes(), "<f2").reshape(3, DIMENSIONS).astype(np.float32)
+
+
+@dataclass(frozen=True, slots=True)
+class Centers:
+    """The average image and text vector: the zero points when a number is cut down to one bit."""
+
+    image: NDArray[np.float32]
+    text: NDArray[np.float32]
+
+
+def load_centers() -> Centers:
+    image, text, _ = _read_reference_vectors()
+    return Centers(image, text)
+
+
+def load_check_vector() -> NDArray[np.float32]:
+    return normalize(_read_reference_vectors()[2])
+
+
+def _create_session_options(threads: int) -> ort.SessionOptions:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = threads
+    options.log_severity_level = 3
+    return options
+
+
+def _find_webgpu_device() -> ort.OrtEpDevice | None:
+    """The GPU of the separate WebGPU package, if that is installed and finds one."""
+    if importlib.util.find_spec("onnxruntime_ep_webgpu") is None:
+        return None
+    import onnxruntime_ep_webgpu  # noqa: PLC0415  # ty: ignore[import-not-found]  # optional
+
+    name = onnxruntime_ep_webgpu.get_ep_name()
+    # Registering a library twice is an error.
+    if not any(device.ep_name == name for device in ort.get_ep_devices()):
+        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
+    return next(
+        (
+            device
+            for device in ort.get_ep_devices()
+            if device.ep_name == name and device.device.type == ort.OrtHardwareDeviceType.GPU
+        ),
+        None,
+    )
+
+
+def _create_check_picture() -> Image.Image:
+    rows, columns = np.mgrid[0:_IMAGE_SIZE, 0:_IMAGE_SIZE]
+    pixels = np.stack([rows, columns, (rows // 32 + columns // 32) % 2 * 255], axis=-1)
+    return Image.fromarray(pixels.astype(np.uint8))
+
+
+class ImageModel:
+    """Turns pictures into vectors, on the GPU if there is a working one and ``device`` allows it.
+
+    Raises OSError if the model can't be downloaded, and ValueError if ``device`` is "gpu" but no
+    GPU can be used.
+    """
+
+    def __init__(
+        self, *, device: Device = "auto", threads: int = 0, model_dir: Path | None = None
+    ) -> None:
+        self._model_dir = model_dir if model_dir is not None else default_model_dir()
+        self._threads = threads
+        self._is_gpu_required = device == "gpu"
+        if device != "cpu" and self._use_gpu():
+            return
+        if device == "gpu":
+            raise ValueError("no usable GPU found")
+        self.device_name = "CPU"
+        self._session = ort.InferenceSession(
+            str(self._fetch_cpu_model()),
+            _create_session_options(threads),
+            providers=["CPUExecutionProvider"],
+        )
+
+    def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
+        """Unit vectors, shaped (images, CROPS, DIMENSIONS)."""
+        crops = []
+        for image in images:
+            rgb = image.convert("RGB")
+            width, height = rgb.size
+            x, y = width // 2, height // 2
+            for box in (
+                (0, 0, width, height),
+                (0, 0, x, y),
+                (x, 0, width, y),
+                (0, y, x, height),
+                (x, y, width, height),
+            ):
+                crop = rgb.resize((_IMAGE_SIZE, _IMAGE_SIZE), Image.Resampling.BICUBIC, box=box)
+                crops.append(np.asarray(crop, np.float32))
+        pixels = (np.stack(crops) / 127.5 - 1).transpose(0, 3, 1, 2)
+        output = self._session.run(["pooler_output"], {"pixel_values": pixels})[0]
+        return normalize(np.asarray(output, np.float32)).reshape(len(images), CROPS, DIMENSIONS)
+
+    def _use_gpu(self) -> bool:
+        available = ort.get_available_providers()
+        for provider, name in _GPU_PROVIDERS.items():
+            if provider in available and self._try_gpu(name, provider=provider):
+                return True
+        try:
+            webgpu = _find_webgpu_device()
+        except (ImportError, RuntimeError) as exc:
+            logger.warning("WebGPU can't be used: %s", exc)
+            return False
+        return webgpu is not None and self._try_gpu("WebGPU", webgpu=webgpu)
+
+    def _try_gpu(
+        self, name: str, *, provider: str | None = None, webgpu: ort.OrtEpDevice | None = None
+    ) -> bool:
+        """Start on this GPU, and keep it only if it computes a known vector right."""
+        try:
+            path = str(fetch_model_file(IMAGE_MODEL, self._model_dir))
+        except OSError as exc:
+            if self._is_gpu_required:
+                raise
+            logger.warning("%s is not used, its model can't be loaded: %s", name, exc)
+            return False
+        options = _create_session_options(self._threads)
+        try:
+            if webgpu is not None:
+                options.add_provider_for_devices([webgpu], {})
+            providers = [provider, "CPUExecutionProvider"] if provider is not None else None
+            self._session = ort.InferenceSession(path, options, providers=providers)
+            # onnxruntime quietly takes the CPU if it can't load a provider's libraries.
+            if provider is not None and provider not in self._session.get_providers():
+                return False
+            similarity = float(self.embed([_create_check_picture()])[0, 0] @ load_check_vector())
+        # onnxruntime's own errors have no common base class but Exception.
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("%s can't be used: %s", name, exc)
+            return False
+        if not similarity > _MIN_CHECK_SIMILARITY:
+            logger.warning("%s is not used, it computes wrong results", name)
+            return False
+        self.device_name = name
+        return True
+
+    def _fetch_cpu_model(self) -> Path:
+        try:
+            return fetch_model_file(IMAGE_MODEL_CPU, self._model_dir)
+        except OSError as exc:
+            logger.warning("Using the slower image model, the fast one can't be loaded: %s", exc)
+            return fetch_model_file(IMAGE_MODEL, self._model_dir)
+
+
+class TextModel:
+    """Turns search texts, in many languages, into vectors comparable with those of pictures."""
+
+    def __init__(self, *, threads: int = 0, model_dir: Path | None = None) -> None:
+        directory = model_dir if model_dir is not None else default_model_dir()
+        self._tokenizer = Tokenizer.from_file(str(fetch_model_file(TOKENIZER, directory)))
+        self._session = ort.InferenceSession(
+            str(fetch_model_file(TEXT_MODEL, directory)),
+            _create_session_options(threads),
+            providers=["CPUExecutionProvider"],
+        )
+
+    def embed(self, text: str) -> NDArray[np.float32]:
+        """The unit vector of ``text``. The model was trained on lowercase texts."""
+        tokens = self._tokenizer.encode(text.lower()).ids[:_MAX_TOKENS]
+        padded = np.zeros((1, _MAX_TOKENS), np.int64)
+        padded[0, : len(tokens)] = tokens
+        output = self._session.run(["pooler_output"], {"input_ids": padded})[0]
+        return normalize(np.asarray(output, np.float32))[0]

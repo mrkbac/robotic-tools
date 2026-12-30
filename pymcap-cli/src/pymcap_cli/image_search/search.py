@@ -1,0 +1,189 @@
+"""Finds the moments whose pictures match a text or another picture best."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pymcap_cli.image_search.embed import vectors_to_bits
+from pymcap_cli.image_search.model import CROPS, load_centers, normalize
+from pymcap_cli.image_search.store import BIT_WORDS, RecordingBits
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from numpy.typing import NDArray
+
+    from pymcap_cli.image_search.store import VectorStore
+
+# Frames that are compared precisely. 1,000 already find 99% of the true best 20 among 4,400 frames.
+_CANDIDATES = 5000
+# Of those, from one scene. Otherwise a long stop at the right place would crowd out the rest.
+_CANDIDATES_PER_SCENE = 10
+# Hits closer together show the same scene.
+_SCENE_NS = 10_000_000_000
+_SCAN_FRAMES = 50_000
+
+
+@dataclass(frozen=True, slots=True)
+class ImageHit:
+    content_id: str
+    topic: str
+    log_time_ns: int
+    score: float
+    """Only good for ordering: even a perfect match of a text stays far below 1."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    recordings: list[RecordingBits]
+    bits: NDArray[np.uint64]
+    log_times_ns: NDArray[np.int64]
+    starts: NDArray[np.int64]
+    """Where each recording starts in the arrays."""
+
+    def find_owners(self, rows: NDArray[np.intp]) -> NDArray[np.intp]:
+        """The index of the recording of each row."""
+        # The last one to start at or before the row; "right" steps over empty recordings.
+        return np.searchsorted(self.starts, rows, side="right") - 1
+
+
+def _create_snapshot(recordings: list[RecordingBits]) -> _Snapshot:
+    # Views into one array, so that no recording's bits are held twice.
+    empty = np.empty((0, CROPS, BIT_WORDS), np.uint64)
+    bits = np.concatenate([empty, *(recording.bits for recording in recordings)])
+    ends = np.cumsum([0, *(len(recording.bits) for recording in recordings)], dtype=np.int64)
+    log_times_ns = np.concatenate(
+        [np.empty(0, np.int64), *(recording.log_times_ns for recording in recordings)]
+    )
+    views = [
+        RecordingBits(recording.id, recording.content_id, bits[start:end], log_times_ns[start:end])
+        for recording, start, end in zip(recordings, ends[:-1], ends[1:], strict=True)
+    ]
+    return _Snapshot(views, bits, log_times_ns, ends[:-1])
+
+
+def _count_different_bits(
+    bits: NDArray[np.uint64], wanted: NDArray[np.uint64]
+) -> NDArray[np.int32]:
+    """Per frame, for the whole picture plus its best quarter."""
+    different = np.empty(len(bits), np.int32)
+    for start in range(0, len(bits), _SCAN_FRAMES):
+        part = np.bitwise_count(bits[start : start + _SCAN_FRAMES] ^ wanted)
+        per_crop = part.sum(axis=-1, dtype=np.int32)
+        different[start : start + _SCAN_FRAMES] = per_crop[:, 0] + per_crop[:, 1:].min(axis=1)
+    return different
+
+
+def _choose_candidates(
+    snapshot: _Snapshot, rows: NDArray[np.intp], different: NDArray[np.int32]
+) -> NDArray[np.intp]:
+    """Up to ``_CANDIDATES`` of ``rows`` that differ least, but only a few of each scene."""
+    if len(rows) <= _CANDIDATES:
+        return rows
+    pool = _CANDIDATES
+    while True:
+        best = np.argpartition(different, pool)[:pool] if pool < len(rows) else np.arange(len(rows))
+        best = rows[best[np.argsort(different[best], kind="stable")]]
+        scenes = snapshot.log_times_ns[best] // _SCENE_NS
+        owners = snapshot.find_owners(best)
+        # Sorted by scene, best first within each: a row is one too many if the one that many places
+        # before it is still from the same scene.
+        order = np.lexsort((np.arange(len(best)), scenes, owners))
+        scenes, owners = scenes[order], owners[order]
+        is_kept = np.ones(len(best), bool)
+        is_kept[order[_CANDIDATES_PER_SCENE:]] = (
+            scenes[_CANDIDATES_PER_SCENE:] != scenes[:-_CANDIDATES_PER_SCENE]
+        ) | (owners[_CANDIDATES_PER_SCENE:] != owners[:-_CANDIDATES_PER_SCENE])
+        chosen = best[is_kept]
+        if len(chosen) >= _CANDIDATES or pool >= len(rows):
+            return chosen[:_CANDIDATES]
+        pool *= 4
+
+
+class ImageIndex:
+    """Searches a store. Holds 488 bytes per frame in memory, and may be used from any thread."""
+
+    def __init__(self, store: VectorStore) -> None:
+        self._store = store
+        self._centers = load_centers()
+        self._refresh_lock = threading.Lock()
+        self._snapshot = _create_snapshot([])
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Take over what was added to and deleted from the store since the last time."""
+        with self._refresh_lock:
+            stored = self._store.recording_ids()
+            kept = [recording for recording in self._snapshot.recordings if recording.id in stored]
+            added = stored - {recording.id for recording in kept}
+            if added or len(kept) < len(self._snapshot.recordings):
+                self._snapshot = _create_snapshot([*kept, *self._store.read_bits(sorted(added))])
+
+    def search_text(
+        self, vector: NDArray[np.float32], limit: int, *, content_ids: Collection[str] | None = None
+    ) -> list[ImageHit]:
+        """The best moments for the vector of a text, the best first, one per scene.
+
+        ``content_ids`` limits the search to these recordings.
+        """
+        return self._search(vector, self._centers.text, limit, content_ids)
+
+    def search_image(
+        self, vector: NDArray[np.float32], limit: int, *, content_ids: Collection[str] | None = None
+    ) -> list[ImageHit]:
+        """Like ``search_text``, for the vector of a whole picture."""
+        return self._search(vector, self._centers.image, limit, content_ids)
+
+    def _search(
+        self,
+        vector: NDArray[np.float32],
+        center: NDArray[np.float32],
+        limit: int,
+        content_ids: Collection[str] | None,
+    ) -> list[ImageHit]:
+        snapshot = self._snapshot
+        different = _count_different_bits(snapshot.bits, vectors_to_bits(vector, center))
+        rows = np.arange(len(different))
+        if content_ids is not None:
+            is_wanted = [recording.content_id in content_ids for recording in snapshot.recordings]
+            lengths = [len(recording.bits) for recording in snapshot.recordings]
+            rows = rows[np.repeat(np.array(is_wanted, bool), lengths)]
+        rows = _choose_candidates(snapshot, rows, different[rows])
+        if len(rows) == 0:
+            return []
+
+        owners = snapshot.find_owners(rows)
+        recordings = [snapshot.recordings[owner] for owner in owners]
+        positions = (rows - snapshot.starts[owners]).tolist()
+        keys = [
+            (recording.id, position)
+            for recording, position in zip(recordings, positions, strict=True)
+        ]
+        found = [
+            (recording.content_id, frame)
+            for recording, frame in zip(recordings, self._store.read_frames(keys), strict=True)
+            if frame is not None
+        ]
+        if not found:
+            return []
+        precise = normalize(np.stack([frame.vectors for _, frame in found]).astype(np.float32))
+        per_crop = precise @ vector
+        scores = (per_crop[:, 0] + per_crop[:, 1:].max(axis=1)) / 2
+
+        hits: list[ImageHit] = []
+        for row in np.argsort(-scores, kind="stable"):
+            if len(hits) == limit:
+                break
+            content_id, frame = found[row]
+            if any(
+                hit.content_id == content_id
+                and abs(hit.log_time_ns - frame.log_time_ns) < _SCENE_NS
+                for hit in hits
+            ):
+                continue
+            hits.append(ImageHit(content_id, frame.topic, frame.log_time_ns, float(scores[row])))
+        return hits
