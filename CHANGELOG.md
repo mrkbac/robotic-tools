@@ -91,8 +91,12 @@ User-facing notes for releases.
   JPEG or PNG images in ROS 2 and JSON recordings had them. Previews are also spread
   evenly over the recording. Video needs the `video` extra.
   Each recording is indexed once more after the update.
-- The `catalog.json` of `bridge serve` is much smaller. For 5,000 recordings with two cameras it
-  sends 4 MB instead of more than 100 MB. Previews in it need the current Digitalis web app.
+- The `catalog.json` of `bridge serve` is much smaller, so folders with tens of thousands of
+  recordings work. For 5,000 recordings with two cameras it sends 1 MB instead of more than
+  100 MB. Previews and topics in it need the current Digitalis web app, which loads the
+  details of a recording when it is on screen.
+- Two files for the same split of a ROS 2 bag no longer break the list of recordings in
+  `bridge serve`. They are listed one by one.
 
 ### robo-ws-bridge
 

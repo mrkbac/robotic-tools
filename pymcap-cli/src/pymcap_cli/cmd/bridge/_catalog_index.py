@@ -28,6 +28,7 @@ from concurrent.futures import (
 from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing import resource_tracker
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import platformdirs
@@ -51,6 +52,7 @@ from pymcap_cli.index.derived import (
     IndexedFile,
     load_derived_fields,
     load_summaries,
+    load_topic_counts,
     lookup_files,
     record_derived,
 )
@@ -58,29 +60,17 @@ from pymcap_cli.index.fingerprint import fingerprint_stream
 from pymcap_cli.index.scanner import scan
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
-    from pathlib import Path
+    from collections.abc import Callable, Iterable, Sequence
     from types import FrameType
 
-    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
-    from pymcap_cli.index.derived import JsonValue
+    from pymcap_cli.cmd.bridge._library import RecordingFile, RecordingLibrary
+    from pymcap_cli.index.derived import JsonValue, TopicSchema
 
 PREVIEWS_KIND = "previews"
 _RESCAN_S = 30
 _SETTLE_S = 30
 _MAX_WORKERS = 61  # of a process pool on Windows
 _INDEX_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error)
-
-
-def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEntry, Path]]:
-    """The recordings a catalog can list: a remote-file source is one MCAP, not a split bag."""
-    for entry in library.recordings():
-        try:
-            path = library.resolve([entry.path])[0]
-        except ValueError:
-            continue  # deleted since it was listed, or a link to a file that isn't an .mcap
-        if not path.is_dir():
-            yield entry, path
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,16 +185,15 @@ class RecordingIndexer:
                 soft_wrap=True,
             )
         self._is_first_scan = False
-        entries = {str(path): (entry, path) for entry, path in catalog_recordings(self._library)}
-        files = lookup_files(conn, entries, PREVIEWS_KIND)
+        labels = {file.file: file.path for file in self._library.files()}
+        files = lookup_files(conn, labels, PREVIEWS_KIND)
         skipped = self._failed | {job.fingerprint for job in self._running.values()}
         jobs: dict[str, tuple[int, _Job]] = {}
         for abs_path, file in files.items():
             content = file.content
             if content is None or file.fingerprint in skipped or self._is_made(file):
                 continue
-            entry, path = entries[abs_path]
-            job = _Job(path, entry.path, file.fingerprint)
+            job = _Job(Path(abs_path), labels[abs_path], file.fingerprint)
             jobs[file.fingerprint] = (content.start_time_ns, job)
         return [job for _, job in sorted(jobs.values(), key=lambda item: item[0])], pause_s
 
@@ -315,6 +304,18 @@ class IndexProgress:
     total: int
 
 
+@dataclass(frozen=True, slots=True)
+class ListedRecording:
+    fields: dict[str, JsonValue]
+    topics: tuple[TopicSchema, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRecording:
+    file: IndexedFile
+    recording: ListedRecording
+
+
 class CatalogIndex:
     """What the database knows about recordings, and the process that adds to it."""
 
@@ -322,8 +323,7 @@ class CatalogIndex:
         self.db_path = db_path
         self._library = library
         self._lock = threading.Lock()
-        self._summaries: dict[str, dict[str, JsonValue]] = {}
-        self._previews: dict[tuple[str, int], dict[str, JsonValue]] = {}
+        self._listed: dict[str, _CachedRecording] = {}
         self._process: multiprocessing.process.BaseProcess | None = None
         self._process_lock = threading.Lock()
         self._supervisor: threading.Thread | None = None
@@ -395,59 +395,87 @@ class CatalogIndex:
             self._supervisor.join()
 
     def read(
-        self, stats: Mapping[str, os.stat_result]
-    ) -> tuple[dict[str, dict[str, JsonValue]], IndexProgress]:
-        """Catalog fields of the files that are indexed as they are now, by path."""
-        with suppress(*_INDEX_ERRORS):  # such as a deleted database
-            return self._read(stats)
+        self, files: Sequence[RecordingFile]
+    ) -> tuple[dict[str, ListedRecording], IndexProgress]:
+        """What the list of recordings shows of those that are indexed as they are now, by path."""
+        with (
+            suppress(*_INDEX_ERRORS),  # such as a deleted database
+            open_db(self.db_path, read_only=True) as conn,
+            self._lock,
+        ):
+            return self._read(conn, files)
         return {}, IndexProgress(0, 0)
 
     def _read(
-        self, stats: Mapping[str, os.stat_result]
-    ) -> tuple[dict[str, dict[str, JsonValue]], IndexProgress]:
-        with open_db(self.db_path, read_only=True) as conn, self._lock:
-            files = {
-                path: file
-                for path, file in lookup_files(conn, stats, PREVIEWS_KIND).items()
-                if file.size_bytes == stats[path].st_size
-                and file.mtime_ns == stats[path].st_mtime_ns
-            }
-            self._load(conn, files)
-            fields: dict[str, dict[str, JsonValue]] = {}
-            done = 0
-            for path, file in files.items():
-                if file.content is None:
-                    done += 1  # it has no readable summary
-                    continue
-                fields[path] = dict(self._summaries[file.content.summary_fingerprint])
-                if file.derived is not None:
-                    done += file.derived.version >= self._version
-                    key = (file.fingerprint, file.derived.updated_at_ns)
-                    fields[path].update(self._previews.get(key, {}))
-            return fields, IndexProgress(done, len(stats))
-
-    def _load(self, conn: sqlite3.Connection, files: dict[str, IndexedFile]) -> None:
-        """Read what isn't in memory yet."""
-        fingerprints = {
-            file.content.id: file.content.summary_fingerprint
-            for file in files.values()
-            if file.content is not None and file.content.summary_fingerprint not in self._summaries
-        }
-        for content_id, summary in load_summaries(conn, fingerprints).items():
-            fields: dict[str, JsonValue] = {
-                "topics": summary.topics,
-                "messages": summary.message_count,
-            }
+        self, conn: sqlite3.Connection, files: Sequence[RecordingFile]
+    ) -> tuple[dict[str, ListedRecording], IndexProgress]:
+        indexed = _lookup_current(conn, files)
+        listed: dict[str, _CachedRecording] = {}
+        missing: dict[str, IndexedFile] = {}
+        for path, file in indexed.items():
+            cached = self._listed.get(path)
+            if cached is not None and cached.file == file:
+                listed[path] = cached
+            elif file.content is not None:
+                missing[path] = file
+        summaries = load_summaries(conn, {f.content.id for f in missing.values() if f.content})
+        previews = load_derived_fields(
+            conn, _readable_fingerprints(missing.values()), PREVIEWS_KIND, part="list"
+        )
+        for path, file in missing.items():
+            assert file.content is not None
+            summary = summaries[file.content.id]
+            fields: dict[str, JsonValue] = {"messages": summary.message_count}
             if summary.message_count:
                 fields["start"] = ns_to_rfc3339(summary.start_time_ns)
                 fields["end"] = ns_to_rfc3339(summary.end_time_ns)
-            self._summaries[fingerprints[content_id]] = fields
-        missing = {
-            file.fingerprint: file.derived.updated_at_ns
-            for file in files.values()
-            if file.derived is not None
-            and is_readable_version(file.derived.version)
-            and (file.fingerprint, file.derived.updated_at_ns) not in self._previews
-        }
-        for fingerprint, fields in load_derived_fields(conn, missing, PREVIEWS_KIND).items():
-            self._previews[fingerprint, missing[fingerprint]] = fields
+            fields.update(previews.get(file.fingerprint, {}))
+            listed[path] = _CachedRecording(file, ListedRecording(fields, summary.topics))
+        self._listed = listed
+        done = sum(
+            # One without content has no readable summary.
+            file.content is None
+            or (file.derived is not None and file.derived.version >= self._version)
+            for file in indexed.values()
+        )
+        progress = IndexProgress(done, len(files))
+        return {path: cached.recording for path, cached in listed.items()}, progress
+
+    def read_details(self, file: RecordingFile) -> dict[str, JsonValue] | None:
+        """All topics, tracks and previews of a recording that is indexed as it is now."""
+        with suppress(*_INDEX_ERRORS), open_db(self.db_path, read_only=True) as conn:
+            indexed = _lookup_current(conn, [file]).get(file.file)
+            if indexed is None or indexed.content is None:
+                return None
+            topics: list[JsonValue] = []
+            for topic, count in load_topic_counts(conn, indexed.content.id).items():
+                fields: dict[str, JsonValue] = {"name": topic.topic, "schema": topic.schema}
+                if count is not None:
+                    fields["messages"] = count
+                topics.append(fields)
+            previews = load_derived_fields(
+                conn, _readable_fingerprints([indexed]), PREVIEWS_KIND, part="details"
+            )
+            return {"topics": topics, **previews.get(indexed.fingerprint, {})}
+        return None
+
+
+def _lookup_current(
+    conn: sqlite3.Connection, files: Sequence[RecordingFile]
+) -> dict[str, IndexedFile]:
+    """The files that haven't changed since they were indexed, by path."""
+    indexed = lookup_files(conn, [file.file for file in files], PREVIEWS_KIND)
+    return {
+        file.file: found
+        for file in files
+        if (found := indexed.get(file.file)) is not None
+        and (found.size_bytes, found.mtime_ns) == (file.size_bytes, file.mtime_ns)
+    }
+
+
+def _readable_fingerprints(files: Iterable[IndexedFile]) -> set[str]:
+    return {
+        file.fingerprint
+        for file in files
+        if file.derived is not None and is_readable_version(file.derived.version)
+    }

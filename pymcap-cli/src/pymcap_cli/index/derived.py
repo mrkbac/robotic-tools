@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import time
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
@@ -51,8 +50,16 @@ class IndexedFile:
 
 
 @dataclass(frozen=True, slots=True)
+class TopicSchema:
+    topic: str
+    schema: str
+
+
+@dataclass(frozen=True, slots=True)
 class ContentSummary:
-    topics: list[dict[str, JsonValue]]
+    """Recordings of one robot share the ``topics`` object."""
+
+    topics: tuple[TopicSchema, ...]
     message_count: int
     start_time_ns: int
     end_time_ns: int
@@ -87,24 +94,7 @@ def load_summaries(
 ) -> dict[int, ContentSummary]:
     """Topics and times of recordings; times before 2000 are left out where there are others."""
     ids = (json.dumps(list(content_ids)),)
-    topics: defaultdict[int, dict[str, dict[str, JsonValue]]] = defaultdict(dict)
-    for content_id, name, schema, count in conn.execute(
-        """SELECT cc.content_id, t.name, COALESCE(s.name, ''), cc.message_count
-             FROM content_channel cc
-             JOIN channel_signature cs ON cs.id = cc.channel_signature_id
-             JOIN topic t ON t.id = cs.topic_id
-             LEFT JOIN schema s ON s.id = cs.schema_id
-            WHERE cc.content_id IN (SELECT value FROM json_each(?))
-            ORDER BY t.name""",
-        ids,
-    ):
-        topic = topics[content_id].setdefault(name, {"name": name, "schema": schema})
-        if topic["schema"] != schema:
-            topic["schema"] = "(multiple)"
-        if count is not None:
-            messages = topic.get("messages", 0)
-            assert isinstance(messages, int)
-            topic["messages"] = messages + count
+    topics = _load_topic_sets(conn, ids)
     rows = conn.execute(
         """SELECT id, message_count,
                   COALESCE(sane_message_start_time_ns, message_start_time_ns),
@@ -113,9 +103,65 @@ def load_summaries(
         ids,
     )
     return {
-        content_id: ContentSummary(list(topics[content_id].values()), count, start, end)
+        content_id: ContentSummary(topics.get(content_id, ()), count, start, end)
         for content_id, count, start, end in rows
     }
+
+
+def _load_topic_sets(
+    conn: sqlite3.Connection, ids: tuple[str]
+) -> dict[int, tuple[TopicSchema, ...]]:
+    signatures: dict[int, str] = dict(
+        conn.execute(
+            """SELECT content_id, group_concat(channel_signature_id) FROM content_channel
+                WHERE content_id IN (SELECT value FROM json_each(?)) GROUP BY content_id""",
+            ids,
+        )
+    )
+    used = {int(signature) for group in set(signatures.values()) for signature in group.split(",")}
+    channels = {
+        signature: (topic, schema)
+        for signature, topic, schema in conn.execute(
+            """SELECT cs.id, t.name, COALESCE(s.name, '') FROM channel_signature cs
+                 JOIN topic t ON t.id = cs.topic_id
+                 LEFT JOIN schema s ON s.id = cs.schema_id
+                WHERE cs.id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(used)),),
+        )
+    }
+    topic_sets: dict[tuple[TopicSchema, ...], tuple[TopicSchema, ...]] = {}
+    by_signatures: dict[str, tuple[TopicSchema, ...]] = {}
+    for group in set(signatures.values()):
+        schemas: dict[str, str] = {}
+        for signature in group.split(","):
+            topic, schema = channels[int(signature)]
+            schemas[topic] = _merge_schemas(schemas.get(topic, schema), schema)
+        topics = tuple(TopicSchema(topic, schemas[topic]) for topic in sorted(schemas))
+        by_signatures[group] = topic_sets.setdefault(topics, topics)
+    return {content_id: by_signatures[group] for content_id, group in signatures.items()}
+
+
+def _merge_schemas(first: str, second: str) -> str:
+    return first if first == second else "(multiple)"
+
+
+def load_topic_counts(conn: sqlite3.Connection, content_id: int) -> dict[TopicSchema, int | None]:
+    """The topics of one recording with their message counts, where the file has them."""
+    schemas: dict[str, str] = {}
+    counts: dict[str, int | None] = {}
+    for topic, schema, count in conn.execute(
+        """SELECT t.name, COALESCE(s.name, ''), cc.message_count
+             FROM content_channel cc
+             JOIN channel_signature cs ON cs.id = cc.channel_signature_id
+             JOIN topic t ON t.id = cs.topic_id
+             LEFT JOIN schema s ON s.id = cs.schema_id
+            WHERE cc.content_id = ?""",
+        (content_id,),
+    ):
+        schemas[topic] = _merge_schemas(schemas.get(topic, schema), schema)
+        previous = counts.get(topic)
+        counts[topic] = previous if count is None else count + (previous or 0)
+    return {TopicSchema(topic, schemas[topic]): counts[topic] for topic in sorted(schemas)}
 
 
 def record_derived(
@@ -139,12 +185,13 @@ def record_derived(
 
 
 def load_derived_fields(
-    conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str
+    conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str, *, part: str | None = None
 ) -> dict[str, dict[str, JsonValue]]:
+    """The saved results, or only the object at the key ``part`` of each."""
     rows = conn.execute(
-        """SELECT file_fingerprint, fields_json FROM derived
+        """SELECT file_fingerprint, json_extract(fields_json, ?) FROM derived
             WHERE fields_json IS NOT NULL AND kind = ?
               AND file_fingerprint IN (SELECT value FROM json_each(?))""",
-        (kind, json.dumps(list(fingerprints))),
+        ("$" if part is None else f"$.{part}", kind, json.dumps(list(fingerprints))),
     )
-    return {fingerprint: json.loads(text) for fingerprint, text in rows}
+    return {fingerprint: json.loads(text) for fingerprint, text in rows if text is not None}

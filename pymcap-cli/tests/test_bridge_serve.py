@@ -285,16 +285,13 @@ def test_serve_launches_digitalis_unless_options_need_foxglove(
     assert launched == expected
 
 
-@pytest.mark.parametrize("extra", [None, "scene_0.zstd.mcap"])
 def test_serve_launches_foxglove_page_when_the_catalog_would_be_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bag = tmp_path / "scene"
     bag.mkdir()
     for name in ("scene_0.mcap", "scene_1.mcap"):
         (bag / name).write_bytes(b"not opened during startup")
-    if extra is not None:
-        (bag / extra).write_bytes(b"a second file for the first split")
     (bag / "metadata.yaml").write_text(
         "rosbag2_bagfile_information:\n"
         "  storage_identifier: mcap\n"

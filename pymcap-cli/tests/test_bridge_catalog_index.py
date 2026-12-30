@@ -63,7 +63,7 @@ def made(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         frames = catalog_index_module.previews_file(store, fingerprint, version)
         frames.parent.mkdir(parents=True, exist_ok=True)
         frames.touch()
-        return {"thumbnail": f"{path.name}-{version}.jpg"}
+        return {"list": {"thumbnail": f"{path.name}-{version}.jpg"}, "details": {}}
 
     monkeypatch.setattr(catalog_index_module, "make_previews", make_previews)
     monkeypatch.setattr(catalog_index_module, "previews_version", lambda: _VERSION)
@@ -139,11 +139,12 @@ def test_recording_indexer_indexes_a_changed_recording_again(
     outdated = _catalog(library, tmp_path)
     _index(library, tmp_path)
 
-    assert "topics" not in outdated["recordings"][0]
+    assert "topicSet" not in outdated["recordings"][0]
+    assert outdated["topicSets"] == []
     assert outdated["indexing"] == {"done": 0, "total": 1}
     assert made == ["example.mcap", "example.mcap"]
-    [indexed] = _catalog(library, tmp_path)["recordings"]
-    assert [topic["name"] for topic in indexed["topics"]] == ["/CAM_FRONT_LEFT"]
+    [topics] = _catalog(library, tmp_path)["topicSets"]
+    assert [topic["name"] for topic in topics] == ["/CAM_FRONT_LEFT"]
 
 
 def test_recording_indexer_makes_previews_again_for_a_newer_version_only(
@@ -507,8 +508,8 @@ def test_catalog_index_reads_a_new_database_after_the_old_one_was_deleted(
     _write(root / "b.mcap", topic="/CAM_BACK")
     _index(library, tmp_path)
 
-    [indexed] = create_catalog(library, index)["recordings"]
-    assert [topic["name"] for topic in indexed["topics"]] == ["/CAM_BACK"]
+    [topics] = create_catalog(library, index)["topicSets"]
+    assert [topic["name"] for topic in topics] == ["/CAM_BACK"]
     assert made == ["a.mcap", "b.mcap"]
 
 

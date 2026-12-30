@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import time
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog_previews as catalog_previews_module
@@ -19,6 +20,7 @@ from pymcap_cli.cmd.bridge._catalog_previews import (
     previews_version,
     read_preview,
     remove_stale_previews,
+    shorten_track,
 )
 from small_mcap import CompressionType, McapWriter, Schema
 
@@ -128,26 +130,29 @@ def test_make_previews_samples_tracks_and_previews(tmp_path: Path) -> None:
 
     fields = _make(recording, tmp_path)
 
-    assert fields["start"] == "2023-11-14T22:13:20.000000000Z"
-    assert fields["end"] == "2023-11-14T22:14:19.500000000Z"
+    assert fields["list"]["start"] == "2023-11-14T22:13:20.000000000Z"
+    assert fields["list"]["end"] == "2023-11-14T22:14:19.500000000Z"
 
-    [track] = fields["tracks"]
+    [track] = fields["details"]["tracks"]
     assert track["topic"] == "/gps/fix"
-    assert 20 <= len(track["points"]) <= 30
+    assert 20 < len(track["points"]) <= 30
+    [listed_track] = fields["list"]["tracks"]
+    assert listed_track["topic"] == "/gps/fix"
+    assert len(listed_track["points"]) == 20
     valid = {(round(13.4 + s * 0.0001, 5), round(52.5 + s * 0.0001, 5)) for s in range(60)}
     unusable = {(round(13.4 + s * 0.0001, 5), round(52.5 + s * 0.0001, 5)) for s in range(4, 60, 5)}
     assert {tuple(point) for point in track["points"]} <= valid - unusable
 
-    previews = fields["previews"]
+    previews = fields["details"]["previews"]
     assert [preview["topic"] for preview in previews] == ["/camera/front", "/camera/rear"]
     offsets = previews[0]["offsets"]
     assert 20 <= len(offsets) <= 30
     assert offsets == sorted(offsets)
     assert 0 <= offsets[0] < 3
     assert offsets[-1] <= 59.5
-    clip = fields["thumbnail"].rpartition("/")[0]
+    clip = fields["list"]["thumbnail"].rpartition("/")[0]
     assert previews[0]["url"] == f"{clip}/{{index}}.jpg"
-    assert fields["thumbnail"] == f"{clip}/{len(offsets) // 4}.jpg"
+    assert fields["list"]["thumbnail"] == f"{clip}/{len(offsets) // 4}.jpg"
     assert _frame(tmp_path, f"{clip}/{len(offsets) - 1}.jpg") is not None
     assert _frame(tmp_path, f"{clip}/{len(offsets)}.jpg") is None
     jpeg = _frame(tmp_path, f"{clip}/0.jpg")
@@ -175,10 +180,10 @@ def test_make_previews_samples_json_encoded_foxglove_topics(tmp_path: Path) -> N
 
     fields = _make(recording, tmp_path)
 
-    [track] = fields["tracks"]
+    [track] = fields["details"]["tracks"]
     assert track["points"][0] == [11.5, 48.1]
     assert len(track["points"]) >= 8
-    [preview] = fields["previews"]
+    [preview] = fields["details"]["previews"]
     assert preview["topic"] == "/camera/front"
     url = preview["url"].replace("{index}", "0")
     jpeg = _frame(tmp_path, url)
@@ -195,9 +200,9 @@ def test_make_previews_without_pillow_keeps_tracks(
 
     fields = _make(recording, tmp_path)
 
-    assert [track["topic"] for track in fields["tracks"]] == ["/gps/fix"]
-    assert "previews" not in fields
-    assert "thumbnail" not in fields
+    assert [track["topic"] for track in fields["details"]["tracks"]] == ["/gps/fix"]
+    assert "previews" not in fields["details"]
+    assert "thumbnail" not in fields["list"]
 
 
 def _png(width: int, height: int) -> bytes:
@@ -229,7 +234,7 @@ def test_make_previews_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
     messages = [(_START_NS + i * _SECOND_NS, frame) for i, frame in enumerate(frames)]
     _write_images(recording, {"/CAM_FRONT": messages}, [])
 
-    [preview] = _make(recording, tmp_path)["previews"]
+    [preview] = _make(recording, tmp_path)["details"]["previews"]
 
     # Ten samples over 19 s; those at 0 and 4 s are the damaged ones.
     assert preview["offsets"] == [2, 6, 8, 10, 12, 14, 16, 18]
@@ -244,7 +249,7 @@ def test_make_previews_links_the_second_camera_when_the_first_is_damaged(tmp_pat
     }
     _write_images(recording, images, [])
 
-    [preview] = _make(recording, tmp_path)["previews"]
+    [preview] = _make(recording, tmp_path)["details"]["previews"]
 
     assert preview["topic"] == "/CAM_FRONT"
     for index in range(len(preview["offsets"])):
@@ -257,7 +262,7 @@ def test_make_previews_spreads_previews_despite_a_message_at_time_zero(tmp_path:
     messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(21)]
     _write_images(recording, {"/CAM_FRONT": [(0, _png(4, 2)), *messages]}, [])
 
-    [preview] = _make(recording, tmp_path)["previews"]
+    [preview] = _make(recording, tmp_path)["details"]["previews"]
 
     assert preview["offsets"] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
 
@@ -267,7 +272,7 @@ def test_make_previews_prefers_cameras_with_messages(tmp_path: Path) -> None:
     messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(4)]
     _write_images(recording, {"/CAM_FRONT": messages}, ["/CAM_BACK", "/CAM_BACK_LEFT"])
 
-    previews = _make(recording, tmp_path)["previews"]
+    previews = _make(recording, tmp_path)["details"]["previews"]
 
     assert [preview["topic"] for preview in previews] == ["/CAM_FRONT"]
 
@@ -297,8 +302,11 @@ def test_make_previews_ignores_images_on_a_gps_topic(tmp_path: Path) -> None:
 
     fields = _make(recording, tmp_path)
 
-    assert [preview["topic"] for preview in fields["previews"]] == ["/CAM_BACK", "/CAM_FRONT"]
-    assert fields["tracks"] == [{"topic": "/mixed", "points": [[1.0, 1.0]]}]
+    assert [preview["topic"] for preview in fields["details"]["previews"]] == [
+        "/CAM_BACK",
+        "/CAM_FRONT",
+    ]
+    assert fields["details"]["tracks"] == [{"topic": "/mixed", "points": [[1.0, 1.0]]}]
 
 
 def _write_video_recording(path: Path) -> None:
@@ -343,7 +351,7 @@ def test_make_previews_previews_video_keyframes_and_raw_images(tmp_path: Path) -
 
     fields = _make(recording, tmp_path)
 
-    video, raw = fields["previews"]
+    video, raw = fields["details"]["previews"]
     assert video["topic"] == "/CAM_FRONT/video"
     assert video["offsets"] == [0, 2, 3, 4, 5, 7, 8, 9]
     assert raw["topic"] == "/CAM_BACK/image_raw"
@@ -373,7 +381,7 @@ def test_make_previews_without_ffmpeg_leaves_video_out(
     _write_video_recording(recording)
     monkeypatch.setattr(catalog_previews_module, "has_video_support", lambda: False)
 
-    [preview] = _make(recording, tmp_path)["previews"]
+    [preview] = _make(recording, tmp_path)["details"]["previews"]
 
     assert preview["topic"] == "/CAM_BACK/image_raw"
 
@@ -410,3 +418,26 @@ def test_read_preview_of_a_damaged_file(tmp_path: Path) -> None:
     (tmp_path / "previews" / "0a" / "12.zip").write_bytes(b"")
 
     assert read_preview(tmp_path, "0a", 12, "0/0.jpg") is None
+
+
+def test_shorten_track_keeps_the_ends_and_the_corners() -> None:
+    corners = [[13.0, 52.0], [13.01, 52.0], [13.01, 52.01], [13.0, 52.01], [13.0, 52.0]]
+    loop = [
+        [start[0] + (end[0] - start[0]) * i / 10, start[1] + (end[1] - start[1]) * i / 10]
+        for start, end in pairwise(corners)
+        for i in range(10)
+    ]
+    loop.append(corners[-1])
+
+    assert shorten_track(loop, 5) == corners
+
+
+@pytest.mark.parametrize("count", [2, 3, 20])
+def test_shorten_track_of_a_standing_robot(count: int) -> None:
+    points = [[13.0, 52.0]] * 30
+
+    assert shorten_track(points, count) == [[13.0, 52.0]] * count
+
+
+def test_shorten_track_leaves_a_short_one_as_it_is() -> None:
+    assert shorten_track([[13.0, 52.0]], 20) == [[13.0, 52.0]]

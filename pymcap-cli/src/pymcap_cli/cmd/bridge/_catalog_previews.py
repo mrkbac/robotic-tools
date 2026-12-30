@@ -5,6 +5,8 @@ Sampling mirrors Digitalis's local-folder catalog so served and local clips look
 
 from __future__ import annotations
 
+import heapq
+import math
 import os
 import tempfile
 import threading
@@ -28,6 +30,7 @@ MAX_IMAGE_TOPICS = 2
 PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
+_LIST_POINTS = 20
 _FORMAT = 1  # raise it to make the previews of every recording again
 _STALE_TMP_S = 86_400
 
@@ -78,6 +81,40 @@ def _camera_topics(recording: McapFile) -> list[str]:
     return sorted(ranks, key=lambda topic: (ranks[topic], topic))[:MAX_IMAGE_TOPICS]
 
 
+def shorten_track(points: list[list[float]], count: int) -> list[list[float]]:
+    """At most ``count`` of the points, which keep the shape best: the ends, and then again and
+    again the one farthest from the line so far."""
+    if len(points) <= count:
+        return points
+    lon_scale = math.cos(math.radians(points[0][1]))
+    flat = [(lon * lon_scale, lat) for lon, lat in points]
+
+    def farthest(first: int, last: int) -> tuple[float, int, int, int]:
+        (ax, ay), (bx, by) = flat[first], flat[last]
+        dx, dy = bx - ax, by - ay
+        length = dx * dx + dy * dy
+        best, best_index = -1.0, first
+        for index in range(first + 1, last):
+            x, y = flat[index]
+            along = 0.0 if length == 0 else ((x - ax) * dx + (y - ay) * dy) / length
+            along = min(1.0, max(0.0, along))
+            distance = math.hypot(x - ax - along * dx, y - ay - along * dy)
+            if distance > best:
+                best, best_index = distance, index
+        return -best, best_index, first, last
+
+    last = len(points) - 1
+    kept = [0, last]
+    segments = [farthest(0, last)]
+    while len(kept) < count:
+        _, index, before, after = heapq.heappop(segments)
+        kept.append(index)
+        for start, end in ((before, index), (index, after)):
+            if end - start > 1:
+                heapq.heappush(segments, farthest(start, end))
+    return [points[index] for index in sorted(kept)]
+
+
 def _sample(
     recording: McapFile,
     frames: ZipFile,
@@ -86,7 +123,10 @@ def _sample(
     *,
     has_previews: bool,
 ) -> dict[str, JsonValue]:
-    """GPS tracks and preview frames from evenly picked chunks, one message per topic each."""
+    """GPS tracks and preview frames from evenly picked chunks, one message per topic each.
+
+    ``list`` is for the list of all recordings and stays small, ``details`` for one recording.
+    """
     summary = recording.summary
     assert summary is not None
     cameras = _camera_topics(recording) if has_previews else []
@@ -120,23 +160,31 @@ def _sample(
         frames.writestr(f"{cameras.index(sample.topic)}/{len(clip)}.jpg", jpeg)
         clip.append(round((sample.log_time_ns - bounds[0]) / 1e9, 3))
 
-    fields: dict[str, JsonValue] = {}
-    if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
-        fields["tracks"] = tracks
+    listed: dict[str, JsonValue] = {}
+    details: dict[str, JsonValue] = {}
+    if tracks := {topic: track for topic, track in points.items() if track}:
+        listed["tracks"] = [
+            {"topic": topic, "points": shorten_track(track, _LIST_POINTS)}
+            for topic, track in tracks.items()
+        ]
+        details["tracks"] = [{"topic": topic, "points": track} for topic, track in tracks.items()]
     clips = [
         (topic, clip, f"{url_prefix}/{index}")
         for index, (topic, clip) in enumerate(offsets.items())
         if clip
     ]
     if clips:
-        # One URL for all frames of a clip: spelled out, they would be most of a large catalog.
-        fields["previews"] = [
+        details["previews"] = [
             {"topic": topic, "offsets": clip, "url": f"{url}/{{index}}.jpg"}
             for topic, clip, url in clips
         ]
         _, first_clip, url = clips[0]
-        fields["thumbnail"] = f"{url}/{len(first_clip) // 4}.jpg"
-    return fields
+        listed["thumbnail"] = f"{url}/{len(first_clip) // 4}.jpg"
+    return {
+        # The offsets of previews count from this start.
+        "list": {"start": ns_to_rfc3339(bounds[0]), "end": ns_to_rfc3339(bounds[1]), **listed},
+        "details": details,
+    }
 
 
 def previews_version() -> int:
@@ -188,14 +236,9 @@ def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> di
         ):
             bounds = None if recording.summary is None else _time_bounds(recording, time.time_ns())
             if bounds is not None:
-                # The offsets of previews count from this start.
-                fields["start"] = ns_to_rfc3339(bounds[0])
-                fields["end"] = ns_to_rfc3339(bounds[1])
                 url_prefix = f"previews/{fingerprint}/{version}"
                 has_previews = version % 10 > 0
-                fields.update(
-                    _sample(recording, frames, url_prefix, bounds, has_previews=has_previews)
-                )
+                fields = _sample(recording, frames, url_prefix, bounds, has_previews=has_previews)
         for old in out_file.parent.glob("*.zip"):
             if old != out_file:
                 with suppress(OSError):
