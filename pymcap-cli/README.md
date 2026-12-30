@@ -42,6 +42,7 @@ binary and web stacks remain optional:
 | `pointcloud` | PCD export and CloudINI processing | Native CloudINI codec |
 | `draco` | Draco point-cloud processing | DracoPy and NumPy binary wheels |
 | `image` | Image export | Pillow is only needed by image workflows |
+| `image-search` | Finding recordings by what their cameras show, in `bridge serve` | ONNX Runtime, and a model of about 450 MB that is downloaded on first use. Not in `all` |
 | `plot` | Interactive and static plots | Plotly and Kaleido |
 | `xxhash` | Stable index fingerprints | Only index and hashing features require it |
 | `lite` | Image, Draco, bridge, and index features | Compact bundle without video, CloudINI, or plotting |
@@ -1198,6 +1199,27 @@ recording first. It gives way to every other program and uses half of the cores;
 `--index-cores 1` slows it down further. Results are kept in the database of
 [`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and
 the preview images are in `previews/` next to it.
+
+#### Search by what the cameras show
+
+With the `image-search` extra, the catalog also finds moments from a description such as
+"a bicycle" or "in Lastwagen":
+
+```bash
+uvx "pymcap-cli[bridge,video,image-search]" bridge serve /data/recordings
+curl "http://localhost:8767/search?q=a+bicycle&limit=5"
+```
+
+Each hit has the recording, the camera topic, the time, and the link of a picture. The
+background process looks at one frame of every camera each 2 seconds, after it has made all the
+previews, and skips frames in which nothing changed. On 4 CPU cores that takes about 4 minutes
+per hour of one camera. A CUDA or Apple GPU is used if `onnxruntime` supports it, others with
+`--with onnxruntime-ep-webgpu`; `--image-search cpu` leaves the GPU alone, and `--image-search off`
+turns all of this off. Things that are in view for less than 2 seconds can be missed.
+
+The model is [SigLIP 2](https://huggingface.co/google/siglip2-base-patch32-256) and runs on
+your machine; no picture leaves it. Its results are in `vectors.sqlite` next to the index, about
+4 KB per frame.
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted

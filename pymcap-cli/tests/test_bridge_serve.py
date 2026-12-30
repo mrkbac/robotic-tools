@@ -8,6 +8,7 @@ from inspect import signature
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog as catalog_module
+import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pymcap_cli.cmd.bridge._library as library_module
 import pymcap_cli.cmd.bridge._shared as shared_module
 import pymcap_cli.cmd.bridge.serve as serve_module
@@ -427,3 +428,40 @@ def test_serve_limits_the_cores_of_the_index(
 
     assert serve_module.serve([str(tmp_path)], index_cores=option, no_browser=True) == 0
     assert cores == [expected]
+
+
+@pytest.mark.parametrize(
+    ("option", "is_installed", "expected"),
+    [("auto", True, "auto"), ("cpu", True, "cpu"), ("off", True, None), ("auto", False, None)],
+)
+def test_serve_searches_images_if_it_can_and_may(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    is_installed: bool,
+    expected: str | None,
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    devices: list[str | None] = []
+
+    class RecordedCatalogServer(_CatalogServer):
+        def __init__(self, *args, index_cores: int, image_search: str | None) -> None:
+            super().__init__(*args, index_cores=index_cores, image_search=image_search)
+            devices.append(image_search)
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(catalog_module, "CatalogServer", RecordedCatalogServer)
+    monkeypatch.setattr(catalog_index_module, "has_image_search", lambda: is_installed)
+
+    assert serve_module.serve([str(tmp_path)], image_search=option, no_browser=True) == 0
+    assert devices == [expected]
+
+
+def test_serve_names_the_extra_for_a_requested_image_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    monkeypatch.setattr(catalog_index_module, "has_image_search", lambda: False)
+
+    assert serve_module.serve([str(tmp_path)], image_search="gpu", no_browser=True) == 1
+    assert "pymcap-cli[bridge,image-search]" in capsys.readouterr().err

@@ -20,7 +20,7 @@ from pymcap_cli.cmd.bridge._catalog_images import open_vector_store
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, IndexPausedError, RecordingIndexer
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from pymcap_cli.image_search.model import CROPS, DIMENSIONS
-from small_mcap import McapWriter
+from small_mcap import McapFile, McapWriter
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -272,6 +272,36 @@ def test_recording_indexer_pauses_image_search_without_a_model(
 
     _index(root, tmp_path)
     assert len(open_vector_store(tmp_path).fingerprints()) == 3
+
+
+def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
+    recording = tmp_path / "scene-1.mcap"
+    with recording.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", _SCHEMA)
+        writer.add_schema(2, "foxglove.RawImage", "jsonschema", _SCHEMA)
+        topics = [("/CAM_FRONT", 2), ("/CAM_FRONT/compressed", 1), ("/CAM_FRONT_LEFT", 2)]
+        for channel_id, (topic, schema_id) in enumerate(topics, 1):
+            writer.add_channel(channel_id, topic, "json", schema_id)
+            writer.add_message(channel_id, _START_NS, b"{}", publish_time=_START_NS)
+        writer.finish()
+
+    with McapFile.open(recording) as opened:
+        assert sorted(images_module._searchable_topics(opened)) == [
+            "/CAM_FRONT/compressed",
+            "/CAM_FRONT_LEFT",
+        ]
+
+
+def test_embed_recording_ignores_the_gap_to_a_wrong_time(tmp_path: Path) -> None:
+    recording = tmp_path / "scene-1.mcap"
+    years = 5 * 365 * 86_400 * _SECOND
+    _write(recording, {"/CAM_FRONT": ["red", "blue"]}, step_ns=-years)
+
+    fields = images_module.embed_recording(recording, "0", tmp_path, "cpu", 1)
+
+    assert fields["frames"] == 2
 
 
 def test_embed_recording_takes_a_frame_every_two_seconds(tmp_path: Path) -> None:
