@@ -69,7 +69,7 @@ User-facing notes for releases.
 - `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
   instead of the launcher page for Foxglove, which stays available at the printed address.
   The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
-  `--no-loop`, a `--host` address other than localhost, or only split ROS 2 bags.
+  `--no-loop`, a `--host` with one address other than localhost, or only split ROS 2 bags.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
   also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
 - A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.

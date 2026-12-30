@@ -370,7 +370,7 @@ def serve(
     for Foxglove instead. Each Foxglove connection gets an independent playback timeline
     and accepts repeated ``file=`` query parameters at ``/ws``. Presets, filters and
     playback options only apply there, so with one of them that page opens. It also opens
-    for a ``--host`` address other than localhost.
+    when ``--host`` names one address other than localhost.
 
     Examples
     --------
