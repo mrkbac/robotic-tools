@@ -31,8 +31,8 @@ if TYPE_CHECKING:
 SAMPLE_INTERVAL_NS = 2_000_000_000
 MIN_SAMPLES = 8
 MAX_SAMPLES = 120
-# How far past its time a sample may be; encoders usually place a keyframe every 1 to 3 s.
-_SEARCH_NS = 4_000_000_000
+# How far past its time a sample may be. Some encoders place a keyframe only every 10 s or more.
+_SEARCH_NS = 30_000_000_000
 # From this length on, a gap between chunk starts may count for less than it lasts.
 _MIN_GAP_NS = 60_000_000_000
 _MAX_GAP_FACTOR = 4

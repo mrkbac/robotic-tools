@@ -149,6 +149,29 @@ def test_sensor_sampler_sample_takes_the_next_video_keyframe(tmp_path: Path) -> 
     assert samples[0].message == VideoPacket(b"\x00\x00\x00\x01\x65\x88", "h264")
 
 
+def test_sensor_sampler_sample_finds_keyframes_10_s_apart(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    _write(
+        path,
+        [
+            (
+                second * _SECOND_NS,
+                "/CAM_FRONT",
+                {
+                    "format": "h264",
+                    "data": _H264_KEYFRAME if second % 10 == 5 else _H264_DELTA_FRAME,
+                },
+            )
+            for second in range(81)
+        ],
+    )
+
+    with McapFile.open(path) as recording:
+        samples = list(SensorSampler(recording, {"/CAM_FRONT"}).sample(4))
+
+    assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [5, 25, 45, 65]
+
+
 def test_sensor_sampler_sample_is_in_time_order_per_topic(tmp_path: Path) -> None:
     path = tmp_path / "example.mcap"
     fixes = [
