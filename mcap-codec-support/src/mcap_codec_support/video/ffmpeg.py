@@ -1233,6 +1233,22 @@ class FFmpegVideoDecompressor:
         return replace(decoded.frame, skipped_packets=skipped)
 
     def decompress(self, video_data: bytes, codec: str) -> DecompressedFrame | None:
+        has_slice = self._write_packet(video_data, codec)
+        if self._pending_frames:
+            return self._pending_frames.popleft()
+        if not has_slice:
+            return None
+        decoded = self._frame_wait.get(self._output_queue)
+        return None if decoded is None else self._with_skipped_packets(decoded)
+
+    def decompress_keyframe(self, video_data: bytes, codec: str) -> DecompressedFrame | None:
+        """Decompress one keyframe that no other packet follows, without waiting for one."""
+        self._write_packet(video_data, codec)
+        frames = self.flush()
+        return frames[0] if frames else None
+
+    def _write_packet(self, video_data: bytes, codec: str) -> bool:
+        """Send a packet to ffmpeg; return whether it should give a frame."""
         codec_family = _codec_family(codec)
         sps: bytes | None = None
         has_slice = True
@@ -1255,7 +1271,7 @@ class FFmpegVideoDecompressor:
             if sps is None and codec_family in _SPS_NAL_TYPES:
                 # A recording can start between keyframes; nothing decodes until one.
                 self._unreported_packets += 1
-                return self._pending_frames.popleft() if self._pending_frames else None
+                return False
             self._codec_family = codec_family
             self._start_process(codec_family)
         if sps is not None:
@@ -1277,13 +1293,7 @@ class FFmpegVideoDecompressor:
             self._first_image_packet = self._packets_written
         self._has_b_slices |= has_b_slice
         self._packets_written += 1
-
-        if self._pending_frames:
-            return self._pending_frames.popleft()
-        if not has_slice:
-            return None
-        decoded = self._frame_wait.get(self._output_queue)
-        return None if decoded is None else self._with_skipped_packets(decoded)
+        return has_slice
 
     def flush(self) -> list[DecompressedFrame]:
         frames: list[DecompressedFrame] = list(self._pending_frames)

@@ -247,6 +247,7 @@ allowed_importers = [
     "pymcap_cli.core.processors.pointcloud_clean",
     "pymcap_cli.core.processors.pointcloud_compress",
     "pymcap_cli.core.processors.video_compress",
+    "pymcap_cli.exporters.frame_image",
     "pymcap_cli.exporters.pcd_exporter",
     "pymcap_cli.exporters.video_exporter",
     "pymcap_cli.exporters.video_file_writer",

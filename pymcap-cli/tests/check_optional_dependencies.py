@@ -37,6 +37,17 @@ SCENARIOS = (
         ),
     ),
     Scenario(
+        "bridge",
+        (
+            "python",
+            "-c",
+            "import importlib.util; import pymcap_cli.cmd.bridge._catalog_index; "
+            "from pymcap_cli.exporters.frame_image import has_video_support; "
+            "assert importlib.util.find_spec('PIL') is None; "
+            "assert not has_video_support()",
+        ),
+    ),
+    Scenario(
         "webtransport",
         (
             "python",

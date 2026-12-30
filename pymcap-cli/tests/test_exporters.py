@@ -25,9 +25,9 @@ from pymcap_cli.exporters.derived_columns import ColumnSelection
 from pymcap_cli.exporters.image_exporter import (
     ImageExporter,
     _format_to_extension,
-    _raw_image_to_pil,
     _resolve_raw_encoder,
     _supported_image_formats,
+    raw_image_to_pil,
 )
 from pymcap_cli.exporters.json_exporter import JsonExporter
 from pymcap_cli.exporters.structured import StructuredExporter, StructuredRecord
@@ -443,7 +443,7 @@ def test_raw_image_to_pil_honors_padded_row_step() -> None:
     # 2x2 rgb8 with 4-byte-aligned step=8 (2 padding bytes per row)
     data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0])
     raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=8, data=data)
-    img = _raw_image_to_pil(raw_img)
+    img = raw_image_to_pil(raw_img)
     assert img.getpixel((0, 0)) == (255, 0, 0)
     assert img.getpixel((1, 0)) == (0, 255, 0)
     assert img.getpixel((0, 1)) == (0, 0, 255)
@@ -454,7 +454,7 @@ def test_raw_image_to_pil_honors_padded_row_step() -> None:
 def test_raw_image_to_pil_reads_packed_rows_when_step_is_too_small(step: int, caplog) -> None:
     data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
     raw_img = SimpleNamespace(width=2, height=2, encoding="rgb8", step=step, data=data)
-    img = _raw_image_to_pil(raw_img)
+    img = raw_image_to_pil(raw_img)
     assert [img.getpixel((x, y)) for y in range(2) for x in range(2)] == [
         (255, 0, 0),
         (0, 255, 0),

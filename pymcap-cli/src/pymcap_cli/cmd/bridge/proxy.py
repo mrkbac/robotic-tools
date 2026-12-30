@@ -71,7 +71,6 @@ from pymcap_cli.cmd.bridge._proxy_transforms import (
     ProxyConfig,
     VideoTransformer,
     create_transformer,
-    is_video_keyframe,
 )
 from pymcap_cli.cmd.bridge._shared import (
     console,
@@ -86,6 +85,7 @@ from pymcap_cli.cmd.bridge._webtransport import (
     create_webtransport_options,
     create_webtransport_url,
 )
+from pymcap_cli.core.video_keyframe import is_video_keyframe
 from pymcap_cli.log_setup import ERR
 
 if TYPE_CHECKING:

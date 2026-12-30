@@ -66,6 +66,11 @@ User-facing notes for releases.
   error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
+- The Digitalis catalog of `bridge serve` now has previews and GPS tracks for ROS 1 and
+  protobuf recordings, and previews of video (`CompressedVideo`) and raw images. Before, only
+  JPEG or PNG images in ROS 2 and JSON recordings had them. Previews are also spread
+  evenly over the recording. Video needs the `video` extra.
+  Each recording is indexed once more after the update.
 
 ### robo-ws-bridge
 
@@ -91,6 +96,7 @@ User-facing notes for releases.
   stops the decoder at once.
 - `DecompressedFrame.skipped_packets` tells how many packets before a frame gave no
   image.
+- Added `decode_video_keyframe`, which decodes a single keyframe to JPEG.
 - `FFmpegVideoDecompressor` returns each frame with its own packet instead of
   several packets later, and follows changes of the resolution of H.264 and H.265.
 

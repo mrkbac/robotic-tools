@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
     from mcap_codec_support._protocols import (
         DecodableImageMessage,
+        DecompressedFrame,
         RawImageMessage,
         VideoCompressionBackend,
         VideoDecompressorProtocol,
@@ -316,3 +317,18 @@ def create_video_decompressor(
     from mcap_codec_support.video.ffmpeg import FFmpegVideoDecompressor  # noqa: PLC0415
 
     return FFmpegVideoDecompressor(video_format=video_format, jpeg_quality=jpeg_quality)
+
+
+def decode_video_keyframe(video_data: bytes, codec: str) -> DecompressedFrame | None:
+    """Decode a single keyframe to JPEG, or return None if it gives no picture.
+
+    Several times faster than a decompressor of its own for streams with B-frames, where
+    ``decompress`` waits for a frame that only comes with the next packets.
+    """
+    from mcap_codec_support.video.ffmpeg import FFmpegVideoDecompressor  # noqa: PLC0415
+
+    decompressor = FFmpegVideoDecompressor()
+    try:
+        return decompressor.decompress_keyframe(video_data, codec)
+    finally:
+        decompressor.close()
