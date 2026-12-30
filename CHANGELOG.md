@@ -69,7 +69,7 @@ User-facing notes for releases.
 - `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
   instead of the launcher page for Foxglove, which stays available at the printed address.
   The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
-  `--no-loop`, a `--host` address other than localhost, or only split ROS 2 bags.
+  `--no-loop`, a `--host` with one address other than localhost, or only split ROS 2 bags.
 - `bridge serve` now indexes the recordings for the Digitalis catalog in a process of its own.
   It gives way to other programs and uses at most half of the cores, or `--index-cores`.
   New recordings are picked up within about a minute, a moved or copied one keeps its previews,
