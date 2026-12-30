@@ -16,17 +16,37 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote, urlsplit
 
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex
+from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
     from socketserver import BaseServer
 
-    from pymcap_cli.cmd.bridge._library import JsonValue, RecordingLibrary
+    from pymcap_cli.cmd.bridge._library import JsonValue, RecordingEntry, RecordingLibrary
 
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 _PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d/\d{1,4}\.jpg)")
+
+
+def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEntry, Path]]:
+    """The recordings a catalog can list: a remote-file source is one MCAP, not a split bag."""
+    for entry in library.recordings():
+        try:
+            path = library.resolve([entry.path])[0]
+        except ValueError:
+            continue  # deleted since it was listed, or a link to a file that isn't an .mcap
+        if not path.is_dir():
+            yield entry, path
+
+
+def has_catalog_recordings(library: RecordingLibrary) -> bool:
+    try:
+        return any(True for _ in catalog_recordings(library))
+    except ValueError:  # two files for the same split of a bag
+        return False
 
 
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
@@ -35,11 +55,7 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
     Recordings not indexed yet are listed with their basic fields and indexed in the background.
     """
     recordings: list[JsonValue] = []
-    for entry in library.recordings():
-        path = library.resolve([entry.path])[0]
-        # rosbag2 split directories are skipped: a remote-file source is one MCAP.
-        if path.is_dir():
-            continue
+    for entry, path in catalog_recordings(library):
         relative = PurePosixPath(entry.path)
         recording: dict[str, JsonValue] = {
             "id": entry.path,
@@ -125,7 +141,9 @@ class _CatalogHandler(BaseHTTPRequestHandler):
     def _handle(self, *, send_body: bool) -> None:
         path = urlsplit(self.path).path
         try:
-            if path == "/catalog.json":
+            if path == "/":
+                self._redirect_to_digitalis()
+            elif path == "/catalog.json":
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
                 self._send_preview(self.index.cache_dir / preview.group(1), send_body=send_body)
@@ -135,6 +153,24 @@ class _CatalogHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
         except (BrokenPipeError, ConnectionResetError):
             pass  # Digitalis aborts its initial whole-file GET once headers arrive.
+
+    def _redirect_to_digitalis(self) -> None:
+        """Open this catalog in Digitalis under the address the visitor used.
+
+        A proxy in front, such as ``tailscale serve``, tells that address in ``X-Forwarded-*``.
+        """
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host")
+        if not host:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header(
+            "Location", create_digitalis_url({"catalog": f"{scheme}://{host}/catalog.json"})
+        )
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _send_json(self, body: dict[str, JsonValue], *, send_body: bool) -> None:
         payload = json.dumps(body, separators=(",", ":")).encode()
@@ -202,6 +238,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
 
 class CatalogServer(ThreadingHTTPServer):
     """Serve ``/catalog.json``, ``/files/<path>`` and ``/previews/...`` from a background thread.
+
+    ``/`` redirects to the catalog in Digitalis.
 
     Indexing every recording starts right away; ``catalog.json`` lists what is ready.
     """
