@@ -1220,7 +1220,15 @@ turns all of this off. Things that are in view for less than 2 seconds can be mi
 
 The model is [SigLIP 2](https://huggingface.co/google/siglip2-base-patch32-256) and runs on
 your machine; no picture leaves it. Its results are in `vectors.sqlite` next to the index, about
-4 KB per frame.
+4 KB per frame. Previews and search results of a recording are deleted 30 days after its last
+copy is gone.
+
+To search only in some recordings, send a POST with their ids from `catalog.json`:
+
+```bash
+curl http://localhost:8767/search -H "Content-Type: application/json" \
+  -d '{"q": "a bicycle", "limit": 5, "recordings": ["scene-0061.mcap"]}'
+```
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted

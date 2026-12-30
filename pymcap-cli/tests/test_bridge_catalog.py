@@ -263,7 +263,7 @@ def test_catalog_server_answers_range_preflight(server: CatalogServer) -> None:
 
     assert response.status == 204
     assert response.getheader("Access-Control-Allow-Origin") == "*"
-    assert response.getheader("Access-Control-Allow-Headers") == "Range"
+    assert response.getheader("Access-Control-Allow-Headers") == "Content-Type, Range"
     assert "GET" in (response.getheader("Access-Control-Allow-Methods") or "")
 
 

@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import numpy as np
 import pymcap_cli.cmd.bridge._catalog_images as images_module
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
+import pymcap_cli.image_search.store as store_module
 import pytest
 from PIL import Image
 from pymcap_cli.cmd.bridge._catalog import CatalogServer
@@ -25,6 +26,7 @@ from pymcap_cli.cmd.bridge._catalog_index import (
 )
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from pymcap_cli.image_search.model import CROPS, DIMENSIONS
+from pymcap_cli.index.db import open_db
 from pymcap_cli.index.fingerprint import fingerprint_stream
 from small_mcap import McapFile, McapWriter
 
@@ -182,6 +184,50 @@ def test_catalog_server_search_rejects_bad_queries(server: CatalogServer, query:
     assert _get(server, f"/search?{query}")[0].status == 400
 
 
+def _post(server: CatalogServer, body: bytes) -> tuple[http.client.HTTPResponse, bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    connection.request("POST", "/search", body, {"Content-Type": "application/json"})
+    response = connection.getresponse()
+    payload = response.read()
+    connection.close()
+    return response, payload
+
+
+def test_catalog_server_search_only_in_the_posted_recordings(server: CatalogServer) -> None:
+    """Also with a key that only later versions know."""
+    wanted = {"q": "red", "limit": 5, "recordings": ["scene-2.mcap", "gone.mcap"], "later": 1}
+
+    response, body = _post(server, json.dumps(wanted).encode())
+
+    assert response.status == 200
+    result = json.loads(body)
+    assert {hit["recording"] for hit in result["hits"]} == {"scene-2.mcap"}
+    assert (result["searched"], result["total"]) == (1, 1)
+
+
+def test_catalog_server_search_posted_without_recordings_searches_all(
+    server: CatalogServer,
+) -> None:
+    _, body = _post(server, b'{"q": "red"}')
+    assert json.loads(body) == json.loads(_get(server, "/search?q=red")[1])
+
+
+@pytest.mark.parametrize(
+    "body", [b"", b"[]", b"{", b"{}", b'{"q": 1}', b'{"q": "red", "recordings": "scene-2.mcap"}']
+)
+def test_catalog_server_search_rejects_bad_bodies(server: CatalogServer, body: bytes) -> None:
+    assert _post(server, body)[0].status == 400
+
+
+def test_catalog_server_allows_other_sites_to_post(server: CatalogServer) -> None:
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    connection.request("OPTIONS", "/search")
+    headers = connection.getresponse().headers
+    connection.close()
+    assert "POST" in headers["Access-Control-Allow-Methods"]
+    assert "Content-Type" in headers["Access-Control-Allow-Headers"]
+
+
 def test_catalog_server_search_reports_a_missing_model(
     server: CatalogServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -262,6 +308,23 @@ def test_recording_indexer_embeds_after_all_previews_and_only_once(
     _index(root, tmp_path)
 
     assert [kind for kind, _ in steps[4:]] == ["image search"] * 2
+
+
+def test_recording_indexer_keeps_vectors_of_a_newer_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
+    with monkeypatch.context() as newer:
+        newer.setattr(store_module, "MODEL_VERSION", "newer model")
+        newer.setattr(catalog_index_module, "_IMAGE_SEARCH_FORMAT", 2)
+        _index(root, tmp_path)
+
+    _index(root, tmp_path)
+
+    assert open_vector_store(tmp_path).fingerprints() == set()
+    monkeypatch.setattr(store_module, "MODEL_VERSION", "newer model")
+    assert len(open_vector_store(tmp_path).fingerprints()) == 1
 
 
 def test_recording_indexer_pauses_image_search_without_a_model(
@@ -353,3 +416,32 @@ def test_embed_recording_stores_nothing_for_a_replaced_file(tmp_path: Path) -> N
         images_module.embed_recording(recording, "fingerprint of the old file", tmp_path, "cpu", 1)
 
     assert open_vector_store(tmp_path).fingerprints() == set()
+
+
+def test_recording_indexer_removes_results_long_after_the_last_copy_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
+    for name in ("gone", "copied", "replaced", "kept"):
+        _write(root / f"{name}.mcap", {f"/{name}": ["red"]})
+    copy = root / "copy of copied.mcap"
+    copy.write_bytes((root / "copied.mcap").read_bytes())
+    _index(root, tmp_path)
+    kept = {_fingerprint(root / "kept.mcap"), _fingerprint(copy)}
+    before = open_vector_store(tmp_path).fingerprints()
+    (root / "gone.mcap").unlink()
+    (root / "copied.mcap").unlink()
+    _write(root / "replaced.mcap", {"/CAM_FRONT": ["blue"]})
+    kept.add(_fingerprint(root / "replaced.mcap"))
+
+    _index(root, tmp_path)
+    assert open_vector_store(tmp_path).fingerprints() == before | kept
+
+    monkeypatch.setattr(catalog_index_module, "_KEEP_ABANDONED_NS", 0)
+    _index(root, tmp_path)
+    assert len(before) == 4
+    assert open_vector_store(tmp_path).fingerprints() == kept
+    assert {path.name for path in (tmp_path / "previews").iterdir()} == kept
+    with open_db(tmp_path / "index.sqlite") as conn:
+        rows = conn.execute("SELECT DISTINCT file_fingerprint FROM derived").fetchall()
+    assert {fingerprint for (fingerprint,) in rows} == kept

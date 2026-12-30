@@ -49,6 +49,8 @@ from pymcap_cli.exporters.image_exporter import has_pillow
 from pymcap_cli.index.db import open_db
 from pymcap_cli.index.derived import (
     IndexedFile,
+    find_abandoned,
+    forget_derived,
     load_derived_fields,
     load_summaries,
     lookup_files,
@@ -69,8 +71,11 @@ if TYPE_CHECKING:
 
 PREVIEWS_KIND = "previews"
 IMAGE_SEARCH_KIND = "image-search"
-_IMAGE_SEARCH_FORMAT = 1  # raise it to index the pictures of every recording again
+_IMAGE_SEARCH_FORMAT = 1  # raise it, also with MODEL_VERSION, to index all pictures again
 _PAUSE_S = 600
+_CLEANUP_S = 86_400
+# Long enough for a drive that is unplugged for a while.
+_KEEP_ABANDONED_NS = 30 * 86_400 * 10**9
 _RESCAN_S = 30
 _SETTLE_S = 30
 _MAX_WORKERS = 61  # of a process pool on Windows
@@ -152,12 +157,13 @@ class _Stage:
         version: int,
         run: Callable[[_Job], _Outcome],
         find_existing: Callable[[Mapping[str, int]], set[str]],
+        remove: Callable[[str], None],
         create_executor: Callable[[], Executor],
         *,
         workers: int,
     ) -> None:
         """``find_existing`` gets the version made for each fingerprint, and returns the
-        fingerprints whose files are still there.
+        fingerprints whose files are still there. ``remove`` deletes what was made for one.
         """
         self.running: dict[Future[_Outcome], _Job] = {}
         self._kind = kind
@@ -165,6 +171,7 @@ class _Stage:
         self._version = version
         self._run = run
         self._find_existing = find_existing
+        self._remove = remove
         self._create_executor = create_executor
         self._workers = workers
         self._executor: Executor | None = None
@@ -212,6 +219,21 @@ class _Stage:
             job = _Job(path, entry.path, file.fingerprint)
             jobs[file.fingerprint] = (content.start_time_ns, job)
         self._jobs = [job for _, job in sorted(jobs.values(), key=lambda item: item[0])]
+
+    def remove_abandoned(self, conn: sqlite3.Connection) -> None:
+        """Delete the results for recordings that have been gone for a long time."""
+        gone_before_ns = time.time_ns() - _KEEP_ABANDONED_NS
+        for fingerprint in find_abandoned(conn, self._kind, gone_before_ns):
+            try:
+                self._remove(fingerprint)
+            except (ImportError, *_INDEX_ERRORS) as exc:
+                console.print(
+                    f"[yellow]Catalog {self._label} can't be cleaned up:[/] {escape(str(exc))}",
+                    soft_wrap=True,
+                )
+                return
+            # Only now: a crash in between must not leave files that nothing knows about.
+            forget_derived(conn, fingerprint, self._kind)
 
     def start_jobs(self) -> None:
         while self._jobs and len(self.running) < self._workers and not self._is_suspect_next():
@@ -299,6 +321,7 @@ class RecordingIndexer:
         self._db_path = db_path
         self._settle_s = settle_s
         self._is_first_scan = True
+        self._next_cleanup = -math.inf
         store = db_path.parent
         self._store = store
 
@@ -309,13 +332,25 @@ class RecordingIndexer:
                 if previews_dir(store, fingerprint, made_version).is_dir()
             }
 
+        def remove_previews(fingerprint: str) -> None:
+            with suppress(FileNotFoundError):
+                shutil.rmtree(store / "previews" / fingerprint)
+
+        def remove_vectors(fingerprint: str) -> None:
+            from pymcap_cli.cmd.bridge._catalog_images import open_vector_store  # noqa: PLC0415
+
+            open_vector_store(store).delete(fingerprint)
+
         def find_embedded(versions: Mapping[str, int]) -> set[str]:
+            # A newer pymcap-cli that uses the same store made these: replacing them would make it
+            # start over, too.
+            newer = {key for key, made in versions.items() if made > image_search_version()}
             try:
                 from pymcap_cli.cmd.bridge._catalog_images import (  # noqa: PLC0415
                     open_vector_store,
                 )
 
-                return open_vector_store(store).fingerprints() & versions.keys()
+                return newer | (open_vector_store(store).fingerprints() & versions.keys())
             except (ImportError, *_INDEX_ERRORS) as exc:
                 raise IndexPausedError(f"{type(exc).__name__}: {exc}") from exc
 
@@ -327,6 +362,7 @@ class RecordingIndexer:
                 version,
                 partial(_run_previews, version=version, store=store),
                 find_existing_previews,
+                remove_previews,
                 create_executor,
                 workers=cores,
             )
@@ -339,6 +375,7 @@ class RecordingIndexer:
                     image_search_version(),
                     partial(_run_image_search, store=store, device=image_search, threads=cores),
                     find_embedded,
+                    remove_vectors,
                     create_executor,
                     workers=1,  # the model uses all the cores by itself
                 )
@@ -402,6 +439,10 @@ class RecordingIndexer:
         entries = {str(path): (entry, path) for entry, path in catalog_recordings(self._library)}
         for stage in self._stages:
             stage.plan(conn, entries)
+        if time.monotonic() >= self._next_cleanup:
+            self._next_cleanup = time.monotonic() + _CLEANUP_S
+            for stage in self._stages:
+                stage.remove_abandoned(conn)
         return pause_s
 
     def _work(self, conn: sqlite3.Connection, until: float) -> None:
