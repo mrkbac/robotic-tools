@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d+/\d+\.jpg)")
+_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d/\d{1,4}\.jpg)")
 
 
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:

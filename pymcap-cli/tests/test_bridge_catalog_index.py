@@ -288,6 +288,23 @@ def test_catalog_index_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
     assert preview["offsets"] == [2, 6, 8, 10, 12, 14, 16, 18]
 
 
+def test_catalog_index_links_the_second_camera_when_the_first_is_damaged(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    times = [_START_NS + i * _SECOND_NS for i in range(20)]
+    images = {
+        "/CAM_BACK": [(time, b"damaged") for time in times],
+        "/CAM_FRONT": [(time, _png(4, 2)) for time in times],
+    }
+    _write_images(recording, images, [])
+
+    [preview] = _index(recording, tmp_path / "cache")["previews"]
+
+    assert preview["topic"] == "/CAM_FRONT"
+    for index in range(len(preview["offsets"])):
+        url = preview["url"].replace("{index}", str(index))
+        assert (tmp_path / "cache" / url.removeprefix("previews/")).is_file()
+
+
 def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
     recording = tmp_path / "example.mcap"
     messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(21)]
