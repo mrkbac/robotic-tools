@@ -1190,7 +1190,14 @@ It also prints a link that opens the same recordings as a catalog in
 from ROS 1, ROS 2, protobuf, and JSON messages with the standard `sensor_msgs` and
 Foxglove schemas: `NavSatFix` and `LocationFix`, compressed and raw images, and
 `CompressedVideo`. Previews need the `image` extra, or the `video` extra to
-include video. They are read in the background and cached.
+include video.
+
+A background process keeps this catalog up to date while the server runs: it looks for new,
+changed, moved, and deleted recordings about every 30 seconds and makes the previews, newest
+recording first. It gives way to every other program and uses half of the cores;
+`--index-cores 1` slows it down further. Results are kept in the database of
+[`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and
+the preview images are in `previews/` next to it.
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted

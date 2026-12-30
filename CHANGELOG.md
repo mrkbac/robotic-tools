@@ -70,6 +70,14 @@ User-facing notes for releases.
   instead of the launcher page for Foxglove, which stays available at the printed address.
   The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
   `--no-loop`, a `--host` address other than localhost, or only split ROS 2 bags.
+- `bridge serve` now indexes the recordings for the Digitalis catalog in a process of its own.
+  It gives way to other programs and uses at most half of the cores, or `--index-cores`.
+  New recordings are picked up about every 30 seconds, a moved or copied one keeps its previews,
+  and topics and times are there long before all previews are made. While 5,000 recordings are
+  being indexed, the catalog loads in under a second instead of 10.
+- `bridge serve` and `pymcap-cli index` now share one database, so the first start indexes
+  every recording again, and `index` commands may ask for `pymcap-cli index migrate`. The
+  `bridge` extra includes `xxhash`.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
   also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
 - A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.

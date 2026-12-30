@@ -7,12 +7,11 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from robo_ws_bridge import (
@@ -51,17 +50,17 @@ from pymcap_cli.cmd.bridge.serve import BridgeServerPlaybackSink
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths, find_bag_splits
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pymcap_cli.cmd.bridge._playback import PlaybackSink, PlaybackTransformPlan
     from pymcap_cli.cmd.bridge._playback_transforms import PlaybackTransformConfig
     from pymcap_cli.core.message_filter import MessageFilterOptions
+    from pymcap_cli.index.derived import JsonValue
 
 _MAX_FILES_PER_SESSION = 32
 _PLAYBACK_STATUS_ID = "playback"
 _PLAYBACK_DEGRADED_STATUS_ID = "playback-degraded"
 _RECOVERY_STATUS_ID = "incomplete-mcap"
-JsonValue: TypeAlias = (
-    str | int | float | bool | None | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
-)
 SessionPreset = Literal["none", "compress", "decompress", "fast", "low"]
 
 
@@ -463,6 +462,12 @@ class RecordingLibrary:
             )
         library._selected = _SelectedRecordings(selected_paths, tuple(entries))
         return library
+
+    def scan_roots(self) -> tuple[Path, ...]:
+        """The folder, or the selected files, which can be anywhere below ``root``."""
+        if self._selected is None:
+            return (self.root,)
+        return tuple(self._selected.paths.values())
 
     def recordings(self) -> tuple[RecordingEntry, ...]:
         if self._selected is not None:

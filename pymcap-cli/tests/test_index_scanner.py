@@ -664,3 +664,17 @@ def test_session_finished_on_exception(tmp_path: Path, monkeypatch: pytest.Monke
         ).fetchone()
         assert row is not None
         assert row[0] is not None
+
+
+def test_scan_leaves_recently_changed_files_for_later(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    recording.write_bytes(create_simple_mcap())
+    with open_db(tmp_path / "index.sqlite") as conn:
+        assert scan(tmp_path, conn, pymcap_cli_version="test", settle_s=60).indexed == 0
+        assert scan(tmp_path, conn, pymcap_cli_version="test").indexed == 1
+
+        recording.write_bytes(create_simple_mcap(num_messages=3))
+        stats = scan(tmp_path, conn, pymcap_cli_version="test", settle_s=60)
+
+        assert (stats.indexed, stats.deleted) == (0, 0)
+        assert _count(conn, "current_file") == 1

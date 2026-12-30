@@ -11,7 +11,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
 
-import platformdirs
 from cyclopts import Parameter
 from robo_ws_bridge import (
     BridgeConnection,
@@ -26,6 +25,7 @@ from pymcap_cli.cmd._cli_options import (
     EarlyBailOption,
     EndTimeOption,
     ExcludeTopicOption,
+    IndexCoresOption,
     NoBrowserOption,
     OptionalBackendOption,
     OptionalCodecOption,
@@ -65,8 +65,10 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
 )
 from pymcap_cli.cmd.bridge._shared import console, create_digitalis_url, display_hosts
 from pymcap_cli.cmd.bridge.play import LoopOption, SpeedOption
+from pymcap_cli.core.background_process import default_background_cores
 from pymcap_cli.core.message_filter import MessageFilterOptions
 from pymcap_cli.core.rosbag2_layout import find_bag_splits
+from pymcap_cli.index.db import default_db_path
 from pymcap_cli.log_setup import ERR
 
 _CLOCK_INTERVAL_SECONDS = 1 / 30
@@ -361,6 +363,7 @@ def serve(
     start: StartTimeOption = "",
     end: EndTimeOption = "",
     early_bail: EarlyBailOption = False,
+    index_cores: IndexCoresOption = None,
     no_browser: NoBrowserOption = False,
 ) -> int:
     """Host MCAP files or a recording directory for Digitalis and Foxglove clients.
@@ -461,7 +464,8 @@ def serve(
             library,
             _bind_host(resolved_host),
             port + 1 if 0 < port < 65535 else 0,
-            platformdirs.user_cache_path("pymcap_cli_catalog", version="v1"),
+            default_db_path(),
+            index_cores=index_cores or default_background_cores(),
         )
 
         async def run_library() -> None:
@@ -478,9 +482,7 @@ def serve(
             )
             digitalis_url = create_digitalis_url({"catalog": catalog_url})
             console.print(f"  [bold]{digitalis_url}[/]", soft_wrap=True)
-            console.print(
-                f"  [dim]Index cache: {catalog_server.index.cache_dir}[/]", soft_wrap=True
-            )
+            console.print(f"  [dim]Index: {catalog_server.index.db_path}[/]", soft_wrap=True)
             if resolved_host not in {"127.0.0.1", "::1", "localhost"}:
                 console.print(
                     "[yellow]Warning:[/] Foxglove playback sessions and the catalog's file "

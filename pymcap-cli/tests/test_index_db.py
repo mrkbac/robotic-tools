@@ -44,6 +44,7 @@ def test_connect_creates_db_and_applies_schema(tmp_path: Path) -> None:
             "channel_metadata",
             "file_observation",
             "scan_error",
+            "derived",
         }.issubset(tables)
 
         views = {

@@ -15,31 +15,20 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote, urlsplit
 
-from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, catalog_recordings
 from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
     from socketserver import BaseServer
 
-    from pymcap_cli.cmd.bridge._library import JsonValue, RecordingEntry, RecordingLibrary
+    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
+    from pymcap_cli.index.derived import JsonValue
 
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d/\d{1,4}\.jpg)")
-
-
-def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEntry, Path]]:
-    """The recordings a catalog can list: a remote-file source is one MCAP, not a split bag."""
-    for entry in library.recordings():
-        try:
-            path = library.resolve([entry.path])[0]
-        except ValueError:
-            continue  # deleted since it was listed, or a link to a file that isn't an .mcap
-        if not path.is_dir():
-            yield entry, path
+_PREVIEW_RE = re.compile(r"/(previews/s\d+-[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
 
 
 def has_catalog_recordings(library: RecordingLibrary) -> bool:
@@ -52,10 +41,21 @@ def has_catalog_recordings(library: RecordingLibrary) -> bool:
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
     """Build a v1 catalog of every single-file recording in ``library``.
 
-    Recordings not indexed yet are listed with their basic fields and indexed in the background.
+    Recordings that aren't indexed yet are listed with their basic fields, and ``indexing``
+    tells how far the index is.
     """
-    recordings: list[JsonValue] = []
+    listed: list[tuple[RecordingEntry, str]] = []
+    stats: dict[str, os.stat_result] = {}
     for entry, path in catalog_recordings(library):
+        try:
+            stats[str(path)] = path.stat()
+        except FileNotFoundError:
+            continue  # deleted while serving; the other recordings are still listed
+        listed.append((entry, str(path)))
+    fields, progress = index.read(stats)
+
+    recordings: list[JsonValue] = []
+    for entry, path in listed:
         relative = PurePosixPath(entry.path)
         recording: dict[str, JsonValue] = {
             "id": entry.path,
@@ -68,13 +68,16 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
             recording["dataset"] = directories[0]
         if len(directories) > 1:
             recording["session"] = "/".join(directories[1:])
-        try:
-            fields = index.get(path, entry.path)
-        except FileNotFoundError:
-            continue  # deleted while serving; the other recordings are still listed
-        recording.update(fields or {})
+        recording.update(fields.get(path, {}))
         recordings.append(recording)
-    return {"version": 1, "name": library.root.name, "recordings": recordings}
+    catalog: dict[str, JsonValue] = {
+        "version": 1,
+        "name": library.root.name,
+        "recordings": recordings,
+    }
+    if progress.done < progress.total:
+        catalog["indexing"] = {"done": progress.done, "total": progress.total}
+    return catalog
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -146,7 +149,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             elif path == "/catalog.json":
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
-                self._send_preview(self.index.cache_dir / preview.group(1), send_body=send_body)
+                self._send_preview(self.index.store / preview.group(1), send_body=send_body)
             elif path.startswith(_FILES_PREFIX):
                 self._send_file(unquote(path.removeprefix(_FILES_PREFIX)), send_body=send_body)
             else:
@@ -195,7 +198,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(payload)))
-        # The cache key covers the file's size and mtime, so a frame URL never changes content.
+        # The URL has the recording's fingerprint and the format, so its content stays the same.
         self.send_header("Cache-Control", "public, max-age=31536000, immutable")
         self.end_headers()
         if send_body:
@@ -241,15 +244,23 @@ class CatalogServer(ThreadingHTTPServer):
 
     ``/`` redirects to the catalog in Digitalis.
 
-    Indexing every recording starts right away; ``catalog.json`` lists what is ready.
+    Indexing starts right away with at most ``index_cores``; ``catalog.json`` lists what is ready.
     """
 
-    def __init__(self, library: RecordingLibrary, host: str, port: int, cache_dir: Path) -> None:
+    def __init__(
+        self,
+        library: RecordingLibrary,
+        host: str,
+        port: int,
+        db_path: Path,
+        *,
+        index_cores: int,
+    ) -> None:
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        self.index = CatalogIndex(cache_dir)
+        self.index = CatalogIndex(library, db_path)
         super().__init__((host, port), partial(_CatalogHandler, library=library, index=self.index))
         self.port = int(self.server_address[1])
-        threading.Thread(target=create_catalog, args=(library, self.index), daemon=True).start()
+        self.index.start(index_cores)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def server_close(self) -> None:

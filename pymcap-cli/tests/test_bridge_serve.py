@@ -51,18 +51,25 @@ class _LibraryServer:
 
 
 class _CatalogIndex:
-    def __init__(self, cache_dir: Path) -> None:
-        self.cache_dir = cache_dir
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
 
 
 class _CatalogServer:
     def __init__(
-        self, library: library_module.RecordingLibrary, host: str, port: int, cache_dir: Path
+        self,
+        library: library_module.RecordingLibrary,
+        host: str,
+        port: int,
+        db_path: Path,
+        *,
+        index_cores: int,
     ) -> None:
+        self.index_cores = index_cores
         self.library = library
         self.host = host
         self.port = port
-        self.index = _CatalogIndex(cache_dir)
+        self.index = _CatalogIndex(db_path)
         self.is_closed = False
 
     def shutdown(self) -> None:
@@ -399,3 +406,23 @@ def test_serve_prints_digitalis_catalog_link_on_next_port(
     assert (
         "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json" in output
     )
+
+
+@pytest.mark.parametrize(("option", "expected"), [(None, 3), (1, 1)])
+def test_serve_limits_the_cores_of_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: int | None, expected: int
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    cores: list[int] = []
+
+    class RecordedCatalogServer(_CatalogServer):
+        def __init__(self, *args, index_cores: int) -> None:
+            super().__init__(*args, index_cores=index_cores)
+            cores.append(index_cores)
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(catalog_module, "CatalogServer", RecordedCatalogServer)
+    monkeypatch.setattr(serve_module, "default_background_cores", lambda: 3)
+
+    assert serve_module.serve([str(tmp_path)], index_cores=option, no_browser=True) == 0
+    assert cores == [expected]

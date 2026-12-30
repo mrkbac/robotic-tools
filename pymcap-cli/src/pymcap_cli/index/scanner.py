@@ -1128,6 +1128,7 @@ def scan(
     rebuild_missing: bool = False,
     read_message_indexes: bool = False,
     force_rebuild: bool = False,
+    settle_s: float = 0,
     progress: ScanProgressCallback | None = None,
 ) -> ScanStats:
     """Scan ``root`` and update ``conn``.
@@ -1140,6 +1141,9 @@ def scan(
     times, etc.) get refreshed in place. Per-channel metrics are refreshed
     only when this scan reads MessageIndex records or rebuilds a missing
     summary.
+
+    Files changed within the last ``settle_s`` seconds are left for a later
+    scan: they are probably still being written.
     """
     stats = ScanStats()
     current_files = _current_files_for_root(conn, root, recurse=recurse)
@@ -1407,6 +1411,8 @@ def scan(
                     mtime_ns=st.st_mtime_ns,
                     inode=st.st_ino,
                 )
+                if 0 <= time.time() - st.st_mtime < settle_s:
+                    continue
                 previous = current_files.get(abs_path)
                 if (
                     not force_rebuild

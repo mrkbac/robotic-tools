@@ -1,310 +1,369 @@
-"""Per-recording catalog index (topics, time bounds, GPS tracks, preview frames), cached on disk.
+"""Keep the catalog's index up to date in a background process.
 
-Sampling mirrors Digitalis's local-folder catalog so served and local clips look the same.
+It scans the recordings into the database of ``pymcap-cli index`` and makes what is missing for
+each one, newest first. The server only reads that database, so a slow recording never holds up
+a request.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
+import math
+import multiprocessing
 import shutil
+import signal
+import sqlite3
+import sys
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    BrokenExecutor,
+    Executor,
+    Future,
+    ProcessPoolExecutor,
+    wait,
+)
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import platformdirs
 from rich.markup import escape
-from small_mcap import McapFile
 
-from pymcap_cli.cmd.bridge._sensor_sampling import SensorSampler, sample_count
+from pymcap_cli.cmd.bridge._catalog_previews import (
+    is_readable_version,
+    make_previews,
+    ns_to_rfc3339,
+    previews_dir,
+    previews_version,
+)
 from pymcap_cli.cmd.bridge._shared import console
-from pymcap_cli.core.sensor_decoder import GeoFix, SensorKind, is_decodable, sensor_kind
-from pymcap_cli.exporters.frame_image import decode_camera_image, has_video_support
-from pymcap_cli.exporters.image_exporter import has_pillow, image_to_jpeg_thumbnail
+from pymcap_cli.cmd.index._helpers import _pymcap_cli_version
+from pymcap_cli.core.background_process import enter_background
+from pymcap_cli.exporters.frame_image import has_video_support
+from pymcap_cli.exporters.image_exporter import has_pillow
+from pymcap_cli.index.db import open_db
+from pymcap_cli.index.derived import (
+    IndexedFile,
+    load_derived_fields,
+    load_summaries,
+    lookup_files,
+    record_derived,
+)
+from pymcap_cli.index.scanner import scan
 
 if TYPE_CHECKING:
+    import os
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
+    from types import FrameType
 
-    from pymcap_cli.cmd.bridge._library import JsonValue
+    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
+    from pymcap_cli.index.derived import JsonValue
 
-MAX_IMAGE_TOPICS = 2
-PREVIEW_WIDTH = 240
-_SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
-_DAY_NS = 86_400 * 1_000_000_000
-_CACHE_FORMAT = "catalog-index-v4"
-
-
-class IndexingStoppedError(Exception):
-    """Raised inside an indexing job once its ``CatalogIndex`` is closed."""
+PREVIEWS_KIND = "previews"
+_RESCAN_S = 30
+_SETTLE_S = 5
+_INDEX_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error)
 
 
-def ns_to_rfc3339(timestamp_ns: int) -> str:
-    seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanoseconds:09d}Z"
-
-
-def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
-    """Message time bounds, ignoring outlier chunk stamps (before 2000 or in the future)."""
-    summary = recording.summary
-    assert summary is not None
-    stamps = [
-        stamp
-        for chunk in summary.chunk_indexes
-        for stamp in (chunk.message_start_time, chunk.message_end_time)
-    ]
-    statistics = summary.statistics
-    if not stamps and statistics is not None and statistics.message_count:
-        stamps = [statistics.message_start_time, statistics.message_end_time]
-    sane = [stamp for stamp in stamps if _SANE_START_NS <= stamp <= now_ns + _DAY_NS]
-    bounds = sane or stamps
-    return (min(bounds), max(bounds)) if bounds else None
-
-
-def _topics(recording: McapFile) -> list[JsonValue]:
-    summary = recording.summary
-    assert summary is not None
-    counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
-    topics: dict[str, dict[str, JsonValue]] = {}
-    for channel in summary.channels.values():
-        schema = summary.schemas.get(channel.schema_id)
-        schema_name = "" if schema is None else schema.name
-        topic = topics.setdefault(channel.topic, {"name": channel.topic, "schema": schema_name})
-        if topic["schema"] != schema_name:
-            topic["schema"] = "(multiple)"
-        if channel.id in counts:
-            messages = topic.get("messages", 0)
-            assert isinstance(messages, int)
-            topic["messages"] = messages + counts[channel.id]
-    return [topics[name] for name in sorted(topics)]
-
-
-def _camera_topics(recording: McapFile) -> list[str]:
-    """The busiest cameras, which skips low rate copies such as throttled streams.
-
-    Raw images come last: they are often another copy of a compressed topic.
-    """
-    summary = recording.summary
-    assert summary is not None
-    counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
-    is_counted = bool(counts)
-    kinds = {SensorKind.COMPRESSED_IMAGE, SensorKind.RAW_IMAGE}
-    if has_video_support():
-        kinds.add(SensorKind.VIDEO)
-    ranks: dict[str, tuple[bool, int]] = {}
-    for channel in summary.channels.values():
-        schema = summary.schemas.get(channel.schema_id)
-        kind = sensor_kind(schema)
-        is_empty = is_counted and not counts.get(channel.id)
-        if kind in kinds and not is_empty and is_decodable(channel.message_encoding, schema):
-            _, messages = ranks.get(channel.topic, (False, 0))
-            is_raw = kind is SensorKind.RAW_IMAGE
-            ranks[channel.topic] = (is_raw, messages - counts.get(channel.id, 0))
-    return sorted(ranks, key=lambda topic: (ranks[topic], topic))[:MAX_IMAGE_TOPICS]
-
-
-def _sample(
-    recording: McapFile,
-    out_dir: Path,
-    url_prefix: str,
-    bounds: tuple[int, int],
-    *,
-    has_previews: bool,
-    stop: threading.Event,
-) -> dict[str, JsonValue]:
-    """GPS tracks and preview frames from evenly picked chunks, one message per topic each.
-
-    Raises IndexingStoppedError once ``stop`` is set.
-    """
-    summary = recording.summary
-    assert summary is not None
-    cameras = _camera_topics(recording) if has_previews else []
-    gps = {
-        channel.topic
-        for channel in summary.channels.values()
-        if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.FIX
-    }
-    sampler = SensorSampler(recording, {*gps, *cameras}, start_ns=bounds[0], end_ns=bounds[1])
-
-    points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
-    offsets: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
-    count = sample_count(min(sampler.duration_ns, bounds[1] - bounds[0]))
-    for sample in sampler.sample(count, stop):
-        if stop.is_set():
-            raise IndexingStoppedError
-        if isinstance(sample.message, GeoFix):
-            track = points[sample.topic]
-            point = [round(sample.message.longitude, 5), round(sample.message.latitude, 5)]
-            if not track or track[-1] != point:
-                track.append(point)
-            continue
-        if sample.topic not in offsets:
-            continue  # a GPS topic that also carries images
-        if not bounds[0] <= sample.log_time_ns <= bounds[1]:
-            continue  # a wrong time, which has no place on the timeline
+def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEntry, Path]]:
+    """The recordings a catalog can list: a remote-file source is one MCAP, not a split bag."""
+    for entry in library.recordings():
         try:
-            image = decode_camera_image(sample.message)
-            jpeg = image_to_jpeg_thumbnail(image, PREVIEW_WIDTH)
-        except Exception:  # noqa: BLE001, S112 - a damaged frame must not cost the others
-            continue
-        clip_dir = out_dir / str(cameras.index(sample.topic))
-        clip_dir.mkdir(exist_ok=True)
-        (clip_dir / f"{len(offsets[sample.topic])}.jpg").write_bytes(jpeg)
-        offsets[sample.topic].append(round((sample.log_time_ns - bounds[0]) / 1e9, 3))
-    if stop.is_set():
-        raise IndexingStoppedError
-
-    fields: dict[str, JsonValue] = {}
-    if tracks := [{"topic": topic, "points": track} for topic, track in points.items() if track]:
-        fields["tracks"] = tracks
-    clips = [
-        (topic, clip, f"{url_prefix}/{index}")
-        for index, (topic, clip) in enumerate(offsets.items())
-        if clip
-    ]
-    if clips:
-        # One URL for all frames of a clip: spelled out, they would be most of a large catalog.
-        fields["previews"] = [
-            {"topic": topic, "offsets": clip, "url": f"{url}/{{index}}.jpg"}
-            for topic, clip, url in clips
-        ]
-        _, first_clip, url = clips[0]
-        fields["thumbnail"] = f"{url}/{len(first_clip) // 4}.jpg"
-    return fields
+            path = library.resolve([entry.path])[0]
+        except ValueError:
+            continue  # deleted since it was listed, or a link to a file that isn't an .mcap
+        if not path.is_dir():
+            yield entry, path
 
 
-def index_recording(
-    path: Path,
-    out_dir: Path,
-    url_prefix: str,
-    now_ns: int,
-    *,
-    has_previews: bool,
-    stop: threading.Event,
-) -> dict[str, JsonValue]:
-    """Catalog fields for one MCAP; preview JPEGs are written below ``out_dir``.
-
-    Raises IndexingStoppedError once ``stop`` is set.
-    """
-    with McapFile.open(path) as recording:
-        summary = recording.summary
-        if summary is None:
-            return {}
-        fields: dict[str, JsonValue] = {"topics": _topics(recording)}
-        if summary.statistics is not None:
-            fields["messages"] = summary.statistics.message_count
-        bounds = _time_bounds(recording, now_ns)
-        if bounds is not None:
-            fields["start"] = ns_to_rfc3339(bounds[0])
-            fields["end"] = ns_to_rfc3339(bounds[1])
-            fields.update(
-                _sample(
-                    recording, out_dir, url_prefix, bounds, has_previews=has_previews, stop=stop
-                )
-            )
-        return fields
+@dataclass(frozen=True, slots=True)
+class _Job:
+    path: Path
+    label: str
+    content_id: int
+    summary_fingerprint: str
 
 
-class CatalogIndex:
-    """Index recordings in the background and cache each one by path, size and mtime."""
+def _run_job(job: _Job, version: int, store: Path) -> tuple[dict[str, JsonValue], float]:
+    started = time.monotonic()
+    fields = make_previews(job.path, job.summary_fingerprint, version, store)
+    return fields, time.monotonic() - started
 
-    def __init__(self, cache_dir: Path, *, workers: int = 4) -> None:
-        self.cache_dir = cache_dir
-        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="catalog")
-        self._lock = threading.Lock()
-        self._ready: dict[str, dict[str, JsonValue]] = {}
-        self._pending: dict[str, Future[None]] = {}
-        self._failed: set[str] = set()
+
+class RecordingIndexer:
+    """Scan a library and make the previews that its recordings don't have yet."""
+
+    def __init__(
+        self,
+        library: RecordingLibrary,
+        db_path: Path,
+        version: int,
+        create_executor: Callable[[], Executor],
+        *,
+        cores: int = 1,
+        settle_s: float = _SETTLE_S,
+    ) -> None:
+        self._library = library
+        self._db_path = db_path
+        self._store = db_path.parent
+        self._version = version
+        self._create_executor = create_executor
+        self._cores = cores
+        self._settle_s = settle_s
+        self._executor: Executor | None = None
+        self._running: dict[Future[tuple[dict[str, JsonValue], float]], _Job] = {}
+        self._failed: set[int] = set()  # tried again after a restart
         self._done = 0
-        self._stop = threading.Event()
-        # Previews depend on optional tools, so an index made without them is redone once
-        # they are installed.
-        self._has_previews = has_pillow()
-        previews = "no-previews"
-        if not self._has_previews:
-            console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli\\[bridge,image]")
-        elif has_video_support():
-            previews = "video-previews"
-        else:
-            previews = "previews"
+
+    def run(self, *, rescan_s: float | None = _RESCAN_S) -> None:
+        """Index forever, or once when ``rescan_s`` is None."""
+        with open_db(self._db_path) as conn:
+            while True:
+                started = time.monotonic()
+                jobs = self._scan(conn)
+                next_scan = math.inf
+                if rescan_s is not None:
+                    # A slow walk, such as over a network, gets longer pauses.
+                    now = time.monotonic()
+                    next_scan = now + max(rescan_s, 10 * (now - started))
+                while (jobs or self._running) and time.monotonic() < next_scan:
+                    self._work(conn, jobs, next_scan)
+                if not self._running:
+                    self._stop_executor()
+                if rescan_s is None:
+                    return
+                time.sleep(max(0, next_scan - time.monotonic()))
+
+    def _stop_executor(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown()
+            self._executor = None
+
+    def _scan(self, conn: sqlite3.Connection) -> list[_Job]:
+        """Update the database and return what is left to make, the newest recording last."""
+        errored = 0
+        for root in self._library.scan_roots():
+            if root != self._library.root and root.is_dir():
+                continue  # a selected split bag, which the catalog leaves out
+            errored += scan(
+                root,
+                conn,
+                pymcap_cli_version=_pymcap_cli_version(),
+                jobs=1,
+                settle_s=self._settle_s,
+            ).errored
+        if errored:
             console.print(
-                "[yellow]Catalog previews of video need ffmpeg:[/] use pymcap-cli\\[bridge,video]"
+                f"[yellow]Catalog: files without a readable summary: {errored}.[/] "
+                "`pymcap-cli index errors` lists them.",
+                soft_wrap=True,
             )
-        self._format = f"{_CACHE_FORMAT}-{previews}"
+        entries = {str(path): (entry, path) for entry, path in catalog_recordings(self._library)}
+        files = lookup_files(conn, entries, PREVIEWS_KIND)
+        skipped = self._failed | {job.content_id for job in self._running.values()}
+        jobs: dict[int, tuple[int, _Job]] = {}
+        for abs_path, file in files.items():
+            content = file.content
+            if content is None or content.id in skipped or self._is_made(file):
+                continue
+            entry, path = entries[abs_path]
+            job = _Job(path, entry.path, content.id, content.summary_fingerprint)
+            jobs[content.id] = (content.start_time_ns, job)
+        return [job for _, job in sorted(jobs.values(), key=lambda item: item[0])]
 
-    def get(self, path: Path, label: str) -> dict[str, JsonValue] | None:
-        """Cached fields for ``path``, or None while it is (re)indexed in the background."""
-        stat = path.stat()
-        key = hashlib.sha256(
-            f"{self._format}\0{path.resolve()}\0{stat.st_size}\0{stat.st_mtime_ns}".encode()
-        ).hexdigest()[:32]
-        with self._lock:
-            if key in self._ready:
-                return self._ready[key]
-            if key in self._pending or key in self._failed:
-                return None
-        summary_path = self.cache_dir / key / "summary.json"
-        if summary_path.is_file():
-            fields = json.loads(summary_path.read_text())
-            with self._lock:
-                self._ready[key] = fields
-            return fields
-        with self._lock:
-            if key not in self._pending:
-                self._pending[key] = self._executor.submit(self._index, path, key, label)
-        return None
+    def _is_made(self, file: IndexedFile) -> bool:
+        derived = file.derived
+        if file.content is None or derived is None or derived.version < self._version:
+            return False
+        frames = previews_dir(self._store, file.content.summary_fingerprint, derived.version)
+        return not derived.has_error and frames.is_dir()
 
-    def wait(self) -> None:
-        """Block until every scheduled recording is indexed."""
-        with self._lock:
-            futures = list(self._pending.values())
-        wait(futures)
-
-    def close(self) -> None:
-        """Cancel queued jobs and stop running ones; their partial output is discarded."""
-        self._stop.set()
-        self._executor.shutdown(wait=False, cancel_futures=True)
-
-    def _index(self, path: Path, key: str, label: str) -> None:
-        started = time.monotonic()
-        tmp_dir = self.cache_dir / f"{key}.tmp-{threading.get_ident()}"
-        try:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            tmp_dir.mkdir(parents=True)
-            fields = index_recording(
-                path,
-                tmp_dir,
-                f"previews/{key}",
-                time.time_ns(),
-                has_previews=self._has_previews,
-                stop=self._stop,
-            )
-            (tmp_dir / "summary.json").write_text(json.dumps(fields))
+    def _work(self, conn: sqlite3.Connection, jobs: list[_Job], until: float) -> None:
+        while jobs and len(self._running) < self._cores:
+            if self._executor is None:
+                self._executor = self._create_executor()
             try:
-                tmp_dir.replace(self.cache_dir / key)
-            except OSError:
-                shutil.rmtree(tmp_dir, ignore_errors=True)  # another server indexed it first
-        except IndexingStoppedError:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            with self._lock:
-                self._pending.pop(key, None)
+                future = self._executor.submit(_run_job, jobs[-1], self._version, self._store)
+            except BrokenExecutor:
+                self._stop_executor()
+                break
+            self._running[future] = jobs.pop()
+        timeout = None if until == math.inf else max(0, until - time.monotonic())
+        done, _ = wait(self._running, timeout=timeout, return_when=FIRST_COMPLETED)
+        for future in done:
+            self._record(conn, future, self._running.pop(future), len(jobs))
+
+    def _record(
+        self,
+        conn: sqlite3.Connection,
+        future: Future[tuple[dict[str, JsonValue], float]],
+        job: _Job,
+        waiting: int,
+    ) -> None:
+        error = future.exception()
+        if isinstance(error, FileNotFoundError) and not job.path.exists():
             return
-        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the catalog
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            with self._lock:
-                self._pending.pop(key, None)
-                self._failed.add(key)
+        if isinstance(error, BrokenExecutor):  # such as out of memory
+            self._stop_executor()
+        if isinstance(error, Exception):
+            self._failed.add(job.content_id)
+            record_derived(conn, job.content_id, PREVIEWS_KIND, self._version, error)
             console.print(
-                f"[yellow]Catalog index failed[/] {escape(label)}: {escape(str(exc))}",
+                f"[yellow]Catalog index failed[/] {escape(job.label)}: {escape(str(error))}",
                 soft_wrap=True,
             )
             return
-        with self._lock:
-            self._ready[key] = fields
-            self._pending.pop(key, None)
-            self._done += 1
-            done, total = self._done, self._done + len(self._pending)
+        fields, duration_s = future.result()
+        record_derived(conn, job.content_id, PREVIEWS_KIND, self._version, fields)
+        self._done += 1
+        total = self._done + len(self._running) + waiting
         console.print(
-            f"[dim]Catalog indexed {done}/{total}[/] {escape(label)} "
-            f"[dim]({time.monotonic() - started:.1f} s)[/]",
+            f"[dim]Catalog indexed {self._done}/{total}[/] {escape(job.label)} "
+            f"[dim]({duration_s:.1f} s)[/]",
             soft_wrap=True,
         )
+
+
+def _exit_on_sigterm(_signal_number: int, _frame: FrameType | None) -> None:
+    for worker in multiprocessing.active_children():
+        worker.kill()
+    sys.exit()
+
+
+def _run_indexer(library: RecordingLibrary, db_path: Path, version: int, cores: int) -> None:
+    enter_background(cores)
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    # The cache of older versions, which nothing else uses.
+    shutil.rmtree(platformdirs.user_cache_path("pymcap_cli_catalog"), ignore_errors=True)
+
+    def create_executor() -> Executor:
+        return ProcessPoolExecutor(
+            max_workers=cores,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=enter_background,
+            initargs=(cores,),
+        )
+
+    last_error = ""
+    while True:
+        try:
+            RecordingIndexer(library, db_path, version, create_executor, cores=cores).run()
+        except _INDEX_ERRORS as exc:
+            if str(exc) != last_error:
+                last_error = str(exc)
+                console.print(f"[yellow]Catalog index failed:[/] {escape(last_error)}")
+        time.sleep(_RESCAN_S)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexProgress:
+    done: int
+    total: int
+
+
+class CatalogIndex:
+    """What the database knows about recordings, and the process that adds to it."""
+
+    def __init__(self, library: RecordingLibrary, db_path: Path) -> None:
+        self.db_path = db_path
+        self._library = library
+        self._lock = threading.Lock()
+        self._summaries: dict[int, dict[str, JsonValue]] = {}
+        self._previews: dict[tuple[int, int], dict[str, JsonValue]] = {}
+        self._process: multiprocessing.process.BaseProcess | None = None
+        self._version = previews_version()
+        self._is_available = False
+        try:
+            with open_db(db_path):  # creates or migrates it
+                self._is_available = True
+        except _INDEX_ERRORS as exc:
+            console.print(
+                f"[yellow]Catalog index failed:[/] {escape(f'{db_path}: {exc}')}", soft_wrap=True
+            )
+        if not has_pillow():
+            console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli\\[bridge,image]")
+        elif not has_video_support():
+            console.print(
+                "[yellow]Catalog previews of video need ffmpeg:[/] use pymcap-cli\\[bridge,video]"
+            )
+
+    @property
+    def store(self) -> Path:
+        return self.db_path.parent
+
+    def start(self, cores: int) -> None:
+        """Index in a process of its own from now on, until ``close``."""
+        if not self._is_available:
+            return
+        self._process = multiprocessing.get_context("spawn").Process(
+            target=_run_indexer, args=(self._library, self.db_path, self._version, cores)
+        )
+        self._process.start()
+
+    def close(self) -> None:
+        """Stop indexing; a recording that isn't done is made again next time."""
+        if self._process is None:
+            return
+        self._process.terminate()
+        self._process.join(5)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join()
+
+    def read(
+        self, stats: Mapping[str, os.stat_result]
+    ) -> tuple[dict[str, dict[str, JsonValue]], IndexProgress]:
+        """Catalog fields of the files that are indexed as they are now, by path."""
+        if self._is_available:
+            with suppress(*_INDEX_ERRORS):  # such as a deleted database
+                return self._read(stats)
+        return {}, IndexProgress(0, 0)
+
+    def _read(
+        self, stats: Mapping[str, os.stat_result]
+    ) -> tuple[dict[str, dict[str, JsonValue]], IndexProgress]:
+        with open_db(self.db_path, read_only=True) as conn, self._lock:
+            files = {
+                path: file
+                for path, file in lookup_files(conn, stats, PREVIEWS_KIND).items()
+                if file.size_bytes == stats[path].st_size
+                and file.mtime_ns == stats[path].st_mtime_ns
+            }
+            self._load(conn, files)
+            fields: dict[str, dict[str, JsonValue]] = {}
+            done = 0
+            for path, file in files.items():
+                if file.content is None:
+                    done += 1  # it has no readable summary
+                    continue
+                fields[path] = dict(self._summaries[file.content.id])
+                if file.derived is not None:
+                    done += file.derived.version >= self._version
+                    key = (file.content.id, file.derived.updated_at_ns)
+                    fields[path].update(self._previews.get(key, {}))
+            return fields, IndexProgress(done, len(stats))
+
+    def _load(self, conn: sqlite3.Connection, files: dict[str, IndexedFile]) -> None:
+        """Read what isn't in memory yet."""
+        contents = {file.content.id for file in files.values() if file.content is not None}
+        for content_id, summary in load_summaries(conn, contents - self._summaries.keys()).items():
+            fields: dict[str, JsonValue] = {
+                "topics": summary.topics,
+                "messages": summary.message_count,
+            }
+            if summary.message_count:
+                fields["start"] = ns_to_rfc3339(summary.start_time_ns)
+                fields["end"] = ns_to_rfc3339(summary.end_time_ns)
+            self._summaries[content_id] = fields
+        missing = {
+            file.content.id: file.derived.updated_at_ns
+            for file in files.values()
+            if file.content is not None
+            and file.derived is not None
+            and is_readable_version(file.derived.version)
+            and (file.content.id, file.derived.updated_at_ns) not in self._previews
+        }
+        for content_id, fields in load_derived_fields(conn, missing, PREVIEWS_KIND).items():
+            self._previews[content_id, missing[content_id]] = fields
