@@ -80,6 +80,7 @@ User-facing notes for releases.
   `bridge` extra includes `xxhash`.
 - `index scan` now records a file with a damaged summary as an error and continues, where some
   damage stopped the whole scan, and waits for another process that writes to the database.
+  It also finds files that end in `.MCAP`.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
   also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
 - A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.

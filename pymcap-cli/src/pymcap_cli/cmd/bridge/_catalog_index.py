@@ -7,6 +7,7 @@ a request.
 
 from __future__ import annotations
 
+import atexit
 import math
 import multiprocessing
 import os
@@ -98,7 +99,7 @@ def _run_job(job: _Job, version: int, store: Path) -> tuple[dict[str, JsonValue]
     with job.path.open("rb") as stream:
         fingerprint = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
     if fingerprint != job.fingerprint:
-        raise _RecordingChangedError
+        raise _RecordingChangedError("the file changed without a new modification time")
     return fields, time.monotonic() - started
 
 
@@ -128,6 +129,7 @@ class RecordingIndexer:
         # Ran when a worker process died, such as from too little memory. Each runs alone next
         # time, which shows whose fault it was.
         self._suspects: set[str] = set()
+        self._changed: set[str] = set()
         self._is_first_scan = True
         self._done = 0
 
@@ -237,9 +239,12 @@ class RecordingIndexer:
         jobs: list[_Job],
     ) -> None:
         error = future.exception()
-        is_gone = isinstance(error, FileNotFoundError) and not job.path.exists()
-        if is_gone or isinstance(error, _RecordingChangedError):
-            return  # the next scan finds out what became of it
+        if isinstance(error, FileNotFoundError) and not job.path.exists():
+            return
+        if isinstance(error, _RecordingChangedError) and job.fingerprint not in self._changed:
+            # The next scan notices, unless the file still has the same size and time.
+            self._changed.add(job.fingerprint)
+            return
         if isinstance(error, BrokenExecutor):  # such as out of memory
             self._stop_executor()
             if job.fingerprint not in self._suspects:
@@ -285,10 +290,11 @@ def _run_indexer(library: RecordingLibrary, db_path: Path, version: int, cores: 
             initargs=(cores,),
         )
 
+    indexer = RecordingIndexer(library, db_path, version, create_executor, cores=cores)
     last_error = ""
     while True:
         try:
-            RecordingIndexer(library, db_path, version, create_executor, cores=cores).run()
+            indexer.run()
         except Exception as exc:  # noqa: BLE001 - the server runs on without anyone to restart this
             if str(exc) != last_error:
                 last_error = str(exc)
@@ -343,9 +349,14 @@ class CatalogIndex:
             target=self._supervise, args=(cores, restart_s), daemon=True
         )
         self._supervisor.start()
+        # Python waits for the process at exit, so it has to end even if close() was interrupted.
+        atexit.register(self.close)
 
     def _supervise(self, cores: int, restart_s: float) -> None:
         """Start the process, and again when it dies, such as from too little memory."""
+        if sys.platform != "win32":
+            # The process inherits this: Ctrl-C in the terminal must not end it while it starts.
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         while True:
             with self._process_lock:
                 if self._is_closing.is_set():

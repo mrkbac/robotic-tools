@@ -531,3 +531,29 @@ def test_recording_indexer_counts_an_unreadable_file_that_came_back(
 
     assert "indexing" not in _catalog(library, tmp_path)
     assert made == []
+
+
+def test_recording_indexer_gives_up_on_a_file_that_changes_without_a_new_time(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap", payload=b"first")
+    library = RecordingLibrary(root)
+    with open_db(tmp_path / "store" / "index.sqlite") as conn:
+        scanner_module.scan(root, conn, pymcap_cli_version="test")
+    stat = recording.stat()
+    _write(recording, payload=b"other")
+    os.utime(recording, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    indexer = RecordingIndexer(
+        library,
+        tmp_path / "store" / "index.sqlite",
+        _VERSION,
+        lambda: ThreadPoolExecutor(1),
+        settle_s=0,
+    )
+
+    for _ in range(4):
+        indexer.run(rescan_s=None)
+
+    assert made == ["example.mcap"] * 2
+    assert "indexing" not in _catalog(library, tmp_path)
