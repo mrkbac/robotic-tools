@@ -66,6 +66,12 @@ User-facing notes for releases.
   error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
+- `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
+  instead of the launcher page for Foxglove, which stays available at the printed address.
+  With a `--preset`, a message filter such as `--topic`, or only split ROS 2 bags, the
+  launcher still opens.
+- Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
+  also works through a proxy, such as `tailscale serve`, so other devices need only that address.
 
 ### robo-ws-bridge
 
