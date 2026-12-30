@@ -164,7 +164,9 @@ def test_catalog_server_search_links_the_picture_of_a_hit(server: CatalogServer)
     assert red < 50
 
 
-@pytest.mark.parametrize("query", ["", "q=", "q=%20", "q=red&limit=0", "q=red&limit=x"])
+@pytest.mark.parametrize(
+    "query", ["", "q=", "q=%20", "q=red&limit=0", "q=red&limit=x", f"q=red&limit={10**4000}"]
+)
 def test_catalog_server_search_rejects_bad_queries(server: CatalogServer, query: str) -> None:
     assert _get(server, f"/search?{query}")[0].status == 400
 
@@ -272,6 +274,25 @@ def test_recording_indexer_pauses_image_search_without_a_model(
 
     _index(root, tmp_path)
     assert len(open_vector_store(tmp_path).fingerprints()) == 3
+
+
+def test_unusable_vector_store_turns_only_image_search_off(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "scene-1.mcap", {"/CAM_FRONT": ["red"]})
+    (tmp_path / "vectors.sqlite").write_bytes(b"not a database" * 100)
+
+    _index(root, tmp_path)
+    index = CatalogIndex(RecordingLibrary(root), tmp_path / "index.sqlite", image_search="cpu")
+
+    path = root / "scene-1.mcap"
+    fields, _ = index.read({str(path): path.stat()})
+    assert "thumbnail" in fields[str(path)]
+    assert index.image_searcher is None
+    output = capsys.readouterr().out
+    assert "image search is paused" in output
+    assert "image search can't be used" in output
 
 
 def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:

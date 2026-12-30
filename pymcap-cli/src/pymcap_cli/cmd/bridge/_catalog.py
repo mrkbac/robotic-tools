@@ -278,7 +278,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
     def _send_hits(self, query: dict[str, list[str]], *, send_body: bool) -> None:
         text = query.get("q", [""])[0].strip()
         limit = query.get("limit", [str(_DEFAULT_HITS)])[0]
-        if not text or not limit.isdecimal() or not 1 <= int(limit) <= _MAX_HITS:
+        if not text or not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= _MAX_HITS:
             self.send_error(
                 HTTPStatus.BAD_REQUEST, f"q must have a text, and limit be 1 to {_MAX_HITS}"
             )

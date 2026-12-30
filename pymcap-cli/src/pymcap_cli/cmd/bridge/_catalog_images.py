@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from functools import lru_cache
@@ -39,10 +40,15 @@ if TYPE_CHECKING:
 # Things stay in view for 1.5 s at the median: this catches 70% of them, one second 90%.
 _INTERVAL_NS = 2_000_000_000
 _HIT_WIDTH = 480
+_STORE_NAME = "vectors.sqlite"
 
 
 def open_vector_store(store: Path) -> VectorStore:
-    return VectorStore(store / "vectors.sqlite")
+    path = store / _STORE_NAME
+    try:
+        return VectorStore(path)
+    except sqlite3.Error as exc:
+        raise OSError(f"{path}: {exc}") from exc
 
 
 @lru_cache(maxsize=1)
@@ -101,7 +107,10 @@ def embed_recording(
     model = _load_image_model(device, threads)
     with McapFile.open(path) as recording:
         vectors = embed_frames(_read_frames(recording), model)
-    open_vector_store(store).put(fingerprint, vectors)
+    try:
+        open_vector_store(store).put(fingerprint, vectors)
+    except (OSError, sqlite3.Error) as exc:  # such as a full disk
+        raise IndexPausedError(f"{store / _STORE_NAME}: {exc}") from exc
     return {"frames": len(vectors.frames), "device": model.device_name}
 
 

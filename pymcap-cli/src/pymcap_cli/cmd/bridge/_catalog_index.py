@@ -111,7 +111,7 @@ class _Outcome:
 
 
 class IndexPausedError(RuntimeError):
-    """Raised by a worker when it would fail for every recording at the moment."""
+    """A stage would fail for every recording at the moment."""
 
 
 def _run_previews(job: _Job, version: int, store: Path) -> _Outcome:
@@ -175,15 +175,19 @@ class _Stage:
         if time.monotonic() < self._paused_until:
             return
         files = lookup_files(conn, entries, self._kind)
-        existing = self._find_existing(
-            {
-                file.fingerprint: file.derived.version
-                for file in files.values()
-                if file.derived is not None
-                and file.derived.version >= self._version
-                and not file.derived.has_error
-            }
-        )
+        try:
+            existing = self._find_existing(
+                {
+                    file.fingerprint: file.derived.version
+                    for file in files.values()
+                    if file.derived is not None
+                    and file.derived.version >= self._version
+                    and not file.derived.has_error
+                }
+            )
+        except IndexPausedError as exc:
+            self._pause(str(exc))
+            return
         skipped = self._failed | {job.fingerprint for job in self.running.values()}
         jobs: dict[str, tuple[int, _Job]] = {}
         for abs_path, file in files.items():
@@ -290,6 +294,16 @@ class RecordingIndexer:
                 if previews_dir(store, fingerprint, made_version).is_dir()
             }
 
+        def find_embedded(versions: Mapping[str, int]) -> set[str]:
+            try:
+                from pymcap_cli.cmd.bridge._catalog_images import (  # noqa: PLC0415
+                    open_vector_store,
+                )
+
+                return open_vector_store(store).fingerprints() & versions.keys()
+            except (ImportError, *_INDEX_ERRORS) as exc:
+                raise IndexPausedError(f"{type(exc).__name__}: {exc}") from exc
+
         # In this order: a stage starts nothing while an earlier one has something to do.
         self._stages = [
             _Stage(
@@ -303,16 +317,13 @@ class RecordingIndexer:
             )
         ]
         if image_search is not None:
-            from pymcap_cli.cmd.bridge._catalog_images import open_vector_store  # noqa: PLC0415
-
-            vectors = open_vector_store(store)
             self._stages.append(
                 _Stage(
                     IMAGE_SEARCH_KIND,
                     "image search",
                     image_search_version(),
                     partial(_run_image_search, store=store, device=image_search, threads=cores),
-                    lambda versions: vectors.fingerprints() & versions.keys(),
+                    find_embedded,
                     create_executor,
                     workers=1,  # the model uses all the cores by itself
                 )
@@ -456,14 +467,21 @@ class CatalogIndex:
         try:
             with open_db(db_path):  # creates or migrates it
                 pass
-            if image_search is not None:
-                from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher  # noqa: PLC0415
-
-                self.image_searcher = ImageSearcher(self.store)
         except _INDEX_ERRORS as exc:
             console.print(
                 f"[yellow]Catalog index failed:[/] {escape(f'{db_path}: {exc}')}", soft_wrap=True
             )
+        if image_search is not None:
+            try:
+                from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher  # noqa: PLC0415
+
+                self.image_searcher = ImageSearcher(self.store)
+            except (ImportError, *_INDEX_ERRORS) as exc:
+                self._image_search = None
+                console.print(
+                    f"[yellow]Catalog image search can't be used:[/] {escape(str(exc))}",
+                    soft_wrap=True,
+                )
         if not has_pillow():
             console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli\\[bridge,image]")
         elif not has_video_support():
