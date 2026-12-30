@@ -95,13 +95,13 @@ def _read_frames(recording: McapFile) -> Iterator[CameraFrame]:
 
 
 def embed_recording(
-    path: Path, summary_fingerprint: str, store: Path, device: Device, threads: int
+    path: Path, fingerprint: str, store: Path, device: Device, threads: int
 ) -> dict[str, JsonValue]:
     """Store the vectors of one MCAP's camera frames."""
     model = _load_image_model(device, threads)
     with McapFile.open(path) as recording:
         vectors = embed_frames(_read_frames(recording), model)
-    open_vector_store(store).put(summary_fingerprint, vectors)
+    open_vector_store(store).put(fingerprint, vectors)
     return {"frames": len(vectors.frames), "device": model.device_name}
 
 
@@ -130,7 +130,7 @@ class ImageSearcher:
         self._model: TextModel | None = None
         self._index: ImageIndex | None = None
 
-    def search(self, text: str, limit: int, summary_fingerprints: Collection[str]) -> list[ImageHit]:
+    def search(self, text: str, limit: int, fingerprints: Collection[str]) -> list[ImageHit]:
         """The best moments in these recordings. Raises OSError if the model can't be loaded."""
         with self._lock:
             if self._model is None:
@@ -138,10 +138,8 @@ class ImageSearcher:
             if self._index is None:
                 self._index = ImageIndex(self._store)
         self._index.refresh()
-        return self._index.search_text(
-            self._model.embed(text), limit, content_ids=summary_fingerprints
-        )
+        return self._index.search_text(self._model.embed(text), limit, fingerprints=fingerprints)
 
     def searchable(self) -> set[str]:
         """The fingerprints of the recordings that are indexed."""
-        return self._store.content_ids()
+        return self._store.fingerprints()

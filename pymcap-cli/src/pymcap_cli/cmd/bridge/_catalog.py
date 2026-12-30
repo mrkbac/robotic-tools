@@ -11,8 +11,8 @@ import socket
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +42,7 @@ _DEFAULT_HITS = 50
 _MAX_HITS = 500
 _LISTING_AGE_S = 30
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/(previews/s\d+-[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
+_PREVIEW_RE = re.compile(r"/(previews/[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
 
 
 def has_catalog_recordings(library: RecordingLibrary) -> bool:
@@ -132,7 +132,7 @@ class CatalogSearch:
         searchable = searcher.searchable() & ids.keys()
         hits: list[JsonValue] = []
         for hit in searcher.search(text, limit, searchable):
-            recording = ids[hit.content_id]
+            recording = ids[hit.fingerprint]
             frame = urlencode({"topic": hit.topic, "time": hit.log_time_ns})
             hits.append(
                 {

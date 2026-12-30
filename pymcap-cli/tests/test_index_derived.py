@@ -46,21 +46,22 @@ def test_lookup_files_returns_the_state_of_one_kind(tmp_path: Path) -> None:
         assert files[str(unreadable)].content is None
         content = files[str(recording)].content
         assert content is not None
+        fingerprint = files[str(recording)].fingerprint
         assert content.start_time_ns == 1_700_000_000_000_000_000
         assert files[str(recording)].derived is None
 
-        record_derived(conn, content.id, "previews", 3, ValueError("no chunks"))
+        record_derived(conn, fingerprint, "previews", 3, ValueError("no chunks"))
         failed = lookup_files(conn, paths, "previews")[str(recording)].derived
         assert failed is not None
         assert (failed.version, failed.has_error) == (3, True)
-        assert load_derived_fields(conn, [content.id], "previews") == {}
+        assert load_derived_fields(conn, [fingerprint], "previews") == {}
 
-        record_derived(conn, content.id, "previews", 4, {"thumbnail": "0.jpg"})
+        record_derived(conn, fingerprint, "previews", 4, {"thumbnail": "0.jpg"})
         made = lookup_files(conn, paths, "previews")[str(recording)].derived
         assert made is not None
         assert (made.version, made.has_error) == (4, False)
-        assert load_derived_fields(conn, [content.id], "previews") == {
-            content.id: {"thumbnail": "0.jpg"}
+        assert load_derived_fields(conn, [fingerprint], "previews") == {
+            fingerprint: {"thumbnail": "0.jpg"}
         }
         assert lookup_files(conn, paths, "other")[str(recording)].derived is None
 

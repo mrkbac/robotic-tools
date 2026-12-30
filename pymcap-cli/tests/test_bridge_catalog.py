@@ -276,8 +276,8 @@ def test_catalog_server_answers_range_preflight(server: CatalogServer) -> None:
         "/previews/../summary.json",
         "/index.sqlite",
         "/previews/../index.sqlite",
-        "/previews/s1-0123456789abcdef0123456789abcdef/12/0/0.jpg",
-        f"/previews/s1-0123456789abcdef0123456789abcdef/12/0/{'1' * 300}.jpg",
+        "/previews/0123456789abcdef0123456789abcdef/12/0/0.jpg",
+        f"/previews/0123456789abcdef0123456789abcdef/12/0/{'1' * 300}.jpg",
     ],
 )
 def test_catalog_server_does_not_serve_unknown_paths(

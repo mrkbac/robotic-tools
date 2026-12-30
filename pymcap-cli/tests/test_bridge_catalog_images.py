@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import json
@@ -67,8 +68,6 @@ def _picture(color: str, stripe: int) -> bytes:
 
 def _write(path: Path, frames: dict[str, list[str]], *, step_ns: int = 20 * _SECOND) -> None:
     """One picture of the color per step and camera topic."""
-    import base64  # noqa: PLC0415
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as stream:
         writer = McapWriter(stream, chunk_size=1)
@@ -272,13 +271,13 @@ def test_recording_indexer_pauses_image_search_without_a_model(
     assert "image search is paused: no usable GPU found" in capsys.readouterr().out
 
     _index(root, tmp_path)
-    assert len(open_vector_store(tmp_path).content_ids()) == 3
+    assert len(open_vector_store(tmp_path).fingerprints()) == 3
 
 
-def test_embed_recording_takes_a_frame_every_two_seconds_and_no_raw_copies(tmp_path: Path) -> None:
+def test_embed_recording_takes_a_frame_every_two_seconds(tmp_path: Path) -> None:
     recording = tmp_path / "scene-1.mcap"
     _write(recording, {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}, step_ns=_SECOND)
 
-    fields = images_module.embed_recording(recording, "s1:0", tmp_path, "cpu", 1)
+    fields = images_module.embed_recording(recording, "0", tmp_path, "cpu", 1)
 
     assert fields == {"frames": 6, "device": "CPU"}

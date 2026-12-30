@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import pytest
@@ -55,6 +56,15 @@ def test_connect_creates_db_and_applies_schema(tmp_path: Path) -> None:
 
         applied = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
         assert applied == [(version,) for version in range(1, CURRENT_SCHEMA_VERSION + 1)]
+
+
+def test_connect_creates_db_from_several_connections_at_once(tmp_path: Path) -> None:
+    def create(attempt: int) -> int:
+        with open_db(tmp_path / f"{attempt // 4}.sqlite") as conn:
+            return conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+
+    with ThreadPoolExecutor(4) as executor:
+        assert set(executor.map(create, range(24))) == {CURRENT_SCHEMA_VERSION}
 
 
 def test_reopen_is_idempotent(tmp_path: Path) -> None:

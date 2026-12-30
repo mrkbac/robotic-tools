@@ -38,6 +38,7 @@ from pymcap_cli.cmd.bridge._catalog_previews import (
     ns_to_rfc3339,
     previews_dir,
     previews_version,
+    remove_stale_previews,
 )
 from pymcap_cli.cmd.bridge._shared import console
 from pymcap_cli.cmd.index._helpers import _pymcap_cli_version
@@ -60,8 +61,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import FrameType
 
-    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
     from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher
+    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
     from pymcap_cli.image_search.model import Device
     from pymcap_cli.index.derived import JsonValue
 
@@ -100,8 +101,7 @@ def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEnt
 class _Job:
     path: Path
     label: str
-    content_id: int
-    summary_fingerprint: str
+    fingerprint: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +116,7 @@ class IndexPausedError(RuntimeError):
 
 def _run_previews(job: _Job, version: int, store: Path) -> _Outcome:
     started = time.monotonic()
-    fields = make_previews(job.path, job.summary_fingerprint, version, store)
+    fields = make_previews(job.path, job.fingerprint, version, store)
     return _Outcome(fields, time.monotonic() - started)
 
 
@@ -124,7 +124,7 @@ def _run_image_search(job: _Job, store: Path, device: Device, threads: int) -> _
     from pymcap_cli.cmd.bridge._catalog_images import embed_recording  # noqa: PLC0415
 
     started = time.monotonic()
-    fields = embed_recording(job.path, job.summary_fingerprint, store, device, threads)
+    fields = embed_recording(job.path, job.fingerprint, store, device, threads)
     return _Outcome(fields, time.monotonic() - started)
 
 
@@ -155,7 +155,10 @@ class _Stage:
         self._workers = workers
         self._executor: Executor | None = None
         self._jobs: list[_Job] = []  # the last one is next
-        self._failed: set[int] = set()  # tried again after a restart
+        self._failed: set[str] = set()  # tried again after a restart
+        # Ran when a worker process died, such as from too little memory. Each runs alone next
+        # time, which shows whose fault it was.
+        self._suspects: set[str] = set()
         self._done = 0
         self._paused_until = -math.inf
         self._pause_reason = ""
@@ -174,31 +177,26 @@ class _Stage:
         files = lookup_files(conn, entries, self._kind)
         existing = self._find_existing(
             {
-                file.content.summary_fingerprint: file.derived.version
+                file.fingerprint: file.derived.version
                 for file in files.values()
-                if file.content is not None
-                and file.derived is not None
+                if file.derived is not None
                 and file.derived.version >= self._version
                 and not file.derived.has_error
             }
         )
-        skipped = self._failed | {job.content_id for job in self.running.values()}
-        jobs: dict[int, tuple[int, _Job]] = {}
+        skipped = self._failed | {job.fingerprint for job in self.running.values()}
+        jobs: dict[str, tuple[int, _Job]] = {}
         for abs_path, file in files.items():
             content = file.content
-            if (
-                content is None
-                or content.id in skipped
-                or content.summary_fingerprint in existing
-            ):
+            if content is None or file.fingerprint in skipped or file.fingerprint in existing:
                 continue
             entry, path = entries[abs_path]
-            job = _Job(path, entry.path, content.id, content.summary_fingerprint)
-            jobs[content.id] = (content.start_time_ns, job)
+            job = _Job(path, entry.path, file.fingerprint)
+            jobs[file.fingerprint] = (content.start_time_ns, job)
         self._jobs = [job for _, job in sorted(jobs.values(), key=lambda item: item[0])]
 
     def start_jobs(self) -> None:
-        while self._jobs and len(self.running) < self._workers:
+        while self._jobs and len(self.running) < self._workers and not self._is_suspect_next():
             if self._executor is None:
                 self._executor = self._create_executor()
             try:
@@ -207,6 +205,11 @@ class _Stage:
                 self.stop_executor()
                 break
             self.running[future] = self._jobs.pop()
+
+    def _is_suspect_next(self) -> bool:
+        """Whether the next job has to wait because a suspect is running or is the next one."""
+        together = {self._jobs[-1].fingerprint, *(job.fingerprint for job in self.running.values())}
+        return bool(self.running) and not self._suspects.isdisjoint(together)
 
     def stop_executor(self) -> None:
         if self._executor is not None:
@@ -223,9 +226,13 @@ class _Stage:
             return
         if isinstance(error, BrokenExecutor):  # such as out of memory
             self.stop_executor()
+            if job.fingerprint not in self._suspects:
+                self._suspects.add(job.fingerprint)
+                self._jobs.insert(0, job)
+                return
         if isinstance(error, Exception):
-            self._failed.add(job.content_id)
-            record_derived(conn, job.content_id, self._kind, self._version, error)
+            self._failed.add(job.fingerprint)
+            record_derived(conn, job.fingerprint, self._kind, self._version, error)
             console.print(
                 f"[yellow]Catalog {self._label} failed[/] {escape(job.label)}: "
                 f"{escape(str(error))}",
@@ -233,7 +240,7 @@ class _Stage:
             )
             return
         outcome = future.result()
-        record_derived(conn, job.content_id, self._kind, self._version, outcome.fields)
+        record_derived(conn, job.fingerprint, self._kind, self._version, outcome.fields)
         self._done += 1
         total = self._done + len(self.running) + len(self._jobs)
         console.print(
@@ -272,7 +279,9 @@ class RecordingIndexer:
         self._library = library
         self._db_path = db_path
         self._settle_s = settle_s
+        self._is_first_scan = True
         store = db_path.parent
+        self._store = store
 
         def find_existing_previews(versions: Mapping[str, int]) -> set[str]:
             return {
@@ -303,7 +312,7 @@ class RecordingIndexer:
                     "image search",
                     image_search_version(),
                     partial(_run_image_search, store=store, device=image_search, threads=cores),
-                    lambda versions: vectors.content_ids() & versions.keys(),
+                    lambda versions: vectors.fingerprints() & versions.keys(),
                     create_executor,
                     workers=1,  # the model uses all the cores by itself
                 )
@@ -311,36 +320,50 @@ class RecordingIndexer:
 
     def run(self, *, rescan_s: float | None = _RESCAN_S) -> None:
         """Index forever, or once when ``rescan_s`` is None."""
-        with open_db(self._db_path) as conn:
-            while True:
-                started = time.monotonic()
-                self._scan(conn)
-                next_scan = math.inf
-                if rescan_s is not None:
-                    # A slow walk, such as over a network, gets longer pauses.
-                    now = time.monotonic()
-                    next_scan = now + max(rescan_s, 10 * (now - started))
-                while (
-                    any(stage.is_busy for stage in self._stages) and time.monotonic() < next_scan
-                ):
-                    self._work(conn, next_scan)
-                if rescan_s is None:
-                    return
-                time.sleep(max(0, next_scan - time.monotonic()))
+        remove_stale_previews(self._store)
+        try:
+            with open_db(self._db_path) as conn:
+                while True:
+                    pause_s = self._scan(conn, rescan_s or 0)
+                    next_scan = math.inf if rescan_s is None else time.monotonic() + pause_s
+                    while (
+                        any(stage.is_busy for stage in self._stages)
+                        and time.monotonic() < next_scan
+                    ):
+                        self._work(conn, next_scan)
+                    if rescan_s is None:
+                        return
+                    time.sleep(max(0, next_scan - time.monotonic()))
+        finally:
+            for stage in self._stages:
+                stage.stop_executor()
 
-    def _scan(self, conn: sqlite3.Connection) -> None:
-        """Update the database and plan what is left to make."""
+    def _scan(self, conn: sqlite3.Connection, pause_s: float) -> float:
+        """Update the database and plan what is left to make.
+
+        Returns the pause until the next scan, at least ``pause_s``.
+        """
+        started = time.monotonic()
         errored = 0
+        has_changes = False
         for root in self._library.scan_roots():
             if root != self._library.root and root.is_dir():
                 continue  # a selected split bag, which the catalog leaves out
-            errored += scan(
+            stats = scan(
                 root,
                 conn,
                 pymcap_cli_version=_pymcap_cli_version(),
                 jobs=1,
+                retry_errors=self._is_first_scan,
                 settle_s=self._settle_s,
-            ).errored
+                is_rescan=True,
+            )
+            errored += stats.errored
+            has_changes |= stats.indexed + stats.fingerprint_reused + stats.errored > 0
+        self._is_first_scan = False
+        if not has_changes:
+            # A slow walk alone, such as over a network, gets longer pauses.
+            pause_s = max(pause_s, 10 * (time.monotonic() - started))
         if errored:
             console.print(
                 f"[yellow]Catalog: files without a readable summary: {errored}.[/] "
@@ -350,6 +373,7 @@ class RecordingIndexer:
         entries = {str(path): (entry, path) for entry, path in catalog_recordings(self._library)}
         for stage in self._stages:
             stage.plan(conn, entries)
+        return pause_s
 
     def _work(self, conn: sqlite3.Connection, until: float) -> None:
         for stage in self._stages:
@@ -398,10 +422,13 @@ def _run_indexer(
             RecordingIndexer(
                 library, db_path, version, create_executor, cores=cores, image_search=image_search
             ).run()
-        except _INDEX_ERRORS as exc:
+        except Exception as exc:  # noqa: BLE001 - the server runs on without anyone to restart this
             if str(exc) != last_error:
                 last_error = str(exc)
-                console.print(f"[yellow]Catalog index failed:[/] {escape(last_error)}")
+                console.print(
+                    f"[yellow]Catalog index failed:[/] {type(exc).__name__}: {escape(last_error)}",
+                    soft_wrap=True,
+                )
         time.sleep(_RESCAN_S)
 
 
@@ -423,21 +450,20 @@ class CatalogIndex:
         self._library = library
         self._lock = threading.Lock()
         self._summaries: dict[int, dict[str, JsonValue]] = {}
-        self._previews: dict[tuple[int, int], dict[str, JsonValue]] = {}
+        self._previews: dict[tuple[str, int], dict[str, JsonValue]] = {}
         self._process: multiprocessing.process.BaseProcess | None = None
         self._version = previews_version()
-        self._is_available = False
         try:
             with open_db(db_path):  # creates or migrates it
-                self._is_available = True
+                pass
+            if image_search is not None:
+                from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher  # noqa: PLC0415
+
+                self.image_searcher = ImageSearcher(self.store)
         except _INDEX_ERRORS as exc:
             console.print(
                 f"[yellow]Catalog index failed:[/] {escape(f'{db_path}: {exc}')}", soft_wrap=True
             )
-        if self._is_available and image_search is not None:
-            from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher  # noqa: PLC0415
-
-            self.image_searcher = ImageSearcher(self.store)
         if not has_pillow():
             console.print("[yellow]Catalog previews need Pillow:[/] use pymcap-cli\\[bridge,image]")
         elif not has_video_support():
@@ -451,8 +477,6 @@ class CatalogIndex:
 
     def start(self, cores: int) -> None:
         """Index in a process of its own from now on, until ``close``."""
-        if not self._is_available:
-            return
         self._process = multiprocessing.get_context("spawn").Process(
             target=_run_indexer,
             args=(self._library, self.db_path, self._version, cores, self._image_search),
@@ -473,19 +497,15 @@ class CatalogIndex:
         self, stats: Mapping[str, os.stat_result]
     ) -> tuple[dict[str, dict[str, JsonValue]], IndexProgress]:
         """Catalog fields of the files that are indexed as they are now, by path."""
-        if self._is_available:
-            with suppress(*_INDEX_ERRORS):  # such as a deleted database
-                return self._read(stats)
+        with suppress(*_INDEX_ERRORS):  # such as a deleted database
+            return self._read(stats)
         return {}, IndexProgress(0, 0)
 
     def read_fingerprints(self, stats: Mapping[str, os.stat_result]) -> dict[str, str]:
-        """What identifies the content of each file that is indexed as it is now, by path."""
+        """What identifies the bytes of each file that is indexed as it is now, by path."""
         with open_db(self.db_path, read_only=True) as conn:
-            return {
-                path: file.content.summary_fingerprint
-                for path, file in self._lookup_unchanged(conn, stats).items()
-                if file.content is not None
-            }
+            files = self._lookup_unchanged(conn, stats)
+            return {path: file.fingerprint for path, file in files.items()}
 
     def _lookup_unchanged(
         self, conn: sqlite3.Connection, stats: Mapping[str, os.stat_result]
@@ -511,7 +531,7 @@ class CatalogIndex:
                 fields[path] = dict(self._summaries[file.content.id])
                 if file.derived is not None:
                     done += file.derived.version >= self._version
-                    key = (file.content.id, file.derived.updated_at_ns)
+                    key = (file.fingerprint, file.derived.updated_at_ns)
                     fields[path].update(self._previews.get(key, {}))
             return fields, IndexProgress(done, len(stats))
 
@@ -528,12 +548,11 @@ class CatalogIndex:
                 fields["end"] = ns_to_rfc3339(summary.end_time_ns)
             self._summaries[content_id] = fields
         missing = {
-            file.content.id: file.derived.updated_at_ns
+            file.fingerprint: file.derived.updated_at_ns
             for file in files.values()
-            if file.content is not None
-            and file.derived is not None
+            if file.derived is not None
             and is_readable_version(file.derived.version)
-            and (file.content.id, file.derived.updated_at_ns) not in self._previews
+            and (file.fingerprint, file.derived.updated_at_ns) not in self._previews
         }
-        for content_id, fields in load_derived_fields(conn, missing, PREVIEWS_KIND).items():
-            self._previews[content_id, missing[content_id]] = fields
+        for fingerprint, fields in load_derived_fields(conn, missing, PREVIEWS_KIND).items():
+            self._previews[fingerprint, missing[fingerprint]] = fields

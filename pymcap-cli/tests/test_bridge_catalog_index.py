@@ -11,6 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
+import pymcap_cli.index.scanner as scanner_module
 import pytest
 from pymcap_cli.cmd.bridge._catalog import create_catalog
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, RecordingIndexer
@@ -28,14 +29,20 @@ _START_NS = 1_700_000_000_000_000_000
 _VERSION = 12
 
 
-def _write(path: Path, *, topic: str = "/LIDAR_TOP", start_ns: int = _START_NS) -> Path:
+def _write(
+    path: Path,
+    *,
+    topic: str = "/LIDAR_TOP",
+    start_ns: int = _START_NS,
+    payload: bytes = b"payload",
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as stream:
         writer = McapWriter(stream)
         writer.start()
         writer.add_schema(1, "example/Raw", "text", b"bytes data")
         writer.add_channel(1, topic, "raw", 1)
-        writer.add_message(1, start_ns, b"payload", publish_time=start_ns)
+        writer.add_message(1, start_ns, payload, publish_time=start_ns)
         writer.finish()
     return path
 
@@ -214,24 +221,92 @@ def test_recording_indexer_reads_only_the_selected_recordings(
     assert sorted(made) == ["example.mcap", "other.mcap"]
 
 
-def test_recording_indexer_continues_after_a_worker_process_dies(
-    tmp_path: Path, made: list[str]
+@pytest.mark.usefixtures("made")
+def test_recording_indexer_blames_only_the_recording_that_kills_its_worker(
+    tmp_path: Path,
 ) -> None:
-    class BrokenExecutor(ThreadPoolExecutor):
-        def submit(self, *_args, **_kwargs) -> Future:
+    class CrashingExecutor(Executor):
+        """Like a process pool: once a worker dies, everything that runs with it fails."""
+
+        def __init__(self) -> None:
+            self._is_broken = False
+
+        def submit(self, fn: Callable, /, *args, **_kwargs) -> Future:
             future: Future = Future()
-            future.set_exception(BrokenProcessPool("a worker died"))
+            self._is_broken |= args[0].label == "killer.mcap"
+            if self._is_broken:
+                future.set_exception(BrokenProcessPool("a worker died"))
+            else:
+                future.set_result(fn(*args))
             return future
 
     root = tmp_path / "recordings"
-    _write(root / "first.mcap", start_ns=_START_NS + 1)
+    _write(root / "killer.mcap", start_ns=_START_NS + 1)
+    _write(root / "a.mcap")
+    _write(root / "b.mcap", topic="/CAM_FRONT")
+    library = RecordingLibrary(root)
+
+    RecordingIndexer(
+        library,
+        tmp_path / "store" / "index.sqlite",
+        _VERSION,
+        CrashingExecutor,
+        cores=3,
+        settle_s=0,
+    ).run(rescan_s=None)
+
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "a.mcap": "a.mcap-12.jpg",
+        "b.mcap": "b.mcap-12.jpg",
+        "killer.mcap": None,
+    }
+
+
+def test_recording_indexer_retries_an_unreadable_recording_after_a_restart(
+    tmp_path: Path, made: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
     _write(root / "example.mcap")
     library = RecordingLibrary(root)
-    executors = [ThreadPoolExecutor(1), BrokenExecutor(1)]
 
-    _index(library, tmp_path, create_executor=executors.pop)
+    def fail_read(*_args) -> str:
+        raise OSError("input/output error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scanner_module, "fingerprint_stream", fail_read)
+        _index(library, tmp_path)
+    assert made == []
+
+    _index(library, tmp_path)
 
     assert made == ["example.mcap"]
+
+
+@pytest.mark.usefixtures("made")
+def test_recording_indexer_tells_recordings_with_the_same_summary_apart(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "original.mcap", payload=b"original")
+    _write(root / "blurred.mcap", payload=b"blurred")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "blurred.mcap": "blurred.mcap-12.jpg",
+        "original.mcap": "original.mcap-12.jpg",
+    }
+
+
+def test_recording_indexer_indexes_a_selected_file_with_an_upper_case_suffix(
+    tmp_path: Path, made: list[str]
+) -> None:
+    recording = _write(tmp_path / "recordings" / "EXAMPLE.MCAP")
+
+    _index(RecordingLibrary.from_paths((recording,)), tmp_path)
+
+    assert made == ["EXAMPLE.MCAP"]
 
 
 def test_catalog_index_counts_an_unreadable_recording_as_done(
