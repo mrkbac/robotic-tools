@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import io
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -91,6 +93,20 @@ def test_fetch_model_file_rejects_changed_content(tmp_path: Path) -> None:
     assert list((tmp_path / "models").iterdir()) == []
 
 
+def test_fetch_model_file_reports_a_broken_download_as_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _BrokenResponse(io.BytesIO):
+        def read(self, _size: int | None = -1) -> bytes:
+            raise http.client.IncompleteRead(b"")
+
+    file = _model_file(tmp_path, "model.onnx")
+    monkeypatch.setattr(model.urllib.request, "urlopen", lambda *_, **__: _BrokenResponse())
+
+    with pytest.raises(OSError, match="broke off"):
+        fetch_model_file(file, tmp_path / "models")
+
+
 @pytest.mark.usefixtures("fake_runtime")
 def test_image_model_embed_gives_whole_picture_and_quarters(tmp_path: Path) -> None:
     pixels = np.zeros((40, 60, 3), np.uint8)
@@ -140,6 +156,19 @@ def test_image_model_uses_gpu_unless_forbidden(
     assert ImageModel(model_dir=tmp_path).device_name == "CUDA"
     assert ImageModel(device="gpu", model_dir=tmp_path).device_name == "CUDA"
     assert ImageModel(device="cpu", model_dir=tmp_path).device_name == "CPU"
+
+
+@pytest.mark.usefixtures("fake_runtime")
+def test_image_model_uses_cpu_when_only_the_gpu_file_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = ModelFile("fp16.onnx", (tmp_path / "missing").as_uri(), "0" * 64)
+    monkeypatch.setattr(model, "IMAGE_MODEL", missing)
+    monkeypatch.setattr(model.ort, "get_available_providers", lambda: ["CUDAExecutionProvider"])
+
+    assert ImageModel(model_dir=tmp_path).device_name == "CPU"
+    with pytest.raises(OSError, match="missing"):
+        ImageModel(device="gpu", model_dir=tmp_path)
 
 
 @pytest.mark.usefixtures("fake_runtime")

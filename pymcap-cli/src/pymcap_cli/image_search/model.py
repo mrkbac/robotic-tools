@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.resources
 import importlib.util
 import logging
@@ -106,6 +107,8 @@ def fetch_model_file(file: ModelFile, directory: Path) -> Path:
         if digest.hexdigest() != file.sha256:
             raise OSError(f"downloaded {file.name} is damaged or was changed: {file.url}")
         tmp_path.replace(path)
+    except http.client.HTTPException as exc:
+        raise OSError(f"download of {file.name} broke off: {exc!r}") from exc
     finally:
         tmp_path.unlink(missing_ok=True)
     return path
@@ -186,6 +189,7 @@ class ImageModel:
     ) -> None:
         self._model_dir = model_dir if model_dir is not None else default_model_dir()
         self._threads = threads
+        self._is_gpu_required = device == "gpu"
         if device != "cpu" and self._use_gpu():
             return
         if device == "gpu":
@@ -233,7 +237,13 @@ class ImageModel:
         self, name: str, *, provider: str | None = None, webgpu: ort.OrtEpDevice | None = None
     ) -> bool:
         """Start on this GPU, and keep it only if it computes a known vector right."""
-        path = str(fetch_model_file(IMAGE_MODEL, self._model_dir))
+        try:
+            path = str(fetch_model_file(IMAGE_MODEL, self._model_dir))
+        except OSError as exc:
+            if self._is_gpu_required:
+                raise
+            logger.warning("%s is not used, its model can't be loaded: %s", name, exc)
+            return False
         options = _create_session_options(self._threads)
         try:
             if webgpu is not None:

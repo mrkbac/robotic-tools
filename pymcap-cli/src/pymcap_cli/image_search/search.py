@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 # Frames that are compared precisely. 1,000 already find 99% of the true best 20 among 4,400 frames.
 _CANDIDATES = 5000
+# Of those, from one scene. Otherwise a long stop at the right place would crowd out the rest.
+_CANDIDATES_PER_SCENE = 10
 # Hits closer together show the same scene.
 _SCENE_NS = 10_000_000_000
 _SCAN_FRAMES = 50_000
@@ -39,8 +41,14 @@ class ImageHit:
 class _Snapshot:
     recordings: list[RecordingBits]
     bits: NDArray[np.uint64]
+    log_times_ns: NDArray[np.int64]
     starts: NDArray[np.int64]
-    """Where each recording starts in ``bits``."""
+    """Where each recording starts in the arrays."""
+
+    def find_owners(self, rows: NDArray[np.intp]) -> NDArray[np.intp]:
+        """The index of the recording of each row."""
+        # The last one to start at or before the row; "right" steps over empty recordings.
+        return np.searchsorted(self.starts, rows, side="right") - 1
 
 
 def _create_snapshot(recordings: list[RecordingBits]) -> _Snapshot:
@@ -48,11 +56,14 @@ def _create_snapshot(recordings: list[RecordingBits]) -> _Snapshot:
     empty = np.empty((0, CROPS, BIT_WORDS), np.uint64)
     bits = np.concatenate([empty, *(recording.bits for recording in recordings)])
     ends = np.cumsum([0, *(len(recording.bits) for recording in recordings)], dtype=np.int64)
+    log_times_ns = np.concatenate(
+        [np.empty(0, np.int64), *(recording.log_times_ns for recording in recordings)]
+    )
     views = [
-        RecordingBits(recording.id, recording.content_id, bits[start:end])
+        RecordingBits(recording.id, recording.content_id, bits[start:end], log_times_ns[start:end])
         for recording, start, end in zip(recordings, ends[:-1], ends[1:], strict=True)
     ]
-    return _Snapshot(views, bits, ends[:-1])
+    return _Snapshot(views, bits, log_times_ns, ends[:-1])
 
 
 def _count_different_bits(
@@ -67,8 +78,34 @@ def _count_different_bits(
     return different
 
 
+def _choose_candidates(
+    snapshot: _Snapshot, rows: NDArray[np.intp], different: NDArray[np.int32]
+) -> NDArray[np.intp]:
+    """Up to ``_CANDIDATES`` of ``rows`` that differ least, but only a few of each scene."""
+    if len(rows) <= _CANDIDATES:
+        return rows
+    pool = _CANDIDATES
+    while True:
+        best = np.argpartition(different, pool)[:pool] if pool < len(rows) else np.arange(len(rows))
+        best = rows[best[np.argsort(different[best], kind="stable")]]
+        scenes = snapshot.log_times_ns[best] // _SCENE_NS
+        owners = snapshot.find_owners(best)
+        # Sorted by scene, best first within each: a row is one too many if the one that many places
+        # before it is still from the same scene.
+        order = np.lexsort((np.arange(len(best)), scenes, owners))
+        scenes, owners = scenes[order], owners[order]
+        is_kept = np.ones(len(best), bool)
+        is_kept[order[_CANDIDATES_PER_SCENE:]] = (
+            scenes[_CANDIDATES_PER_SCENE:] != scenes[:-_CANDIDATES_PER_SCENE]
+        ) | (owners[_CANDIDATES_PER_SCENE:] != owners[:-_CANDIDATES_PER_SCENE])
+        chosen = best[is_kept]
+        if len(chosen) >= _CANDIDATES or pool >= len(rows):
+            return chosen[:_CANDIDATES]
+        pool *= 4
+
+
 class ImageIndex:
-    """Searches a store. Holds 480 bytes per frame in memory, and may be used from any thread."""
+    """Searches a store. Holds 488 bytes per frame in memory, and may be used from any thread."""
 
     def __init__(self, store: VectorStore) -> None:
         self._store = store
@@ -115,13 +152,11 @@ class ImageIndex:
             is_wanted = [recording.content_id in content_ids for recording in snapshot.recordings]
             lengths = [len(recording.bits) for recording in snapshot.recordings]
             rows = rows[np.repeat(np.array(is_wanted, bool), lengths)]
-        if len(rows) > _CANDIDATES:
-            rows = rows[np.argpartition(different[rows], _CANDIDATES)[:_CANDIDATES]]
+        rows = _choose_candidates(snapshot, rows, different[rows])
         if len(rows) == 0:
             return []
 
-        # The last recording to start at or before a row; "right" steps over empty recordings.
-        owners = np.searchsorted(snapshot.starts, rows, side="right") - 1
+        owners = snapshot.find_owners(rows)
         recordings = [snapshot.recordings[owner] for owner in owners]
         positions = (rows - snapshot.starts[owners]).tolist()
         keys = [

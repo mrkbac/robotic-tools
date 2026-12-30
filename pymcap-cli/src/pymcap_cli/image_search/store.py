@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -18,16 +19,19 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 BIT_WORDS = DIMENSIONS // 64
+_WAL_ATTEMPTS = 100
+_WAL_RETRY_SECONDS = 0.1
 
-# A recording's 1-bit vectors are one value, because searching holds them all in memory. The precise
-# ones are read only for the best frames. AUTOINCREMENT: a replaced recording must get a new id, or
-# an open index would miss the change.
+# A recording's 1-bit vectors are one value, and so are its log times, because searching holds them
+# all in memory. The precise vectors are read only for the best frames.
+# AUTOINCREMENT: a replaced recording must get a new id, or an open index would miss the change.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS recording (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     model TEXT NOT NULL,
     content_id TEXT NOT NULL,
     bits BLOB NOT NULL,
+    log_times_ns BLOB NOT NULL,
     UNIQUE (model, content_id)
 );
 CREATE TABLE IF NOT EXISTS frame (
@@ -62,6 +66,20 @@ class RecordingBits:
     id: int
     content_id: str
     bits: NDArray[np.uint64]
+    log_times_ns: NDArray[np.int64]
+
+
+def _enable_wal(db: sqlite3.Connection) -> None:
+    # Two processes that create the file at once get "locked" here without SQLite waiting for it.
+    for attempt in range(1, _WAL_ATTEMPTS + 1):
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == _WAL_ATTEMPTS:
+                raise
+            time.sleep(_WAL_RETRY_SECONDS)
+        else:
+            return
 
 
 class VectorStore:
@@ -75,7 +93,7 @@ class VectorStore:
         self._path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            _enable_wal(db)
             db.executescript(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
@@ -96,9 +114,15 @@ class VectorStore:
                 "DELETE FROM recording WHERE model = ? AND content_id = ?",
                 (MODEL_VERSION, content_id),
             )
+            log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
             recording_id = db.execute(
-                "INSERT INTO recording (model, content_id, bits) VALUES (?, ?, ?)",
-                (MODEL_VERSION, content_id, recording.bits.astype("<u8").tobytes()),
+                "INSERT INTO recording (model, content_id, bits, log_times_ns) VALUES (?, ?, ?, ?)",
+                (
+                    MODEL_VERSION,
+                    content_id,
+                    recording.bits.astype("<u8").tobytes(),
+                    log_times_ns.tobytes(),
+                ),
             ).lastrowid
             db.executemany(
                 "INSERT INTO frame VALUES (?, ?, ?, ?, ?)",
@@ -124,11 +148,13 @@ class VectorStore:
         with closing(self._connect()) as db:
             for recording_id in recording_ids:
                 row = db.execute(
-                    "SELECT content_id, bits FROM recording WHERE id = ?", (recording_id,)
+                    "SELECT content_id, bits, log_times_ns FROM recording WHERE id = ?",
+                    (recording_id,),
                 ).fetchone()
                 if row is not None:
                     bits = np.frombuffer(row[1], "<u8").reshape(-1, CROPS, BIT_WORDS)
-                    found.append(RecordingBits(recording_id, row[0], bits))
+                    log_times_ns = np.frombuffer(row[2], "<i8")
+                    found.append(RecordingBits(recording_id, row[0], bits, log_times_ns))
         return found
 
     def read_frames(self, keys: Sequence[tuple[int, int]]) -> list[FrameVectors | None]:

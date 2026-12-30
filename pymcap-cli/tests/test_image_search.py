@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -201,6 +202,29 @@ def test_image_index_search_only_in_wanted_recordings(
     assert len(best) == 2
     assert {hit.content_id for hit in limited} == {"scene-0103"}
     assert index.search_image(vectors[4, 0], 5, content_ids=set()) == []
+
+
+def test_image_index_search_is_not_crowded_out_by_one_scene(
+    store: VectorStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(search, "_CANDIDATES", 4)
+    monkeypatch.setattr(search, "_CANDIDATES_PER_SCENE", 2)
+    query = _vectors(1, (1, CROPS))
+    close = normalize(query + _vectors(2, (1, CROPS)) * 0.5)
+    _put(store, "scene-0061", np.repeat(query, 40, axis=0), step_ns=SECOND // 10)
+    _put(store, "scene-0103", close)
+
+    hits = ImageIndex(store).search_image(query[0, 0], 20)
+
+    assert [hit.content_id for hit in hits] == ["scene-0061", "scene-0103"]
+
+
+def test_vector_store_can_be_created_by_many_threads_at_once(tmp_path: Path) -> None:
+    for attempt in range(10):
+        path = tmp_path / str(attempt) / "vectors.sqlite"
+        with ThreadPoolExecutor(8) as pool:
+            stores = list(pool.map(lambda _, path=path: VectorStore(path), range(8)))
+        assert stores[0].content_ids() == set()
 
 
 def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorStore) -> None:
