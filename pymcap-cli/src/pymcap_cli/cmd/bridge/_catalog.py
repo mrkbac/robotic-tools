@@ -33,7 +33,10 @@ _PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32}/\d+/\d{3}\.jpg)")
 def catalog_recordings(library: RecordingLibrary) -> Iterator[tuple[RecordingEntry, Path]]:
     """The recordings a catalog can list: a remote-file source is one MCAP, not a split bag."""
     for entry in library.recordings():
-        path = library.resolve([entry.path])[0]
+        try:
+            path = library.resolve([entry.path])[0]
+        except ValueError:
+            continue  # deleted since it was listed, or a link to a file that isn't an .mcap
         if not path.is_dir():
             yield entry, path
 

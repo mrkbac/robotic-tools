@@ -368,8 +368,9 @@ def serve(
     The browser opens the recordings as a catalog in Digitalis, which reads the files
     directly from the next port (``--port`` + 1). ``--port`` serves a recording browser
     for Foxglove instead. Each Foxglove connection gets an independent playback timeline
-    and accepts repeated ``file=`` query parameters at ``/ws``. Presets and filters only
-    apply there, so with one of them that page opens.
+    and accepts repeated ``file=`` query parameters at ``/ws``. Presets, filters and
+    playback options only apply there, so with one of them that page opens. It also opens
+    with a ``--host`` that is not this machine's own localhost.
 
     Examples
     --------
@@ -454,6 +455,7 @@ def serve(
         )
 
         was_stopped = False
+        should_loop = loop  # run_library uses the name for its event loop
 
         catalog_server = CatalogServer(
             library,
@@ -486,10 +488,14 @@ def serve(
                     "protect remote access with a trusted network or reverse proxy."
                 )
             if not no_browser:
-                # Only Foxglove sessions convert and filter messages, and play split bags.
+                # Only Foxglove sessions convert, filter or pace messages, and play split bags.
+                # Browsers let the Digitalis website read plain http only from this machine.
                 needs_foxglove = (
                     transform_config is not None
                     or message_filter != MessageFilterOptions()
+                    or speed != 1.0
+                    or not should_loop
+                    or hosts[0] not in {"localhost", "127.0.0.1", "[::1]"}
                     or next(catalog_recordings(library), None) is None
                 )
                 _launch_url(urls[0] if needs_foxglove else digitalis_url)

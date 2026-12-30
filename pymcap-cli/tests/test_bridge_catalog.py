@@ -297,6 +297,18 @@ def test_catalog_server_root_opens_digitalis_with_the_visited_address(
     assert parse_qs(url.query) == {"catalog": [catalog]}
 
 
+def test_create_catalog_skips_a_link_to_a_file_with_another_suffix(tmp_path: Path) -> None:
+    _write_mcap(tmp_path / "example.mcap", "/LIDAR_TOP", [1_700_000_000_000_000_000])
+    (tmp_path / "blob").write_bytes(b"")
+    (tmp_path / "link.mcap").symlink_to(tmp_path / "blob")
+    index = CatalogIndex(tmp_path / "cache")
+
+    catalog = create_catalog(RecordingLibrary(tmp_path), index)
+
+    index.close()
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+
+
 def test_create_catalog_skips_a_recording_deleted_while_serving(tmp_path: Path) -> None:
     kept = tmp_path / "example.mcap"
     deleted = tmp_path / "example 2.mcap"

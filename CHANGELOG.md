@@ -68,10 +68,11 @@ User-facing notes for releases.
   code for wrong options from 1 to 2 on Python 3.11 and newer.
 - `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
   instead of the launcher page for Foxglove, which stays available at the printed address.
-  With a `--preset`, a message filter such as `--topic`, or only split ROS 2 bags, the
-  launcher still opens.
+  The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
+  `--no-loop`, a `--host` other than localhost, or only split ROS 2 bags.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
-  also works through a proxy, such as `tailscale serve`, so other devices need only that address.
+  also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
+- A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.
 
 ### robo-ws-bridge
 

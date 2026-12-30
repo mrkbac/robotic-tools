@@ -1163,14 +1163,15 @@ follow consumers dynamically and pauses playback while no selected topic has one
 [Digitalis](https://digitalis.marko.im/), which reads the files directly from your machine.
 Use Chrome, Edge, or Firefox; Safari blocks a website from reading `http://localhost`.
 The catalog is on the next port after `--port` (8767 by default), and opening that
-address in a browser leads to it in Digitalis, also through a proxy with HTTPS. For
-example, `tailscale serve --bg 8767` makes it available to your other devices at
+address in a browser leads to it in Digitalis. From another device this needs HTTPS, which
+a proxy can add. For example, `tailscale serve --bg 8767` makes it available to your other devices at
 `https://<machine>.<tailnet>.ts.net/`.
 
 `--port` itself serves a minimal recording launcher for Foxglove, which streams the
-recordings. Only this converts and filters messages, so with `--preset` or a filter
-such as `--topic`, it opens instead of Digitalis. The same goes for a folder with only
-split ROS 2 bags, which the catalog can't list yet. Passing explicit
+recordings. Only this converts, filters, and paces messages, so with `--preset`, a filter
+such as `--topic`, `--speed`, or `--no-loop`, it opens instead of Digitalis. The same goes
+for a `--host` other than localhost, and for a folder with only split ROS 2 bags, which
+the catalog can't list yet. Passing explicit
 files shows only those files; passing a directory discovers recordings beneath it.
 Opening one file or a multi-file selection launches Foxglove Desktop through
 `foxglove://open`. Pass `--no-browser` for headless operation. Playback loops by

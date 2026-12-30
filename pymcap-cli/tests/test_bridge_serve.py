@@ -253,7 +253,10 @@ _DIGITALIS_LINK = "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A
     ("options", "expected"),
     [
         ({}, [_DIGITALIS_LINK]),
-        ({"speed": 2.0}, [_DIGITALIS_LINK]),
+        ({"host": ""}, [_DIGITALIS_LINK.replace("127.0.0.1", "localhost")]),
+        ({"host": "192.168.1.5"}, ["http://192.168.1.5:9090/"]),
+        ({"speed": 2.0}, ["http://127.0.0.1:9090/"]),
+        ({"loop": False}, ["http://127.0.0.1:9090/"]),
         ({"topic": ["/LIDAR_TOP"]}, ["http://127.0.0.1:9090/"]),
         ({"preset": "decompress"}, ["http://127.0.0.1:9090/"]),
         ({"no_browser": True}, []),
@@ -278,6 +281,15 @@ def test_serve_launches_digitalis_unless_options_need_foxglove(
 def test_serve_launches_foxglove_page_when_the_catalog_would_be_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bag = tmp_path / "scene"
+    bag.mkdir()
+    for name in ("scene_0.mcap", "scene_1.mcap"):
+        (bag / name).write_bytes(b"not opened during startup")
+    (bag / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n"
+        "  storage_identifier: mcap\n"
+        "  relative_file_paths: [scene_0.mcap, scene_1.mcap]\n"
+    )
     launched: list[str] = []
     _patch_library_server(monkeypatch)
     monkeypatch.setattr(serve_module, "_launch_url", launched.append)
