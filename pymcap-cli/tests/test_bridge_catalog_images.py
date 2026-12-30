@@ -25,7 +25,7 @@ from pymcap_cli.cmd.bridge._catalog_index import (
     RecordingIndexer,
 )
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
-from pymcap_cli.image_search.model import CROPS, DIMENSIONS, MODEL_VERSION
+from pymcap_cli.image_search.space import SIGLIP2_B32
 from pymcap_cli.index.db import open_db
 from pymcap_cli.index.derived import find_abandoned
 from pymcap_cli.index.fingerprint import fingerprint_stream
@@ -46,7 +46,7 @@ _SCHEMA = json.dumps({"type": "object"}).encode()
 
 def _color_vector(channels: Sequence[float]) -> NDArray[np.float32]:
     """Points along one of three axes that are far apart in the bits, too."""
-    vector = np.zeros(DIMENSIONS, np.float32)
+    vector = np.zeros(SIGLIP2_B32.dimensions, np.float32)
     for index, strength in enumerate(channels):
         vector[index :: len(channels)] = strength
     return vector / np.linalg.norm(vector)
@@ -56,10 +56,11 @@ class _ColorModel:
     """Sees nothing but the average color."""
 
     device_name = "CPU"
+    space = SIGLIP2_B32
 
     def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
         colors = [np.asarray(image).reshape(-1, 3).mean(axis=0) - 128 for image in images]
-        return np.stack([np.tile(_color_vector(color), (CROPS, 1)) for color in colors])
+        return np.stack([np.tile(_color_vector(color), (SIGLIP2_B32.crops, 1)) for color in colors])
 
 
 class _ColorTextModel:
@@ -311,11 +312,6 @@ def test_recording_indexer_embeds_after_all_previews_and_only_once(
     _index(root, tmp_path)
 
     assert [kind for kind, _ in steps[4:]] == ["image search"] * 2
-
-
-def test_image_search_kind_names_the_model() -> None:
-    """Results of another model must not count as those of this one."""
-    assert f"image-search/{MODEL_VERSION}" == catalog_index_module.IMAGE_SEARCH_KIND
 
 
 class _LostGpuModel(_ColorModel):

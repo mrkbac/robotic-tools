@@ -48,6 +48,7 @@ from pymcap_cli.cmd.index._helpers import _pymcap_cli_version
 from pymcap_cli.core.background_process import enter_background
 from pymcap_cli.exporters.frame_image import has_video_support
 from pymcap_cli.exporters.image_exporter import has_pillow
+from pymcap_cli.image_search.space import SIGLIP2_B32
 from pymcap_cli.index.db import open_db
 from pymcap_cli.index.derived import (
     IndexedFile,
@@ -73,7 +74,7 @@ if TYPE_CHECKING:
 
 PREVIEWS_KIND = "previews"
 # With the model: versions with different models can use one database and don't replace the other's.
-IMAGE_SEARCH_KIND = "image-search/siglip2-b32-256/quarters/1"
+IMAGE_SEARCH_KIND = f"image-search/{SIGLIP2_B32.name}"
 _IMAGE_SEARCH_FORMAT = 1  # raise it to index the pictures of every recording again
 _PAUSE_S = 600
 _CLEANUP_S = 86_400

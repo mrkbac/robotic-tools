@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 from PIL import Image
-from pymcap_cli.image_search import embed, search
+from pymcap_cli.image_search import embed, model, search
 from pymcap_cli.image_search.embed import CameraFrame, difference_hash, embed_frames
-from pymcap_cli.image_search.model import CROPS, DIMENSIONS, load_centers, normalize
+from pymcap_cli.image_search.model import load_centers, normalize
 from pymcap_cli.image_search.search import ImageIndex
+from pymcap_cli.image_search.space import SIGLIP2_B32, VectorSpace
 from pymcap_cli.image_search.store import VectorStore
 
 if TYPE_CHECKING:
@@ -21,10 +22,13 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 SECOND = 1_000_000_000
+CROPS, DIMENSIONS = SIGLIP2_B32.crops, SIGLIP2_B32.dimensions
 
 
 class _FakeModel:
     """Gives every picture the vectors that were made up for it."""
+
+    space = SIGLIP2_B32
 
     def __init__(self) -> None:
         self.vectors: dict[int, NDArray[np.float32]] = {}
@@ -52,8 +56,10 @@ def _put(
     *,
     step_ns: int = 60 * SECOND,
     topic: str = "/CAM_FRONT",
+    space: VectorSpace = SIGLIP2_B32,
 ) -> None:
     model = _FakeModel()
+    model.space = space
     frames = []
     for index, vector in enumerate(vectors):
         image = _picture(index)
@@ -64,7 +70,7 @@ def _put(
 
 @pytest.fixture
 def store(tmp_path: Path) -> VectorStore:
-    return VectorStore(tmp_path / "vectors.sqlite")
+    return VectorStore(tmp_path / "vectors.sqlite", SIGLIP2_B32)
 
 
 def test_difference_hash_reads_brightness_steps() -> None:
@@ -113,24 +119,13 @@ def test_embed_frames_keeps_order_over_batches(monkeypatch: pytest.MonkeyPatch) 
     stored = np.stack([frame.vectors for frame in result.frames]).astype(np.float32)
     assert np.sum(normalize(stored) * vectors, axis=-1).min() > 0.999
     is_above = np.unpackbits(result.bits.view(np.uint8), axis=-1).astype(bool)
-    np.testing.assert_array_equal(is_above, vectors > load_centers().image)
+    np.testing.assert_array_equal(is_above, vectors > load_centers(SIGLIP2_B32).image)
 
 
 def test_vector_store_remembers_recordings_without_frames(store: VectorStore) -> None:
     _put(store, "empty", [])
 
     assert store.fingerprints() == {"empty"}
-    assert ImageIndex(store).search_image(_vectors(0, ()), 5) == []
-
-
-def test_vector_store_ignores_other_models(
-    store: VectorStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with monkeypatch.context() as context:
-        context.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
-        _put(store, "scene-0061", _vectors(1, (1, CROPS)))
-
-    assert store.fingerprints() == set()
     assert ImageIndex(store).search_image(_vectors(0, ()), 5) == []
 
 
@@ -180,7 +175,7 @@ def test_image_index_search_gives_one_hit_per_scene(store: VectorStore) -> None:
 
     hits = ImageIndex(store).search_image(same[0, 0], 10)
 
-    assert [(hit.fingerprint, hit.log_time_ns) for hit in hits] == [
+    assert sorted((hit.fingerprint, hit.log_time_ns) for hit in hits) == [
         ("scene-0061", 0),
         ("scene-0061", 12 * SECOND),
         ("scene-0061", 24 * SECOND),
@@ -225,7 +220,7 @@ def test_vector_store_can_be_created_by_many_threads_at_once(tmp_path: Path) -> 
     for attempt in range(10):
         path = tmp_path / str(attempt) / "vectors.sqlite"
         with ThreadPoolExecutor(8) as pool:
-            stores = list(pool.map(lambda _, path=path: VectorStore(path), range(8)))
+            stores = list(pool.map(lambda _, path=path: VectorStore(path, SIGLIP2_B32), range(8)))
         assert stores[0].fingerprints() == set()
 
 
@@ -270,28 +265,39 @@ def test_image_index_finds_the_right_recordings_over_many_blocks(
                 assert (best.fingerprint, best.log_time_ns) == (fingerprint, position * 60 * SECOND)
 
 
-def test_vector_store_keeps_the_vectors_of_another_model(
-    store: VectorStore, monkeypatch: pytest.MonkeyPatch
+def test_vector_store_keeps_spaces_of_any_shape_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for model in ("one", "other"):
-        monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", model)
-        _put(store, "scene-0061", _vectors(1, (1, CROPS)))
-    store.delete("scene-0061")
+    """Another model may have longer vectors, and only one per picture."""
+    path = tmp_path / "vectors.sqlite"
+    other = VectorSpace("other model", dimensions=1152, crops=1)
+    zeros = np.zeros((3, other.dimensions), "<f2")
+    monkeypatch.setitem(model._REFERENCE_VECTORS, other, str(tmp_path / "reference.bin"))
+    (tmp_path / "reference.bin").write_bytes(zeros.tobytes())
+    noise = np.random.default_rng(1).normal(size=(4, 1, other.dimensions)).astype(np.float32)
+    vectors = normalize(noise)
+    first, second = VectorStore(path, SIGLIP2_B32), VectorStore(path, other)
+    _put(first, "scene-0061", _vectors(1, (1, CROPS)))
+    _put(second, "scene-0061", vectors, space=other)
+    _put(second, "scene-0103", vectors, space=other)
+    second.delete("scene-0103")
 
-    assert store.fingerprints() == set()
-    monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "one")
-    assert store.fingerprints() == {"scene-0061"}
+    assert (first.fingerprints(), second.fingerprints()) == ({"scene-0061"}, {"scene-0061"})
+    best = ImageIndex(second).search_image(vectors[2, 0], 1)[0]
+    assert (best.log_time_ns, round(best.score, 2)) == (2 * 60 * SECOND, 1.0)
+    second.delete("scene-0061")
+    assert len(ImageIndex(first).search_image(_vectors(0, ()), 5)) == 1
 
 
 def test_image_index_refresh_notices_a_file_that_was_made_again(tmp_path: Path) -> None:
     path = tmp_path / "vectors.sqlite"
     old, new = _vectors(1, (1, CROPS)), _vectors(2, (1, CROPS))
-    store = VectorStore(path)
+    store = VectorStore(path, SIGLIP2_B32)
     _put(store, "scene-0061", old)
     index = ImageIndex(store)
     for file in tmp_path.iterdir():
         file.unlink()
-    _put(VectorStore(path), "scene-0103", new)
+    _put(VectorStore(path, SIGLIP2_B32), "scene-0103", new)
 
     index.refresh()
 
@@ -300,9 +306,9 @@ def test_image_index_refresh_notices_a_file_that_was_made_again(tmp_path: Path) 
 
 def test_vector_store_leaves_the_file_of_a_newer_version_alone(tmp_path: Path) -> None:
     path = tmp_path / "vectors.sqlite"
-    VectorStore(path)
+    VectorStore(path, SIGLIP2_B32)
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA user_version = 2")
 
     with pytest.raises(sqlite3.DatabaseError, match="newer"):
-        VectorStore(path)
+        VectorStore(path, SIGLIP2_B32)

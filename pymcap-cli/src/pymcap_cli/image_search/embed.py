@@ -8,13 +8,15 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 from PIL import Image
 
-from pymcap_cli.image_search.model import CROPS, load_centers
-from pymcap_cli.image_search.store import BIT_WORDS, FrameVectors, RecordingVectors
+from pymcap_cli.image_search.model import load_centers
+from pymcap_cli.image_search.store import FrameVectors, RecordingVectors
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from numpy.typing import NDArray
+
+    from pymcap_cli.image_search.space import VectorSpace
 
 # Frames that differ in at most this many of 64 bits look the same. On driving data that skips 14%
 # of the frames but only 2% of the objects; a standing robot saves far more.
@@ -30,6 +32,9 @@ class CameraFrame:
 
 
 class ImageEmbedder(Protocol):
+    @property
+    def space(self) -> VectorSpace: ...
+
     def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]: ...
 
 
@@ -54,9 +59,10 @@ def vectors_to_int8(vectors: NDArray[np.float32]) -> NDArray[np.int8]:
 
 def embed_frames(frames: Iterable[CameraFrame], model: ImageEmbedder) -> RecordingVectors:
     """Vectors of all ``frames`` except those that look like the last kept one of their topic."""
-    center = load_centers().image
+    space = model.space
+    center = load_centers(space).image
     kept: list[FrameVectors] = []
-    bits: list[NDArray[np.uint64]] = [np.empty((0, CROPS, BIT_WORDS), np.uint64)]
+    bits: list[NDArray[np.uint64]] = [np.empty((0, space.crops, space.bit_words), np.uint64)]
     batch: list[CameraFrame] = []
     last_hashes: dict[str, int] = {}
 

@@ -70,7 +70,8 @@ SCENARIOS = (
             "-c",
             "import pymcap_cli.image_search.search; "
             "from pymcap_cli.image_search.model import ImageModel, load_centers; "
-            "assert load_centers().text.shape == (768,)",
+            "from pymcap_cli.image_search.space import SIGLIP2_B32; "
+            "assert load_centers(SIGLIP2_B32).text.shape == (768,)",
         ),
     ),
     Scenario("plot", ("pymcap-cli", "plot", "--help")),

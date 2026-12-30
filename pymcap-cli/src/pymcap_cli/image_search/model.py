@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib
 import importlib.resources
 import importlib.util
 import logging
@@ -22,6 +23,8 @@ from PIL import Image
 from platformdirs import user_cache_dir
 from tokenizers import Tokenizer
 
+from pymcap_cli.image_search.space import SIGLIP2_B32, VectorSpace
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -29,20 +32,18 @@ if TYPE_CHECKING:
 
 Device = Literal["auto", "cpu", "gpu"]
 
-# Stored with every vector. Change it with the weights, the crops, or the preprocessing: vectors of
-# different versions cannot be compared.
-MODEL_VERSION = "siglip2-b32-256/quarters/1"
-DIMENSIONS = 768
-CROPS = 5
-"""The whole picture, then its four quarters, which find small objects."""
-
 _IMAGE_SIZE = 256
 _MAX_TOKENS = 64
 _DOWNLOAD_CHUNK = 1 << 20
 _DOWNLOAD_TIMEOUT = 60
 _STALE_DOWNLOAD_S = 86_400
 _GPU_PROVIDERS = {"CUDAExecutionProvider": "CUDA", "CoreMLExecutionProvider": "Core ML"}
+# Separate packages that add a GPU to onnxruntime, the fastest first. OpenVINO is for Intel's.
+_GPU_PLUGINS = {"onnxruntime_ep_openvino": "OpenVINO", "onnxruntime_ep_webgpu": "WebGPU"}
 _MIN_CHECK_SIMILARITY = 0.98
+
+# Per space: the average image vector, the average text vector, and the check picture's vector.
+_REFERENCE_VECTORS = {SIGLIP2_B32: "reference_vectors.bin"}
 
 logger = logging.getLogger(__name__)
 
@@ -137,13 +138,15 @@ def normalize(vectors: NDArray[np.float32]) -> NDArray[np.float32]:
     return vectors / np.linalg.norm(vectors, axis=-1, keepdims=True)
 
 
-def _read_reference_vectors() -> NDArray[np.float32]:
+def _read_reference_vectors(space: VectorSpace) -> NDArray[np.float32]:
     """Average image vector, average text vector, and the vector of the check picture.
 
     The averages come from 10,000 crops of COCO and BDD100K pictures and from 1,105 texts.
     """
-    resource = importlib.resources.files("pymcap_cli.image_search") / "reference_vectors.bin"
-    return np.frombuffer(resource.read_bytes(), "<f2").reshape(3, DIMENSIONS).astype(np.float32)
+    resource = importlib.resources.files("pymcap_cli.image_search") / _REFERENCE_VECTORS[space]
+    return (
+        np.frombuffer(resource.read_bytes(), "<f2").reshape(3, space.dimensions).astype(np.float32)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,13 +157,13 @@ class Centers:
     text: NDArray[np.float32]
 
 
-def load_centers() -> Centers:
-    image, text, _ = _read_reference_vectors()
+def load_centers(space: VectorSpace) -> Centers:
+    image, text, _ = _read_reference_vectors(space)
     return Centers(image, text)
 
 
-def load_check_vector() -> NDArray[np.float32]:
-    return normalize(_read_reference_vectors()[2])
+def load_check_vector(space: VectorSpace) -> NDArray[np.float32]:
+    return normalize(_read_reference_vectors(space)[2])
 
 
 def _create_session_options(threads: int) -> ort.SessionOptions:
@@ -170,16 +173,15 @@ def _create_session_options(threads: int) -> ort.SessionOptions:
     return options
 
 
-def _find_webgpu_device() -> ort.OrtEpDevice | None:
-    """The GPU of the separate WebGPU package, if that is installed and finds one."""
-    if importlib.util.find_spec("onnxruntime_ep_webgpu") is None:
+def _find_plugin_gpu(package: str) -> ort.OrtEpDevice | None:
+    """The GPU of a separate package, if that is installed and finds one."""
+    if importlib.util.find_spec(package) is None:
         return None
-    import onnxruntime_ep_webgpu  # noqa: PLC0415  # ty: ignore[import-not-found]  # optional
-
-    name = onnxruntime_ep_webgpu.get_ep_name()
+    plugin = importlib.import_module(package)
+    name = plugin.get_ep_name()
     # Registering a library twice is an error.
     if not any(device.ep_name == name for device in ort.get_ep_devices()):
-        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
+        ort.register_execution_provider_library(name, plugin.get_library_path())
     return next(
         (
             device
@@ -203,6 +205,8 @@ class ImageModel:
     GPU can be used.
     """
 
+    space = SIGLIP2_B32
+
     def __init__(
         self, *, device: Device = "auto", threads: int = 0, model_dir: Path | None = None
     ) -> None:
@@ -221,7 +225,7 @@ class ImageModel:
         )
 
     def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
-        """Unit vectors, shaped (images, CROPS, DIMENSIONS)."""
+        """Unit vectors, shaped (images, crops, dimensions)."""
         crops = []
         for image in images:
             rgb = image.convert("RGB")
@@ -238,22 +242,27 @@ class ImageModel:
                 crops.append(np.asarray(crop, np.float32))
         pixels = (np.stack(crops) / 127.5 - 1).transpose(0, 3, 1, 2)
         output = self._session.run(["pooler_output"], {"pixel_values": pixels})[0]
-        return normalize(np.asarray(output, np.float32)).reshape(len(images), CROPS, DIMENSIONS)
+        vectors = normalize(np.asarray(output, np.float32))
+        return vectors.reshape(len(images), self.space.crops, self.space.dimensions)
 
     def _use_gpu(self) -> bool:
         available = ort.get_available_providers()
         for provider, name in _GPU_PROVIDERS.items():
             if provider in available and self._try_gpu(name, provider=provider):
                 return True
-        try:
-            webgpu = _find_webgpu_device()
-        except (ImportError, RuntimeError) as exc:
-            logger.warning("WebGPU can't be used: %s", exc)
-            return False
-        return webgpu is not None and self._try_gpu("WebGPU", webgpu=webgpu)
+        for package, name in _GPU_PLUGINS.items():
+            try:
+                gpu = _find_plugin_gpu(package)
+            # onnxruntime's own errors have no common base class but Exception.
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("%s can't be used: %s", name, exc)
+                continue
+            if gpu is not None and self._try_gpu(name, plugin_gpu=gpu):
+                return True
+        return False
 
     def _try_gpu(
-        self, name: str, *, provider: str | None = None, webgpu: ort.OrtEpDevice | None = None
+        self, name: str, *, provider: str | None = None, plugin_gpu: ort.OrtEpDevice | None = None
     ) -> bool:
         """Start on this GPU, and keep it only if it computes a known vector right."""
         try:
@@ -265,14 +274,16 @@ class ImageModel:
             return False
         options = _create_session_options(self._threads)
         try:
-            if webgpu is not None:
-                options.add_provider_for_devices([webgpu], {})
+            if plugin_gpu is not None:
+                options.add_provider_for_devices([plugin_gpu], {})
             providers = [provider, "CPUExecutionProvider"] if provider is not None else None
             self._session = ort.InferenceSession(path, options, providers=providers)
             # onnxruntime quietly takes the CPU if it can't load a provider's libraries.
             if provider is not None and provider not in self._session.get_providers():
                 return False
-            similarity = float(self.embed([_create_check_picture()])[0, 0] @ load_check_vector())
+            similarity = float(
+                self.embed([_create_check_picture()])[0, 0] @ load_check_vector(self.space)
+            )
         # onnxruntime's own errors have no common base class but Exception.
         except Exception as exc:  # noqa: BLE001
             logger.warning("%s can't be used: %s", name, exc)
@@ -293,6 +304,8 @@ class ImageModel:
 
 class TextModel:
     """Turns search texts, in many languages, into vectors comparable with those of pictures."""
+
+    space = SIGLIP2_B32
 
     def __init__(self, *, threads: int = 0, model_dir: Path | None = None) -> None:
         directory = model_dir if model_dir is not None else default_model_dir()

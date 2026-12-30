@@ -28,6 +28,7 @@ from pymcap_cli.image_search.model import (
     fetch_model_file,
 )
 from pymcap_cli.image_search.search import ImageIndex
+from pymcap_cli.image_search.space import SIGLIP2_B32
 from pymcap_cli.image_search.store import VectorStore
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
     from pymcap_cli.image_search.model import Device
     from pymcap_cli.image_search.search import ImageHit
+    from pymcap_cli.image_search.space import VectorSpace
     from pymcap_cli.index.derived import JsonValue
 
 # Things stay in view for 1.5 s at the median: this catches 70% of them, one second 90%.
@@ -51,7 +53,7 @@ _STORE_NAME = "vectors.sqlite"
 def open_vector_store(store: Path) -> VectorStore:
     path = store / _STORE_NAME
     try:
-        return VectorStore(path)
+        return VectorStore(path, SIGLIP2_B32)
     except sqlite3.Error as exc:
         raise OSError(f"{path}: {exc}") from exc
 
@@ -66,6 +68,10 @@ class _WorkerModel:
         self._threads = threads
         self._can_use_cpu = device == "auto"
         self._model = _load_model(device, threads)
+
+    @property
+    def space(self) -> VectorSpace:
+        return self._model.space
 
     @property
     def device_name(self) -> str:

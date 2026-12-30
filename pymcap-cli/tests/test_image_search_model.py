@@ -5,6 +5,7 @@ import http.client
 import io
 import os
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,13 +13,12 @@ import pytest
 from PIL import Image
 from pymcap_cli.image_search import model
 from pymcap_cli.image_search.model import (
-    CROPS,
-    DIMENSIONS,
     ImageModel,
     ModelFile,
     fetch_model_file,
     load_check_vector,
 )
+from pymcap_cli.image_search.space import SIGLIP2_B32
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -53,7 +53,11 @@ class _FakeSession:
         self, _names: list[str], inputs: dict[str, NDArray[np.float32]]
     ) -> list[NDArray[np.float32]]:
         self.pixels = inputs["pixel_values"]
-        vector = load_check_vector() if self.is_correct else np.ones(DIMENSIONS, np.float32)
+        vector = (
+            load_check_vector(SIGLIP2_B32)
+            if self.is_correct
+            else np.ones(SIGLIP2_B32.dimensions, np.float32)
+        )
         return [np.tile(vector * 3, (len(self.pixels), 1))]
 
 
@@ -73,7 +77,7 @@ def fake_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model, "IMAGE_MODEL_CPU", _model_file(source, "int8.onnx"))
     monkeypatch.setattr(model.ort, "InferenceSession", _FakeSession)
     monkeypatch.setattr(model.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
-    monkeypatch.setattr(model, "_find_webgpu_device", lambda: None)
+    monkeypatch.setattr(model, "_find_plugin_gpu", lambda _package: None)
 
 
 def test_fetch_model_file_downloads_once(tmp_path: Path) -> None:
@@ -140,10 +144,10 @@ def test_image_model_embed_gives_whole_picture_and_quarters(tmp_path: Path) -> N
 
     vectors = image_model.embed([Image.fromarray(pixels)])
 
-    assert vectors.shape == (1, CROPS, DIMENSIONS)
+    assert vectors.shape == (1, SIGLIP2_B32.crops, SIGLIP2_B32.dimensions)
     np.testing.assert_allclose(np.linalg.norm(vectors, axis=-1), 1, rtol=1e-5)
     seen = image_model._session.pixels
-    assert seen.shape == (CROPS, 3, 256, 256)
+    assert seen.shape == (SIGLIP2_B32.crops, 3, 256, 256)
     assert [round(float(crop.mean()), 1) for crop in seen] == [-0.5, -1.0, 1.0, -1.0, -1.0]
 
 
@@ -181,6 +185,22 @@ def test_image_model_uses_gpu_unless_forbidden(
     assert ImageModel(model_dir=tmp_path).device_name == "CUDA"
     assert ImageModel(device="gpu", model_dir=tmp_path).device_name == "CUDA"
     assert ImageModel(device="cpu", model_dir=tmp_path).device_name == "CPU"
+
+
+@pytest.mark.usefixtures("fake_runtime")
+def test_image_model_uses_the_gpu_of_a_plugin_after_one_that_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def find_gpu(package: str) -> str:
+        if package == "onnxruntime_ep_openvino":
+            raise RuntimeError("no driver")
+        return "a GPU"
+
+    options = SimpleNamespace(add_provider_for_devices=lambda *_args: None)
+    monkeypatch.setattr(model, "_find_plugin_gpu", find_gpu)
+    monkeypatch.setattr(model, "_create_session_options", lambda _threads: options)
+
+    assert ImageModel(model_dir=tmp_path).device_name == "WebGPU"
 
 
 @pytest.mark.usefixtures("fake_runtime")

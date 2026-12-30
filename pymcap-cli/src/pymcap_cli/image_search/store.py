@@ -11,15 +11,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pymcap_cli.image_search.model import CROPS, DIMENSIONS, MODEL_VERSION
-
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
     from numpy.typing import NDArray
 
-BIT_WORDS = DIMENSIONS // 64
+    from pymcap_cli.image_search.space import VectorSpace
+
 _WAL_ATTEMPTS = 100
 _WAL_RETRY_SECONDS = 0.1
 
@@ -56,12 +55,12 @@ class FrameVectors:
     topic: str
     log_time_ns: int
     vectors: NDArray[np.int8]
-    """(CROPS, DIMENSIONS); each row is scaled to use the full range."""
+    """(crops, dimensions); each row is scaled to use the full range."""
 
 
 @dataclass(frozen=True, slots=True)
 class RecordingVectors:
-    """The frames of one recording, and ``bits``: (frames, CROPS, BIT_WORDS) of the same frames."""
+    """The frames of one recording, and ``bits``: (frames, crops, bit words) of the same frames."""
 
     frames: Sequence[FrameVectors]
     bits: NDArray[np.uint64]
@@ -89,14 +88,15 @@ def _enable_wal(db: sqlite3.Connection) -> None:
 
 
 class VectorStore:
-    """Vectors by file fingerprint, so a moved or renamed recording keeps them.
+    """The vectors of one space, by file fingerprint, so a moved or renamed recording keeps them.
 
     Only for local disks: SQLite's write-ahead log does not work on network drives. Methods may be
     called from any thread, and other processes may use the same file. Raises sqlite3.Error if the
     file can't be used, such as one that a newer version made.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, space: VectorSpace) -> None:
+        self.space = space
         self._path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
@@ -112,9 +112,11 @@ class VectorStore:
         return db
 
     def fingerprints(self) -> set[str]:
-        """The recordings that have vectors of the current model, also those without a frame."""
+        """The recordings that have vectors of this model, also those without a frame."""
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT fingerprint FROM recording WHERE model = ?", (MODEL_VERSION,))
+            rows = db.execute(
+                "SELECT fingerprint FROM recording WHERE model = ?", (self.space.name,)
+            )
             return {fingerprint for (fingerprint,) in rows}
 
     def put(self, fingerprint: str, recording: RecordingVectors) -> None:
@@ -131,7 +133,7 @@ class VectorStore:
                 " VALUES (?, ?, ?, ?, ?)",
                 (
                     recording_id,
-                    MODEL_VERSION,
+                    self.space.name,
                     fingerprint,
                     recording.bits.astype("<u8").tobytes(),
                     log_times_ns.tobytes(),
@@ -152,12 +154,12 @@ class VectorStore:
     def _delete(self, db: sqlite3.Connection, fingerprint: str) -> None:
         db.execute(
             "DELETE FROM recording WHERE fingerprint = ? AND model = ?",
-            (fingerprint, MODEL_VERSION),
+            (fingerprint, self.space.name),
         )
 
     def recording_ids(self) -> set[int]:
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT id FROM recording WHERE model = ?", (MODEL_VERSION,))
+            rows = db.execute("SELECT id FROM recording WHERE model = ?", (self.space.name,))
             return {recording_id for (recording_id,) in rows}
 
     def read_bits(self, recording_ids: Iterable[int]) -> Iterator[RecordingBits]:
@@ -169,7 +171,9 @@ class VectorStore:
                     (recording_id,),
                 ).fetchone()
                 if row is not None:
-                    bits = np.frombuffer(row[1], "<u8").reshape(-1, CROPS, BIT_WORDS)
+                    bits = np.frombuffer(row[1], "<u8").reshape(
+                        -1, self.space.crops, self.space.bit_words
+                    )
                     log_times_ns = np.frombuffer(row[2], "<i8")
                     yield RecordingBits(recording_id, row[0], bits, log_times_ns)
 
@@ -186,6 +190,8 @@ class VectorStore:
                 if row is None:
                     frames.append(None)
                     continue
-                vectors = np.frombuffer(row[2], np.int8).reshape(CROPS, DIMENSIONS)
+                vectors = np.frombuffer(row[2], np.int8).reshape(
+                    self.space.crops, self.space.dimensions
+                )
                 frames.append(FrameVectors(row[0], row[1], vectors))
         return frames
