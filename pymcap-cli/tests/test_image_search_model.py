@@ -233,3 +233,16 @@ def test_image_model_does_not_trust_a_gpu_with_wrong_results(
 def test_image_model_requires_a_gpu_when_asked(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="no usable GPU"):
         ImageModel(device="gpu", model_dir=tmp_path)
+
+
+@pytest.mark.usefixtures("fake_runtime")
+def test_image_model_refuses_invalid_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    images = ImageModel(device="cpu", model_dir=tmp_path)
+    monkeypatch.setattr(
+        images._session, "run", lambda *_args: [np.full((5, 768), np.nan, np.float32)]
+    )
+
+    with pytest.raises(ArithmeticError, match="CPU"):
+        images.embed([Image.new("RGB", (64, 48))])

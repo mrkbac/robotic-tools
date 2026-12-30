@@ -22,6 +22,7 @@ from pymcap_cli.cmd.bridge._library import (
     _STYLE_CSS,
     RecordingDetails,
     RecordingEntry,
+    RecordingFile,
     RecordingLibrary,
     RecordingLibraryServer,
     RecordingSession,
@@ -338,6 +339,42 @@ def test_recording_library_groups_rosbag_splits_as_one_entry(tmp_path: Path) -> 
 
     assert [recording.path for recording in recordings] == ["bag1", "solo.mcap"]
     assert recordings[0].size_bytes == first.stat().st_size + second.stat().st_size
+
+
+def test_recording_library_lists_files_that_claim_the_same_split(tmp_path: Path) -> None:
+    for name in ("bag1_0.mcap", "bag1_0.zstd.mcap"):
+        _write_mcap(tmp_path / "bag1" / name, "/first", 1, b"first")
+
+    library = RecordingLibrary(tmp_path)
+
+    paths = ["bag1/bag1_0.mcap", "bag1/bag1_0.zstd.mcap"]
+    assert [recording.path for recording in library.recordings()] == paths
+    assert [file.path for file in library.files()] == paths
+
+
+def test_recording_library_files_leaves_out_split_bags_and_what_is_outside(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    recording = root / "scene" / "EXAMPLE.MCAP"
+    _write_mcap(recording, "/solo", 1, b"solo")
+    _write_mcap(root / "bag1" / "bag1_0.mcap", "/first", 1, b"first")
+    _write_mcap(tmp_path / "outside.mcap", "/outside", 1, b"outside")
+    (root / "outside.mcap").symlink_to(tmp_path / "outside.mcap")
+    (root / "same.mcap").symlink_to(recording)
+    (root / "dangling.mcap").symlink_to(root / "missing.mcap")
+
+    library = RecordingLibrary(root)
+
+    stats = recording.stat()
+    expected = RecordingFile(
+        path="scene/EXAMPLE.MCAP",
+        file=str(recording),
+        size_bytes=stats.st_size,
+        mtime_ns=stats.st_mtime_ns,
+    )
+    assert library.files() == (expected,)
+    assert library.find_file("scene/EXAMPLE.MCAP") == expected
+    assert library.find_file("bag1") is None
+    assert library.find_file("outside.mcap") is None
 
 
 def test_library_ui_always_uses_foxglove_desktop_deep_link() -> None:

@@ -1222,8 +1222,8 @@ turns all of this off. Things that are in view for less than 2 seconds can be mi
 
 The model is [SigLIP 2](https://huggingface.co/google/siglip2-base-patch32-256) and runs on
 your machine; no picture leaves it. Its results are in `vectors.sqlite` next to the index, about
-4 KB per frame. Previews and search results of a recording are deleted 30 days after its last
-copy is gone.
+4 KB per frame. The server holds about 0.5 GB in memory per million frames. Previews and search
+results of a recording are deleted 30 days after its last copy is gone.
 
 To search only in some recordings, send a POST with their ids from `catalog.json`:
 

@@ -225,7 +225,10 @@ class ImageModel:
         )
 
     def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
-        """Unit vectors, shaped (images, crops, dimensions)."""
+        """Unit vectors, shaped (images, crops, dimensions).
+
+        Raises ArithmeticError if the device computes invalid numbers.
+        """
         crops = []
         for image in images:
             rgb = image.convert("RGB")
@@ -242,6 +245,8 @@ class ImageModel:
                 crops.append(np.asarray(crop, np.float32))
         pixels = (np.stack(crops) / 127.5 - 1).transpose(0, 3, 1, 2)
         output = self._session.run(["pooler_output"], {"pixel_values": pixels})[0]
+        if not np.isfinite(output).all():
+            raise ArithmeticError(f"the {self.device_name} computed invalid numbers")
         vectors = normalize(np.asarray(output, np.float32))
         return vectors.reshape(len(images), self.space.crops, self.space.dimensions)
 

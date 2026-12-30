@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -16,88 +17,80 @@ from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from small_mcap import McapError
 
-from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, catalog_recordings
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex
 from pymcap_cli.cmd.bridge._catalog_previews import ns_to_rfc3339, read_preview
 from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from socketserver import BaseServer
 
-    from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
+    from pymcap_cli.cmd.bridge._library import RecordingFile, RecordingLibrary
     from pymcap_cli.image_search.model import Device
-    from pymcap_cli.index.derived import JsonValue
+    from pymcap_cli.index.derived import JsonValue, TopicSchema
 
 _FILES_PREFIX = "/files/"
+_DETAILS_PREFIX = "/details/"
 _SEARCH_PATH = "/search"
 _FRAMES_PREFIX = "/frames/"
 _CHUNK_SIZE = 1 << 20
 _DEFAULT_HITS = 50
 _MAX_HITS = 500
 _MAX_SEARCH_BYTES = 1 << 25
+_MAX_SEARCH_CHARACTERS = 1000
 _LISTING_AGE_S = 30
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 _PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32})/(\d{1,4})/(\d/\d{1,4}\.jpg)")
 
 
-def has_catalog_recordings(library: RecordingLibrary) -> bool:
-    try:
-        return any(True for _ in catalog_recordings(library))
-    except ValueError:  # two files for the same split of a bag
-        return False
-
-
-@dataclass(frozen=True, slots=True)
-class _Listing:
-    entries: list[tuple[RecordingEntry, str]]
-    stats: dict[str, os.stat_result]
-
-
-def _list_recordings(library: RecordingLibrary) -> _Listing:
-    listing = _Listing([], {})
-    for entry, path in catalog_recordings(library):
-        try:
-            listing.stats[str(path)] = path.stat()
-        except FileNotFoundError:
-            continue  # deleted while serving; the other recordings are still listed
-        listing.entries.append((entry, str(path)))
-    return listing
-
-
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
     """Build a v1 catalog of every single-file recording in ``library``.
 
-    Recordings that aren't indexed yet are listed with their basic fields, and ``indexing``
-    tells how far the index is.
+    Every client loads all of it, so it has only what the list, its search and the map need;
+    ``details`` leads to the rest of a recording. Recordings that aren't indexed yet are listed
+    with their basic fields, and ``indexing`` tells how far the index is.
     """
-    listing = _list_recordings(library)
-    fields, progress = index.read(listing.stats)
+    files = library.files()
+    indexed, progress = index.read(files)
 
+    topic_sets: dict[tuple[TopicSchema, ...], int] = {}
+    numbers: dict[int, int] = {}  # by object, because comparing long sets takes a while
     recordings: list[JsonValue] = []
-    for entry, path in listing.entries:
-        relative = PurePosixPath(entry.path)
+    for file in files:
+        *directories, name = file.path.split("/")
+        url_path = quote(file.path)
         recording: dict[str, JsonValue] = {
-            "id": entry.path,
-            "name": relative.stem,
-            "source": {"type": "remote-file", "url": _FILES_PREFIX[1:] + quote(entry.path)},
-            "size": entry.size_bytes,
+            "id": file.path,
+            "name": PurePosixPath(name).stem,
+            "source": {"type": "remote-file", "url": _FILES_PREFIX[1:] + url_path},
+            "size": file.size_bytes,
         }
-        directories = relative.parent.parts
         if directories:
             recording["dataset"] = directories[0]
         if len(directories) > 1:
             recording["session"] = "/".join(directories[1:])
-        recording.update(fields.get(path, {}))
+        listed = indexed.get(file.file)
+        if listed is not None:
+            recording.update(listed.fields)
+            number = numbers.get(id(listed.topics))
+            if number is None:
+                number = topic_sets.setdefault(listed.topics, len(topic_sets))
+                numbers[id(listed.topics)] = number
+            recording["topicSet"] = number
+            recording["details"] = _DETAILS_PREFIX[1:] + url_path
         recordings.append(recording)
     catalog: dict[str, JsonValue] = {
         "version": 1,
         "name": library.root.name,
+        "topicSets": [
+            [{"name": topic.topic, "schema": topic.schema} for topic in topics]
+            for topics in topic_sets
+        ],
         "recordings": recordings,
     }
     if progress.done < progress.total:
@@ -120,6 +113,8 @@ def _create_search_request(
 ) -> _SearchRequest:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("q must have a text")
+    if len(text) > _MAX_SEARCH_CHARACTERS:
+        raise ValueError(f"q must have at most {_MAX_SEARCH_CHARACTERS} characters")
     try:
         text.encode()
     except UnicodeEncodeError as exc:
@@ -141,7 +136,7 @@ class CatalogSearch:
         self._library = library
         self._index = index
         self._lock = threading.Lock()
-        self._listing = _Listing([], {})
+        self._files: tuple[RecordingFile, ...] = ()
         self._listed_at = -math.inf
 
     def search(self, wanted: _SearchRequest) -> dict[str, JsonValue]:
@@ -151,15 +146,14 @@ class CatalogSearch:
         """
         searcher = self._index.image_searcher
         assert searcher is not None
-        listing = self._list()
+        files = self._list()
         if wanted.recordings is not None:
-            entries = [item for item in listing.entries if item[0].path in wanted.recordings]
-            listing = _Listing(entries, {path: listing.stats[path] for _, path in entries})
-        fingerprints = self._index.read_fingerprints(listing.stats)
+            files = tuple(file for file in files if file.path in wanted.recordings)
+        fingerprints = self._index.read_fingerprints(files)
         ids: dict[str, str] = {}  # the first of several copies
-        for entry, path in listing.entries:
-            if path in fingerprints:
-                ids.setdefault(fingerprints[path], entry.path)
+        for file in files:
+            if file.file in fingerprints:
+                ids.setdefault(fingerprints[file.file], file.path)
         searchable = searcher.searchable() & ids.keys()
         hits: list[JsonValue] = []
         for hit in searcher.search(wanted.text, wanted.limit, searchable):
@@ -176,17 +170,17 @@ class CatalogSearch:
             )
         return {
             "hits": hits,
-            "searched": sum(fingerprints.get(path) in searchable for _, path in listing.entries),
-            "total": len(listing.entries),
+            "searched": sum(fingerprints.get(file.file) in searchable for file in files),
+            "total": len(files),
         }
 
-    def _list(self) -> _Listing:
+    def _list(self) -> tuple[RecordingFile, ...]:
         """The recordings a short while ago: walking a large folder takes longer than searching."""
         with self._lock:
             if time.monotonic() - self._listed_at > _LISTING_AGE_S:
-                self._listing = _list_recordings(self._library)
+                self._files = self._library.files()
                 self._listed_at = time.monotonic()
-            return self._listing
+            return self._files
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -260,6 +254,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
                 self._redirect_to_digitalis()
             elif path == "/catalog.json":
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
+            elif path.startswith(_DETAILS_PREFIX):
+                self._send_details(unquote(path.removeprefix(_DETAILS_PREFIX)), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
                 fingerprint, version, name = preview.groups()
                 self._send_preview(
@@ -331,14 +327,22 @@ class _CatalogHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, body: dict[str, JsonValue], *, send_body: bool) -> None:
         payload = json.dumps(body, separators=(",", ":")).encode()
-        self.send_response(HTTPStatus.OK)
+        # Weak, because it is the same for the compressed form.
+        etag = f'W/"{hashlib.blake2b(payload, digest_size=16).hexdigest()}"'
+        is_known = etag in self.headers.get("If-None-Match", "")
+        self.send_response(HTTPStatus.NOT_MODIFIED if is_known else HTTPStatus.OK)
         self.send_header("Vary", "Accept-Encoding")
+        self.send_header("ETag", etag)
+        # Browsers keep it, and ask each time whether it changed.
+        self.send_header("Cache-Control", "no-cache")
+        if is_known:
+            self.end_headers()
+            return
         if "gzip" in self.headers.get("Accept-Encoding", ""):
             payload = gzip.compress(payload, compresslevel=1)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if send_body:
             self.wfile.write(payload)
@@ -353,7 +357,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             return
         try:
             hits = self.search.search(wanted)
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, sqlite3.Error) as exc:  # also an index of a newer version
             self.log_error("search failed: %s", exc)
             self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "The search can't be used right now")
             return
@@ -375,6 +379,14 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             return
         self._send_jpeg(payload, "private, max-age=3600", send_body=send_body)
 
+    def _send_details(self, logical_path: str, *, send_body: bool) -> None:
+        file = self.library.find_file(logical_path)
+        details = None if file is None else self.index.read_details(file)
+        if details is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_json(details, send_body=send_body)
+
     def _send_preview(self, payload: bytes | None, *, send_body: bool) -> None:
         if payload is None:
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -392,14 +404,11 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def _send_file(self, logical_path: str, *, send_body: bool) -> None:
-        try:
-            path = self.library.resolve([logical_path])[0]
-        except ValueError:
-            path = None
-        if path is None or not path.is_file():
+        found = self.library.find_file(logical_path)
+        if found is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        with path.open("rb") as file:
+        with Path(found.file).open("rb") as file:
             size = os.fstat(file.fileno()).st_size
             try:
                 byte_range = parse_range(self.headers.get("Range", ""), size)
@@ -427,7 +436,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
 
 
 class CatalogServer(ThreadingHTTPServer):
-    """Serve ``/catalog.json``, ``/files/<path>`` and ``/previews/...`` from a background thread.
+    """Serve ``/catalog.json`` and what it links to from a background thread.
 
     ``/`` redirects to the catalog in Digitalis. With an ``image_search`` device,
     ``/search?q=<text>`` finds moments by what the cameras show, in all recordings or, with a POST,

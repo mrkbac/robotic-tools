@@ -6,8 +6,10 @@ import base64
 import http.client
 import io
 import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
@@ -223,6 +225,23 @@ def test_catalog_server_search_rejects_bad_bodies(server: CatalogServer, body: b
     assert _post(server, body)[0].status == 400
 
 
+def test_catalog_server_search_rejects_a_very_long_text(server: CatalogServer) -> None:
+    response, _ = _post(server, json.dumps({"q": "a" * 1001}).encode())
+
+    assert response.status == 400
+
+
+def test_catalog_server_search_answers_when_the_index_is_of_a_newer_version(
+    server: CatalogServer, tmp_path: Path
+) -> None:
+    with closing(sqlite3.connect(tmp_path / "index.sqlite")) as db:
+        db.execute("PRAGMA user_version = 9999")
+
+    response, _ = _get(server, "/search?q=red")
+
+    assert response.status == 503
+
+
 def test_catalog_server_allows_other_sites_to_post(server: CatalogServer) -> None:
     connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
     connection.request("OPTIONS", "/search")
@@ -314,6 +333,41 @@ def test_recording_indexer_embeds_after_all_previews_and_only_once(
     assert [kind for kind, _ in steps[4:]] == ["image search"] * 2
 
 
+def test_recording_indexer_keeps_and_cleans_up_vectors_after_a_lost_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
+    _write(root / "gone.mcap", {"/CAM_FRONT": ["blue"]})
+    _index(root, tmp_path)
+    before = open_vector_store(tmp_path).recording_ids()
+    (root / "gone.mcap").unlink()
+    for path in tmp_path.glob("index.sqlite*"):
+        path.unlink()
+
+    _index(root, tmp_path)
+    assert open_vector_store(tmp_path).recording_ids() == before
+
+    monkeypatch.setattr(catalog_index_module, "_KEEP_ABANDONED_NS", 0)
+    _index(root, tmp_path)
+    assert open_vector_store(tmp_path).versions().keys() == {_fingerprint(root / "a.mcap")}
+
+
+def test_recording_indexer_embeds_again_for_a_new_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
+    _index(root, tmp_path)
+    before = open_vector_store(tmp_path).recording_ids()
+    monkeypatch.setattr(catalog_index_module, "_IMAGE_SEARCH_FORMAT", 2)
+
+    _index(root, tmp_path)
+
+    assert open_vector_store(tmp_path).recording_ids().isdisjoint(before)
+    assert min(open_vector_store(tmp_path).versions().values()) >= 20
+
+
 class _LostGpuModel(_ColorModel):
     device_name = "CUDA"
 
@@ -342,7 +396,7 @@ def test_recording_indexer_blames_no_recording_for_a_lost_gpu(
 
     _index(root, tmp_path)
 
-    assert len(open_vector_store(tmp_path).fingerprints()) == indexed
+    assert len(open_vector_store(tmp_path).versions().keys()) == indexed
     assert capsys.readouterr().out.count("out of memory") == 1
     with open_db(tmp_path / "index.sqlite") as conn:
         assert conn.execute("SELECT error FROM derived WHERE error IS NOT NULL").fetchall() == []
@@ -375,7 +429,7 @@ def test_recording_indexer_pauses_image_search_without_a_model(
     assert "image search is paused: no usable GPU found" in capsys.readouterr().out
 
     _index(root, tmp_path)
-    assert len(open_vector_store(tmp_path).fingerprints()) == 3
+    assert len(open_vector_store(tmp_path).versions().keys()) == 3
 
 
 def test_unusable_vector_store_turns_only_image_search_off(
@@ -388,9 +442,8 @@ def test_unusable_vector_store_turns_only_image_search_off(
     _index(root, tmp_path)
     index = CatalogIndex(RecordingLibrary(root), tmp_path / "index.sqlite", image_search="cpu")
 
-    path = root / "scene-1.mcap"
-    fields, _ = index.read({str(path): path.stat()})
-    assert "thumbnail" in fields[str(path)]
+    listed, _ = index.read(RecordingLibrary(root).files())
+    assert "thumbnail" in listed[str(root / "scene-1.mcap")].fields
     assert index.image_searcher is None
     output = capsys.readouterr().out
     assert "image search is paused" in output
@@ -422,7 +475,9 @@ def test_embed_recording_ignores_the_gap_to_a_wrong_time(tmp_path: Path) -> None
     years = 5 * 365 * 86_400 * _SECOND
     _write(recording, {"/CAM_FRONT": ["red", "blue"]}, step_ns=-years)
 
-    fields = images_module.embed_recording(recording, _fingerprint(recording), tmp_path, "cpu", 1)
+    fields = images_module.embed_recording(
+        recording, _fingerprint(recording), 1, tmp_path, "cpu", 1
+    )
 
     assert fields["frames"] == 2
 
@@ -431,7 +486,9 @@ def test_embed_recording_takes_a_frame_every_two_seconds(tmp_path: Path) -> None
     recording = tmp_path / "scene-1.mcap"
     _write(recording, {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}, step_ns=_SECOND)
 
-    fields = images_module.embed_recording(recording, _fingerprint(recording), tmp_path, "cpu", 1)
+    fields = images_module.embed_recording(
+        recording, _fingerprint(recording), 1, tmp_path, "cpu", 1
+    )
 
     assert fields == {"frames": 6, "device": "CPU"}
 
@@ -441,9 +498,11 @@ def test_embed_recording_stores_nothing_for_a_replaced_file(tmp_path: Path) -> N
     _write(recording, {"/CAM_FRONT": ["red"]})
 
     with pytest.raises(RecordingChangedError):
-        images_module.embed_recording(recording, "fingerprint of the old file", tmp_path, "cpu", 1)
+        images_module.embed_recording(
+            recording, "fingerprint of the old file", 1, tmp_path, "cpu", 1
+        )
 
-    assert open_vector_store(tmp_path).fingerprints() == set()
+    assert open_vector_store(tmp_path).versions().keys() == set()
 
 
 def test_recording_indexer_removes_results_long_after_the_last_copy_is_gone(
@@ -456,19 +515,19 @@ def test_recording_indexer_removes_results_long_after_the_last_copy_is_gone(
     copy.write_bytes((root / "copied.mcap").read_bytes())
     _index(root, tmp_path)
     kept = {_fingerprint(root / "kept.mcap"), _fingerprint(copy)}
-    before = open_vector_store(tmp_path).fingerprints()
+    before = open_vector_store(tmp_path).versions().keys()
     (root / "gone.mcap").unlink()
     (root / "copied.mcap").unlink()
     _write(root / "replaced.mcap", {"/CAM_FRONT": ["blue"]})
     kept.add(_fingerprint(root / "replaced.mcap"))
 
     _index(root, tmp_path)
-    assert open_vector_store(tmp_path).fingerprints() == before | kept
+    assert open_vector_store(tmp_path).versions().keys() == before | kept
 
     monkeypatch.setattr(catalog_index_module, "_KEEP_ABANDONED_NS", 0)
     _index(root, tmp_path)
     assert len(before) == 4
-    assert open_vector_store(tmp_path).fingerprints() == kept
+    assert open_vector_store(tmp_path).versions().keys() == kept
     assert {path.name for path in (tmp_path / "previews").iterdir()} == kept
     with open_db(tmp_path / "index.sqlite") as conn:
         rows = conn.execute("SELECT DISTINCT file_fingerprint FROM derived").fetchall()

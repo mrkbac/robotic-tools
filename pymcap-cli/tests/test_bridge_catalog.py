@@ -120,19 +120,18 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
     assert json.loads(body) == {
         "version": 1,
         "name": "recordings",
+        "topicSets": [
+            [{"name": "/CAM_FRONT/image_rect_compressed", "schema": "example/Raw"}],
+            [{"name": "/LIDAR_TOP", "schema": "example/Raw"}],
+        ],
         "recordings": [
             {
                 "id": "example.mcap",
                 "name": "example",
                 "source": {"type": "remote-file", "url": "files/example.mcap"},
                 "size": (root / "example.mcap").stat().st_size,
-                "topics": [
-                    {
-                        "name": "/CAM_FRONT/image_rect_compressed",
-                        "schema": "example/Raw",
-                        "messages": 1,
-                    }
-                ],
+                "topicSet": 0,
+                "details": "details/example.mcap",
                 "messages": 1,
                 "start": "1970-01-01T00:00:01.000000005Z",
                 "end": "1970-01-01T00:00:01.000000005Z",
@@ -144,7 +143,8 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
                 "size": (root / "scene" / "run 1" / "example 2.mcap").stat().st_size,
                 "dataset": "scene",
                 "session": "run 1",
-                "topics": [{"name": "/LIDAR_TOP", "schema": "example/Raw", "messages": 2}],
+                "topicSet": 1,
+                "details": "details/scene/run%201/example%202.mcap",
                 "messages": 2,
                 "start": "2023-11-14T22:13:20.000000000Z",
                 "end": "2023-11-14T22:13:21.500000000Z",
@@ -160,6 +160,46 @@ def test_catalog_server_compresses_the_catalog_on_request(server: CatalogServer)
     assert response.getheader("Content-Encoding") == "gzip"
     assert response.getheader("Vary") == "Accept-Encoding"
     assert gzip.decompress(body) == plain
+
+
+def test_catalog_server_serves_the_details_of_a_recording(server: CatalogServer) -> None:
+    response, body = _request(server, "/details/scene/run%201/example%202.mcap")
+
+    assert response.status == 200
+    assert response.getheader("Access-Control-Allow-Origin") == "*"
+    assert json.loads(body) == {
+        "topics": [{"name": "/LIDAR_TOP", "schema": "example/Raw", "messages": 2}]
+    }
+
+
+def test_catalog_server_has_no_details_of_a_changed_recording(
+    server: CatalogServer, tmp_path: Path
+) -> None:
+    _write_mcap(tmp_path / "recordings" / "example.mcap", "/LIDAR_TOP", [1, 2, 3])
+
+    response, _ = _request(server, "/details/example.mcap")
+
+    assert response.status == 404
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "identity"])
+def test_catalog_server_sends_an_unchanged_catalog_only_once(
+    server: CatalogServer, tmp_path: Path, encoding: str
+) -> None:
+    first, _ = _request(server, "/catalog.json", headers={"Accept-Encoding": "gzip"})
+    etag = first.getheader("ETag")
+    assert etag is not None
+    assert first.getheader("Cache-Control") == "no-cache"
+    headers = {"If-None-Match": etag, "Accept-Encoding": encoding}
+
+    unchanged, body = _request(server, "/catalog.json", headers=headers)
+    (tmp_path / "recordings" / "example.mcap").unlink()
+    changed, _ = _request(server, "/catalog.json", headers=headers)
+
+    assert (unchanged.status, body) == (304, b"")
+    assert unchanged.getheader("Access-Control-Allow-Origin") == "*"
+    assert unchanged.getheader("ETag") == etag
+    assert changed.status == 200
 
 
 def test_catalog_server_lists_recordings_while_indexing(
@@ -273,6 +313,9 @@ def test_catalog_server_answers_range_preflight(server: CatalogServer) -> None:
         "/files/../outside.mcap",
         "/files/%2E%2E/outside.mcap",
         "/files/missing.mcap",
+        "/details/../outside.mcap",
+        "/details/missing.mcap",
+        "/details/scene",
         "/previews/../summary.json",
         "/index.sqlite",
         "/previews/../index.sqlite",

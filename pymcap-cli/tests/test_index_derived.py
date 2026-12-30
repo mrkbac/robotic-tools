@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING
 
 from pymcap_cli.index.db import open_db
 from pymcap_cli.index.derived import (
+    TopicSchema,
     load_derived_fields,
     load_summaries,
+    load_topic_counts,
     lookup_files,
     record_derived,
 )
@@ -63,6 +65,11 @@ def test_lookup_files_returns_the_state_of_one_kind(tmp_path: Path) -> None:
         assert load_derived_fields(conn, [fingerprint], "previews") == {
             fingerprint: {"thumbnail": "0.jpg"}
         }
+        assert load_derived_fields(conn, [fingerprint], "previews", part="list") == {}
+        record_derived(conn, fingerprint, "previews", 4, {"list": {"start": 1}, "details": {}})
+        assert load_derived_fields(conn, [fingerprint], "previews", part="list") == {
+            fingerprint: {"start": 1}
+        }
         assert lookup_files(conn, paths, "other")[str(recording)].derived is None
 
 
@@ -71,11 +78,22 @@ def test_load_summaries_merges_channels_and_leaves_out_unset_clocks(tmp_path: Pa
     with open_db(tmp_path / "index.sqlite") as conn:
         scan(tmp_path, conn, pymcap_cli_version="test", jobs=1)
         [summary] = load_summaries(conn, [1]).values()
+        counts = load_topic_counts(conn, 1)
 
-    assert summary.topics == [
-        {"name": "/CAM_FRONT", "schema": ""},
-        {"name": "/mixed", "schema": "(multiple)", "messages": 6},
-    ]
+    camera, mixed = TopicSchema("/CAM_FRONT", ""), TopicSchema("/mixed", "(multiple)")
+    assert summary.topics == (camera, mixed)
+    assert counts == {camera: None, mixed: 6}
     assert summary.message_count == 6
     assert summary.start_time_ns == 1_700_000_000_000_000_000
     assert summary.end_time_ns == 1_700_000_002_000_000_000
+
+
+def test_load_summaries_shares_the_topics_of_equal_recordings(tmp_path: Path) -> None:
+    for number in range(3):
+        _write(tmp_path / f"{number}.mcap", [1_700_000_000_000_000_000 + number])
+    with open_db(tmp_path / "index.sqlite") as conn:
+        scan(tmp_path, conn, pymcap_cli_version="test", jobs=1)
+        summaries = load_summaries(conn, [1, 2, 3])
+
+    assert len(summaries) == 3
+    assert len({id(summary.topics) for summary in summaries.values()}) == 1

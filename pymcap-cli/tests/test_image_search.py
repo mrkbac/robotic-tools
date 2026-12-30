@@ -65,7 +65,7 @@ def _put(
         image = _picture(index)
         model.vectors[id(image)] = vector
         frames.append(CameraFrame(topic, index * step_ns, image))
-    store.put(fingerprint, embed_frames(frames, model))
+    store.put(fingerprint, embed_frames(frames, model), 1)
 
 
 @pytest.fixture
@@ -125,7 +125,7 @@ def test_embed_frames_keeps_order_over_batches(monkeypatch: pytest.MonkeyPatch) 
 def test_vector_store_remembers_recordings_without_frames(store: VectorStore) -> None:
     _put(store, "empty", [])
 
-    assert store.fingerprints() == {"empty"}
+    assert store.versions().keys() == {"empty"}
     assert ImageIndex(store).search_image(_vectors(0, ()), 5) == []
 
 
@@ -221,7 +221,7 @@ def test_vector_store_can_be_created_by_many_threads_at_once(tmp_path: Path) -> 
         path = tmp_path / str(attempt) / "vectors.sqlite"
         with ThreadPoolExecutor(8) as pool:
             stores = list(pool.map(lambda _, path=path: VectorStore(path, SIGLIP2_B32), range(8)))
-        assert stores[0].fingerprints() == set()
+        assert stores[0].versions().keys() == set()
 
 
 def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorStore) -> None:
@@ -241,7 +241,7 @@ def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorSt
     store.delete("scene-0061")
     index.refresh()
     assert index.search_image(new[0, 0], 5) == []
-    assert store.fingerprints() == set()
+    assert store.versions().keys() == set()
 
 
 def test_image_index_finds_the_right_recordings_over_many_blocks(
@@ -282,7 +282,7 @@ def test_vector_store_keeps_spaces_of_any_shape_apart(
     _put(second, "scene-0103", vectors, space=other)
     second.delete("scene-0103")
 
-    assert (first.fingerprints(), second.fingerprints()) == ({"scene-0061"}, {"scene-0061"})
+    assert (first.versions().keys(), second.versions().keys()) == ({"scene-0061"}, {"scene-0061"})
     best = ImageIndex(second).search_image(vectors[2, 0], 1)[0]
     assert (best.log_time_ns, round(best.score, 2)) == (2 * 60 * SECOND, 1.0)
     second.delete("scene-0061")

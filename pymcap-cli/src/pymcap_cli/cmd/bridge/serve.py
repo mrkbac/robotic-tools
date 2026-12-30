@@ -451,10 +451,7 @@ def serve(
             end=end,
             early_bail=early_bail,
         )
-        from pymcap_cli.cmd.bridge._catalog import (  # noqa: PLC0415
-            CatalogServer,
-            has_catalog_recordings,
-        )
+        from pymcap_cli.cmd.bridge._catalog import CatalogServer  # noqa: PLC0415
         from pymcap_cli.cmd.bridge._library import (  # noqa: PLC0415
             RecordingLibrary,
             RecordingLibraryServer,
@@ -519,7 +516,7 @@ def serve(
                     or speed != 1.0
                     or not should_loop
                     or hosts[0] not in {"localhost", "127.0.0.1", "[::1]"}
-                    or not has_catalog_recordings(library)
+                    or not library.files()
                 )
                 _launch_url(urls[0] if needs_foxglove else digitalis_url)
             stop_requested = asyncio.Event()

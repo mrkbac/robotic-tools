@@ -147,7 +147,7 @@ def _read_frames(recording: McapFile) -> Iterator[CameraFrame]:
 
 
 def embed_recording(
-    path: Path, fingerprint: str, store: Path, device: Device, threads: int
+    path: Path, fingerprint: str, version: int, store: Path, device: Device, threads: int
 ) -> dict[str, JsonValue]:
     """Store the vectors of one MCAP's camera frames."""
     model = _load_image_model(device, threads)
@@ -155,7 +155,7 @@ def embed_recording(
         vectors = embed_frames(_read_frames(recording), model)
     check_unchanged(path, fingerprint)
     try:
-        open_vector_store(store).put(fingerprint, vectors)
+        open_vector_store(store).put(fingerprint, vectors, version)
     except (OSError, sqlite3.Error) as exc:  # such as a full disk
         raise IndexPausedError(f"{store / _STORE_NAME}: {exc}") from exc
     return {"frames": len(vectors.frames), "device": model.device_name}
@@ -204,4 +204,4 @@ class ImageSearcher:
 
     def searchable(self) -> set[str]:
         """The fingerprints of the recordings that are indexed."""
-        return self._store.fingerprints()
+        return set(self._store.versions())
