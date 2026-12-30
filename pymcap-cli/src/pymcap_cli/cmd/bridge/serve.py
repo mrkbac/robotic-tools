@@ -25,6 +25,7 @@ from pymcap_cli.cmd._cli_options import (
     EarlyBailOption,
     EndTimeOption,
     ExcludeTopicOption,
+    ImageSearchOption,
     IndexCoresOption,
     NoBrowserOption,
     OptionalBackendOption,
@@ -364,6 +365,7 @@ def serve(
     end: EndTimeOption = "",
     early_bail: EarlyBailOption = False,
     index_cores: IndexCoresOption = None,
+    image_search: ImageSearchOption = "auto",
     no_browser: NoBrowserOption = False,
 ) -> int:
     """Host MCAP files or a recording directory for Digitalis and Foxglove clients.
@@ -436,10 +438,19 @@ def serve(
             CatalogServer,
             has_catalog_recordings,
         )
+        from pymcap_cli.cmd.bridge._catalog_index import has_image_search  # noqa: PLC0415
         from pymcap_cli.cmd.bridge._library import (  # noqa: PLC0415
             RecordingLibrary,
             RecordingLibraryServer,
         )
+
+        image_search_device = None if image_search == "off" else image_search
+        if not has_image_search():
+            if image_search_device in {"cpu", "gpu"}:
+                raise ValueError(
+                    "--image-search needs an extra: use pymcap-cli\\[bridge,image-search]"
+                )
+            image_search_device = None
 
         library_root = _library_root(files)
         library = (
@@ -466,6 +477,7 @@ def serve(
             port + 1 if 0 < port < 65535 else 0,
             default_db_path(),
             index_cores=index_cores or default_background_cores(),
+            image_search=image_search_device,
         )
 
         async def run_library() -> None:

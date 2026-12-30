@@ -45,6 +45,25 @@ def sample_count(duration_ns: int) -> int:
     return min(MAX_SAMPLES, max(MIN_SAMPLES, math.floor(duration_ns / SAMPLE_INTERVAL_NS + 0.5)))
 
 
+@dataclass(frozen=True, slots=True)
+class _Timeline:
+    """The stretches between chunk starts, each with the length that it counts for."""
+
+    edges: list[int]
+    lengths: list[int]
+    weights: list[int]
+
+
+def _create_timeline(chunks: Sequence[ChunkIndex], start_ns: int, end_ns: int) -> _Timeline:
+    edges = sorted({max(start_ns, min(end_ns, chunk.message_start_time)) for chunk in chunks})
+    last_ns = min(end_ns, max(chunk.message_end_time for chunk in chunks))
+    edges.append(max(edges[-1], last_ns))
+    lengths = [end - start for start, end in pairwise(edges)]
+    usual = sorted(lengths)[(len(lengths) - 1) * 9 // 10]
+    longest = max(_MIN_GAP_NS, _MAX_GAP_FACTOR * usual)
+    return _Timeline(edges, lengths, [min(length, longest) for length in lengths])
+
+
 def spread_times(
     chunks: Sequence[ChunkIndex], count: int, *, start_ns: int = 0, end_ns: int = sys.maxsize
 ) -> list[int]:
@@ -55,13 +74,8 @@ def spread_times(
     A message with a wrong time leaves a gap of hours or decades to the others, and so does a
     long pause. Such a gap gets few times, so that they don't miss the rest of the recording.
     """
-    edges = sorted({max(start_ns, min(end_ns, chunk.message_start_time)) for chunk in chunks})
-    last_ns = min(end_ns, max(chunk.message_end_time for chunk in chunks))
-    edges.append(max(edges[-1], last_ns))
-    lengths = [end - start for start, end in pairwise(edges)]
-    usual = sorted(lengths)[(len(lengths) - 1) * 9 // 10]
-    longest = max(_MIN_GAP_NS, _MAX_GAP_FACTOR * usual)
-    weights = [min(length, longest) for length in lengths]
+    timeline = _create_timeline(chunks, start_ns, end_ns)
+    edges, lengths, weights = timeline.edges, timeline.lengths, timeline.weights
     total = sum(weights)
     if total == 0:
         return [edges[0]]
@@ -179,6 +193,15 @@ class SensorSampler:
         return max(chunk.message_end_time for chunk in self._chunks) - min(
             chunk.message_start_time for chunk in self._chunks
         )
+
+    def sample_every(
+        self, interval_ns: int, stop: threading.Event | None = None
+    ) -> Iterator[SensorSample]:
+        """Like ``sample``, with about one per ``interval_ns`` and topic, fewer in long gaps."""
+        if not self._chunks:
+            return iter(())
+        timeline = _create_timeline(self._chunks, self._start_ns, self._end_ns)
+        return self.sample(max(1, math.ceil(sum(timeline.weights) / interval_ns)), stop)
 
     def sample(self, count: int, stop: threading.Event | None = None) -> Iterator[SensorSample]:
         """Up to ``count`` samples per topic, spread evenly over time and in time order per topic.

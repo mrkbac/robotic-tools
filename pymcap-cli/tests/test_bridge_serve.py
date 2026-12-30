@@ -64,6 +64,7 @@ class _CatalogServer:
         db_path: Path,
         *,
         index_cores: int,
+        image_search: str | None,
     ) -> None:
         self.index_cores = index_cores
         self.library = library
@@ -416,8 +417,8 @@ def test_serve_limits_the_cores_of_the_index(
     cores: list[int] = []
 
     class RecordedCatalogServer(_CatalogServer):
-        def __init__(self, *args, index_cores: int) -> None:
-            super().__init__(*args, index_cores=index_cores)
+        def __init__(self, *args, index_cores: int, image_search: str | None) -> None:
+            super().__init__(*args, index_cores=index_cores, image_search=image_search)
             cores.append(index_cores)
 
     _patch_library_server(monkeypatch)

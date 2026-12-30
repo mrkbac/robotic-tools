@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import re
 import socket
+import sqlite3
 import threading
+import time
+from dataclasses import dataclass
+from contextlib import suppress
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+
+from small_mcap import McapError
 
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, catalog_recordings
+from pymcap_cli.cmd.bridge._catalog_previews import ns_to_rfc3339
 from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
@@ -23,10 +31,16 @@ if TYPE_CHECKING:
     from socketserver import BaseServer
 
     from pymcap_cli.cmd.bridge._library import RecordingEntry, RecordingLibrary
+    from pymcap_cli.image_search.model import Device
     from pymcap_cli.index.derived import JsonValue
 
 _FILES_PREFIX = "/files/"
+_SEARCH_PATH = "/search"
+_FRAMES_PREFIX = "/frames/"
 _CHUNK_SIZE = 1 << 20
+_DEFAULT_HITS = 50
+_MAX_HITS = 500
+_LISTING_AGE_S = 30
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 _PREVIEW_RE = re.compile(r"/(previews/s\d+-[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
 
@@ -38,24 +52,34 @@ def has_catalog_recordings(library: RecordingLibrary) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    entries: list[tuple[RecordingEntry, str]]
+    stats: dict[str, os.stat_result]
+
+
+def _list_recordings(library: RecordingLibrary) -> _Listing:
+    listing = _Listing([], {})
+    for entry, path in catalog_recordings(library):
+        try:
+            listing.stats[str(path)] = path.stat()
+        except FileNotFoundError:
+            continue  # deleted while serving; the other recordings are still listed
+        listing.entries.append((entry, str(path)))
+    return listing
+
+
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
     """Build a v1 catalog of every single-file recording in ``library``.
 
     Recordings that aren't indexed yet are listed with their basic fields, and ``indexing``
     tells how far the index is.
     """
-    listed: list[tuple[RecordingEntry, str]] = []
-    stats: dict[str, os.stat_result] = {}
-    for entry, path in catalog_recordings(library):
-        try:
-            stats[str(path)] = path.stat()
-        except FileNotFoundError:
-            continue  # deleted while serving; the other recordings are still listed
-        listed.append((entry, str(path)))
-    fields, progress = index.read(stats)
+    listing = _list_recordings(library)
+    fields, progress = index.read(listing.stats)
 
     recordings: list[JsonValue] = []
-    for entry, path in listed:
+    for entry, path in listing.entries:
         relative = PurePosixPath(entry.path)
         recording: dict[str, JsonValue] = {
             "id": entry.path,
@@ -77,7 +101,61 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
     }
     if progress.done < progress.total:
         catalog["indexing"] = {"done": progress.done, "total": progress.total}
+    if index.image_searcher is not None:
+        catalog["search"] = {"url": _SEARCH_PATH[1:]}
     return catalog
+
+
+class CatalogSearch:
+    """Finds the moments of a catalog's recordings that show what a text describes."""
+
+    def __init__(self, library: RecordingLibrary, index: CatalogIndex) -> None:
+        self._library = library
+        self._index = index
+        self._lock = threading.Lock()
+        self._listing = _Listing([], {})
+        self._listed_at = -math.inf
+
+    def search(self, text: str, limit: int) -> dict[str, JsonValue]:
+        """Hits with links relative to the catalog, the best first.
+
+        Raises OSError if the model can't be loaded.
+        """
+        searcher = self._index.image_searcher
+        assert searcher is not None
+        listing = self._list()
+        fingerprints = self._index.read_fingerprints(listing.stats)
+        ids: dict[str, str] = {}  # the first of several copies
+        for entry, path in listing.entries:
+            if path in fingerprints:
+                ids.setdefault(fingerprints[path], entry.path)
+        searchable = searcher.searchable() & ids.keys()
+        hits: list[JsonValue] = []
+        for hit in searcher.search(text, limit, searchable):
+            recording = ids[hit.content_id]
+            frame = urlencode({"topic": hit.topic, "time": hit.log_time_ns})
+            hits.append(
+                {
+                    "recording": recording,
+                    "topic": hit.topic,
+                    "time": ns_to_rfc3339(hit.log_time_ns),
+                    "score": round(hit.score, 4),
+                    "image": f"{_FRAMES_PREFIX[1:]}{quote(recording)}?{frame}",
+                }
+            )
+        return {
+            "hits": hits,
+            "searched": sum(fingerprints.get(path) in searchable for _, path in listing.entries),
+            "total": len(listing.entries),
+        }
+
+    def _list(self) -> _Listing:
+        """The recordings a short while ago: walking a large folder takes longer than searching."""
+        with self._lock:
+            if time.monotonic() - self._listed_at > _LISTING_AGE_S:
+                self._listing = _list_recordings(self._library)
+                self._listed_at = time.monotonic()
+            return self._listing
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -112,9 +190,11 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         *,
         library: RecordingLibrary,
         index: CatalogIndex,
+        search: CatalogSearch,
     ) -> None:
         self.library = library
         self.index = index
+        self.search = search
         super().__init__(request, client_address, server)
 
     def log_message(self, format: str, *args: str) -> None:
@@ -142,7 +222,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         self._handle(send_body=True)
 
     def _handle(self, *, send_body: bool) -> None:
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         try:
             if path == "/":
                 self._redirect_to_digitalis()
@@ -150,6 +231,11 @@ class _CatalogHandler(BaseHTTPRequestHandler):
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
                 self._send_preview(self.index.store / preview.group(1), send_body=send_body)
+            elif path == _SEARCH_PATH and self.index.image_searcher is not None:
+                self._send_hits(parse_qs(url.query), send_body=send_body)
+            elif path.startswith(_FRAMES_PREFIX) and self.index.image_searcher is not None:
+                logical_path = unquote(path.removeprefix(_FRAMES_PREFIX))
+                self._send_frame(logical_path, parse_qs(url.query), send_body=send_body)
             elif path.startswith(_FILES_PREFIX):
                 self._send_file(unquote(path.removeprefix(_FILES_PREFIX)), send_body=send_body)
             else:
@@ -189,17 +275,52 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         if send_body:
             self.wfile.write(payload)
 
+    def _send_hits(self, query: dict[str, list[str]], *, send_body: bool) -> None:
+        text = query.get("q", [""])[0].strip()
+        limit = query.get("limit", [str(_DEFAULT_HITS)])[0]
+        if not text or not limit.isdecimal() or not 1 <= int(limit) <= _MAX_HITS:
+            self.send_error(
+                HTTPStatus.BAD_REQUEST, f"q must have a text, and limit be 1 to {_MAX_HITS}"
+            )
+            return
+        try:
+            hits = self.search.search(text, int(limit))
+        except (OSError, sqlite3.Error) as exc:
+            self.log_error("search failed: %s", exc)
+            self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "The search can't be used right now")
+            return
+        self._send_json(hits, send_body=send_body)
+
+    def _send_frame(
+        self, logical_path: str, query: dict[str, list[str]], *, send_body: bool
+    ) -> None:
+        from pymcap_cli.cmd.bridge._catalog_images import read_frame_jpeg  # noqa: PLC0415
+
+        topic, log_time = query.get("topic", [""])[0], query.get("time", [""])[0]
+        payload = None
+        if log_time.isdecimal():
+            with suppress(ValueError, OSError, McapError):  # not in the library, or damaged
+                path = self.library.resolve([logical_path])[0]
+                payload = read_frame_jpeg(path, topic, int(log_time))
+        if payload is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_jpeg(payload, "private, max-age=3600", send_body=send_body)
+
     def _send_preview(self, path: Path, *, send_body: bool) -> None:
         try:
             payload = path.read_bytes()
         except FileNotFoundError:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+        # The URL has the recording's fingerprint and the format, so its content stays the same.
+        self._send_jpeg(payload, "public, max-age=31536000, immutable", send_body=send_body)
+
+    def _send_jpeg(self, payload: bytes, cache_control: str, *, send_body: bool) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(payload)))
-        # The URL has the recording's fingerprint and the format, so its content stays the same.
-        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         if send_body:
             self.wfile.write(payload)
@@ -242,7 +363,9 @@ class _CatalogHandler(BaseHTTPRequestHandler):
 class CatalogServer(ThreadingHTTPServer):
     """Serve ``/catalog.json``, ``/files/<path>`` and ``/previews/...`` from a background thread.
 
-    ``/`` redirects to the catalog in Digitalis.
+    ``/`` redirects to the catalog in Digitalis. With an ``image_search`` device,
+    ``/search?q=<text>`` finds moments by what the cameras show, and ``/frames/<path>`` has their
+    pictures.
 
     Indexing starts right away with at most ``index_cores``; ``catalog.json`` lists what is ready.
     """
@@ -255,10 +378,15 @@ class CatalogServer(ThreadingHTTPServer):
         db_path: Path,
         *,
         index_cores: int,
+        image_search: Device | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        self.index = CatalogIndex(library, db_path)
-        super().__init__((host, port), partial(_CatalogHandler, library=library, index=self.index))
+        self.index = CatalogIndex(library, db_path, image_search=image_search)
+        search = CatalogSearch(library, self.index)
+        super().__init__(
+            (host, port),
+            partial(_CatalogHandler, library=library, index=self.index, search=search),
+        )
         self.port = int(self.server_address[1])
         self.index.start(index_cores)
         threading.Thread(target=self.serve_forever, daemon=True).start()

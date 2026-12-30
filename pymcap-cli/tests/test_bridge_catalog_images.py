@@ -1,0 +1,284 @@
+"""Tests for searching the catalog by what the cameras show."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
+from urllib.parse import urlencode
+
+import numpy as np
+import pymcap_cli.cmd.bridge._catalog_images as images_module
+import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
+import pytest
+from PIL import Image
+from pymcap_cli.cmd.bridge._catalog import CatalogServer
+from pymcap_cli.cmd.bridge._catalog_images import open_vector_store
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, IndexPausedError, RecordingIndexer
+from pymcap_cli.cmd.bridge._library import RecordingLibrary
+from pymcap_cli.image_search.model import CROPS, DIMENSIONS
+from small_mcap import McapWriter
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+
+_START_NS = 1_700_000_000_000_000_000
+_SECOND = 1_000_000_000
+_COLORS = {"red": 0, "green": 1, "blue": 2}
+_SCHEMA = json.dumps({"type": "object"}).encode()
+
+
+def _color_vector(channels: Sequence[float]) -> NDArray[np.float32]:
+    """Points along one of three axes that are far apart in the bits, too."""
+    vector = np.zeros(DIMENSIONS, np.float32)
+    for index, strength in enumerate(channels):
+        vector[index :: len(channels)] = strength
+    return vector / np.linalg.norm(vector)
+
+
+class _ColorModel:
+    """Sees nothing but the average color."""
+
+    device_name = "CPU"
+
+    def embed(self, images: Sequence[Image.Image]) -> NDArray[np.float32]:
+        colors = [np.asarray(image).reshape(-1, 3).mean(axis=0) - 128 for image in images]
+        return np.stack([np.tile(_color_vector(color), (CROPS, 1)) for color in colors])
+
+
+class _ColorTextModel:
+    def embed(self, text: str) -> NDArray[np.float32]:
+        return _color_vector([100 if name == text else -100 for name in _COLORS])
+
+
+def _picture(color: str, stripe: int) -> bytes:
+    pixels = np.zeros((90, 160, 3), np.uint8)
+    pixels[..., _COLORS[color]] = 255
+    pixels[:, stripe * 16 : stripe * 16 + 16] = 255  # so that no two frames look the same
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _write(path: Path, frames: dict[str, list[str]], *, step_ns: int = 20 * _SECOND) -> None:
+    """One picture of the color per step and camera topic."""
+    import base64  # noqa: PLC0415
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=1)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", _SCHEMA)
+        for channel_id, (topic, colors) in enumerate(frames.items(), 1):
+            writer.add_channel(channel_id, topic, "json", 1)
+            for index, color in enumerate(colors):
+                data = base64.b64encode(_picture(color, index)).decode()
+                time_ns = _START_NS + index * step_ns
+                writer.add_message(
+                    channel_id,
+                    time_ns,
+                    json.dumps({"format": "png", "data": data}).encode(),
+                    publish_time=time_ns,
+                )
+        writer.finish()
+
+
+@pytest.fixture(autouse=True)
+def color_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(images_module, "_load_image_model", lambda _device, _threads: _ColorModel())
+    monkeypatch.setattr(images_module, "TextModel", _ColorTextModel)
+
+
+def _index(root: Path, store: Path) -> None:
+    RecordingIndexer(
+        RecordingLibrary(root),
+        store / "index.sqlite",
+        catalog_index_module.previews_version(),
+        lambda: ThreadPoolExecutor(1),
+        image_search="cpu",
+        settle_s=0,
+    ).run(rescan_s=None)
+
+
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[CatalogServer]:
+    monkeypatch.setattr(CatalogIndex, "start", lambda _self, _cores: None)
+    root = tmp_path / "recordings"
+    _write(root / "scene 1.mcap", {"/CAM_FRONT": ["red", "blue"], "/CAM_BACK": ["red", "red"]})
+    _write(root / "scene-2.mcap", {"/CAM_FRONT": ["green", "green"]})
+    _index(root, tmp_path)
+    _write(root / "scene-3.mcap", {"/CAM_FRONT": ["blue"]})  # not indexed yet
+    server = CatalogServer(
+        RecordingLibrary(root),
+        "127.0.0.1",
+        0,
+        tmp_path / "index.sqlite",
+        index_cores=1,
+        image_search="cpu",
+    )
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def _get(server: CatalogServer, path: str) -> tuple[http.client.HTTPResponse, bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    connection.request("GET", path)
+    response = connection.getresponse()
+    body = response.read()
+    connection.close()
+    return response, body
+
+
+def test_catalog_server_search_finds_the_moment(server: CatalogServer) -> None:
+    _, catalog = _get(server, "/catalog.json")
+    url = json.loads(catalog)["search"]["url"]
+
+    response, body = _get(server, f"/{url}?q=blue&limit=1")
+
+    assert response.status == 200
+    result = json.loads(body)
+    assert (result["searched"], result["total"]) == (2, 3)
+    [hit] = result["hits"]
+    assert hit["score"] > 0.9
+    assert (hit["recording"], hit["topic"], hit["time"]) == (
+        "scene 1.mcap",
+        "/CAM_FRONT",
+        "2023-11-14T22:13:40.000000000Z",
+    )
+
+
+def test_catalog_server_search_links_the_picture_of_a_hit(server: CatalogServer) -> None:
+    _, body = _get(server, "/search?q=blue&limit=1")
+
+    response, jpeg = _get(server, "/" + json.loads(body)["hits"][0]["image"])
+
+    assert response.headers["Content-Type"] == "image/jpeg"
+    image = Image.open(io.BytesIO(jpeg))
+    red, _, blue = image.getpixel((image.width - 5, 5))
+    assert blue > 200
+    assert red < 50
+
+
+@pytest.mark.parametrize("query", ["", "q=", "q=%20", "q=red&limit=0", "q=red&limit=x"])
+def test_catalog_server_search_rejects_bad_queries(server: CatalogServer, query: str) -> None:
+    assert _get(server, f"/search?{query}")[0].status == 400
+
+
+def test_catalog_server_search_reports_a_missing_model(
+    server: CatalogServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail() -> None:
+        raise OSError("offline")
+
+    monkeypatch.setattr(images_module, "TextModel", fail)
+
+    assert _get(server, "/search?q=red")[0].status == 503
+
+
+@pytest.mark.parametrize(
+    ("path", "topic", "time"),
+    [
+        ("scene-2.mcap", "/CAM_FRONT", str(_START_NS + 1)),
+        ("scene-2.mcap", "/CAM_BACK", str(_START_NS)),
+        ("scene-2.mcap", "/CAM_FRONT", "now"),
+        ("../index.sqlite", "/CAM_FRONT", str(_START_NS)),
+        ("missing.mcap", "/CAM_FRONT", str(_START_NS)),
+    ],
+)
+def test_catalog_server_does_not_serve_unknown_frames(
+    server: CatalogServer, path: str, topic: str, time: str
+) -> None:
+    query = urlencode({"topic": topic, "time": time})
+
+    assert _get(server, f"/frames/{path}?{query}")[0].status == 404
+
+
+def test_catalog_server_has_no_search_when_it_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(CatalogIndex, "start", lambda _self, _cores: None)
+    _write(tmp_path / "recordings" / "scene-1.mcap", {"/CAM_FRONT": ["red"]})
+    server = CatalogServer(
+        RecordingLibrary(tmp_path / "recordings"),
+        "127.0.0.1",
+        0,
+        tmp_path / "index.sqlite",
+        index_cores=1,
+    )
+    try:
+        assert "search" not in json.loads(_get(server, "/catalog.json")[1])
+        assert _get(server, "/search?q=red")[0].status == 404
+        assert _get(server, "/frames/scene-1.mcap")[0].status == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_recording_indexer_embeds_after_all_previews_and_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps: list[tuple[str, str]] = []
+    make_previews = catalog_index_module.make_previews
+    embed_recording = images_module.embed_recording
+
+    def record_previews(path: Path, *args):
+        steps.append(("previews", path.stem))
+        return make_previews(path, *args)
+
+    def record_embedding(path: Path, *args):
+        steps.append(("image search", path.stem))
+        return embed_recording(path, *args)
+
+    monkeypatch.setattr(catalog_index_module, "make_previews", record_previews)
+    monkeypatch.setattr(images_module, "embed_recording", record_embedding)
+    root = tmp_path / "recordings"
+    _write(root / "a.mcap", {"/CAM_FRONT": ["red"]})
+    _write(root / "b.mcap", {"/CAM_FRONT": ["blue", "blue"]})
+
+    _index(root, tmp_path)
+    _index(root, tmp_path)
+
+    assert [kind for kind, _ in steps] == ["previews"] * 2 + ["image search"] * 2
+
+    (tmp_path / "vectors.sqlite").unlink()
+    _index(root, tmp_path)
+
+    assert [kind for kind, _ in steps[4:]] == ["image search"] * 2
+
+
+def test_recording_indexer_pauses_image_search_without_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attempts: list[str] = []
+
+    def fail(_device: str, _threads: int) -> None:
+        attempts.append("load")
+        raise IndexPausedError("no usable GPU found")
+
+    root = tmp_path / "recordings"
+    for name in ("red", "green", "blue"):
+        _write(root / f"{name}.mcap", {"/CAM_FRONT": [name]})
+    with monkeypatch.context() as context:
+        context.setattr(images_module, "_load_image_model", fail)
+        _index(root, tmp_path)
+
+    assert attempts == ["load"]
+    assert "image search is paused: no usable GPU found" in capsys.readouterr().out
+
+    _index(root, tmp_path)
+    assert len(open_vector_store(tmp_path).content_ids()) == 3
+
+
+def test_embed_recording_takes_a_frame_every_two_seconds_and_no_raw_copies(tmp_path: Path) -> None:
+    recording = tmp_path / "scene-1.mcap"
+    _write(recording, {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}, step_ns=_SECOND)
+
+    fields = images_module.embed_recording(recording, "s1:0", tmp_path, "cpu", 1)
+
+    assert fields == {"frames": 6, "device": "CPU"}
