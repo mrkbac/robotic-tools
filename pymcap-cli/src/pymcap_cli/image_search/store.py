@@ -13,7 +13,7 @@ import numpy as np
 from pymcap_cli.image_search.model import CROPS, DIMENSIONS, MODEL_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
     from numpy.typing import NDArray
@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 BIT_WORDS = DIMENSIONS // 64
 _WAL_ATTEMPTS = 100
 _WAL_RETRY_SECONDS = 0.1
+
+# The tables' version, kept in the file as user_version. Vectors can be made again, so a new layout
+# may simply drop the old tables.
+_SCHEMA_VERSION = 1
 
 # A recording's 1-bit vectors are one value, and so are its log times, because searching holds them
 # all in memory. The precise vectors are read only for the best frames.
@@ -32,7 +36,7 @@ CREATE TABLE IF NOT EXISTS recording (
     fingerprint TEXT NOT NULL,
     bits BLOB NOT NULL,
     log_times_ns BLOB NOT NULL,
-    UNIQUE (model, fingerprint)
+    UNIQUE (fingerprint, model)
 );
 CREATE TABLE IF NOT EXISTS frame (
     recording_id INTEGER NOT NULL REFERENCES recording (id) ON DELETE CASCADE,
@@ -86,7 +90,8 @@ class VectorStore:
     """Vectors by file fingerprint, so a moved or renamed recording keeps them.
 
     Only for local disks: SQLite's write-ahead log does not work on network drives. Methods may be
-    called from any thread, and other processes may use the same file.
+    called from any thread, and other processes may use the same file. Raises sqlite3.Error if the
+    file can't be used, such as one that a newer version made.
     """
 
     def __init__(self, path: Path) -> None:
@@ -94,7 +99,10 @@ class VectorStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             _enable_wal(db)
-            db.executescript(_SCHEMA)
+            (version,) = db.execute("PRAGMA user_version").fetchone()
+            if version > _SCHEMA_VERSION:
+                raise sqlite3.DatabaseError("made by a newer pymcap-cli")
+            db.executescript(f"{_SCHEMA} PRAGMA user_version = {_SCHEMA_VERSION};")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._path, timeout=30)
@@ -108,12 +116,9 @@ class VectorStore:
             return {fingerprint for (fingerprint,) in rows}
 
     def put(self, fingerprint: str, recording: RecordingVectors) -> None:
-        """Store all of a recording at once, replacing what was there."""
+        """Store all of a recording at once, replacing what was there, also of other models."""
         with closing(self._connect()) as db, db:
-            db.execute(
-                "DELETE FROM recording WHERE model = ? AND fingerprint = ?",
-                (MODEL_VERSION, fingerprint),
-            )
+            db.execute("DELETE FROM recording WHERE fingerprint = ?", (fingerprint,))
             log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
             recording_id = db.execute(
                 "INSERT INTO recording (model, fingerprint, bits, log_times_ns)"
@@ -143,9 +148,8 @@ class VectorStore:
             rows = db.execute("SELECT id FROM recording WHERE model = ?", (MODEL_VERSION,))
             return {recording_id for (recording_id,) in rows}
 
-    def read_bits(self, recording_ids: Collection[int]) -> list[RecordingBits]:
+    def read_bits(self, recording_ids: Iterable[int]) -> Iterator[RecordingBits]:
         """Leaves out the ids that no longer exist."""
-        found = []
         with closing(self._connect()) as db:
             for recording_id in recording_ids:
                 row = db.execute(
@@ -155,8 +159,7 @@ class VectorStore:
                 if row is not None:
                     bits = np.frombuffer(row[1], "<u8").reshape(-1, CROPS, BIT_WORDS)
                     log_times_ns = np.frombuffer(row[2], "<i8")
-                    found.append(RecordingBits(recording_id, row[0], bits, log_times_ns))
-        return found
+                    yield RecordingBits(recording_id, row[0], bits, log_times_ns)
 
     def read_frames(self, keys: Sequence[tuple[int, int]]) -> list[FrameVectors | None]:
         """The frames at (recording id, position); None for those deleted meanwhile."""

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -245,3 +247,48 @@ def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorSt
     index.refresh()
     assert index.search_image(new[0, 0], 5) == []
     assert store.fingerprints() == set()
+
+
+def test_image_index_finds_the_right_recordings_over_many_blocks(
+    store: VectorStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(search, "_BLOCK_FRAMES", 4)
+    wanted = {f"scene-{seed}": _vectors(seed, (seed % 4, CROPS)) for seed in range(1, 12)}
+    index = ImageIndex(store)
+    for fingerprint, vectors in wanted.items():
+        _put(store, fingerprint, vectors)
+        index.refresh()
+    for fingerprint in ("scene-2", "scene-9"):
+        store.delete(fingerprint)
+        del wanted[fingerprint]
+    index.refresh()
+
+    for fresh_or_grown in (index, ImageIndex(store)):
+        for fingerprint, vectors in wanted.items():
+            for position, vector in enumerate(vectors):
+                best = fresh_or_grown.search_image(vector[0], 1)[0]
+                assert (best.fingerprint, best.log_time_ns) == (fingerprint, position * 60 * SECOND)
+
+
+def test_vector_store_replaces_vectors_of_another_model(
+    store: VectorStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as context:
+        context.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
+        _put(store, "scene-0061", _vectors(1, (1, CROPS)))
+        _put(store, "scene-0103", _vectors(1, (1, CROPS)))
+    _put(store, "scene-0061", _vectors(1, (1, CROPS)))
+
+    assert store.fingerprints() == {"scene-0061"}
+    monkeypatch.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
+    assert store.fingerprints() == {"scene-0103"}
+
+
+def test_vector_store_leaves_the_file_of_a_newer_version_alone(tmp_path: Path) -> None:
+    path = tmp_path / "vectors.sqlite"
+    VectorStore(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version = 2")
+
+    with pytest.raises(sqlite3.DatabaseError, match="newer"):
+        VectorStore(path)
