@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
-import math
+import subprocess
 import threading
 from typing import TYPE_CHECKING
 
@@ -13,17 +13,15 @@ import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pytest
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from PIL import Image
-from pymcap_cli.cmd.bridge._catalog_index import (
-    CatalogIndex,
-    fix_to_point,
-    pick_chunks,
-    sample_count,
-)
-from small_mcap import ChunkIndex, CompressionType, McapWriter, Schema
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex
+from pymcap_cli.cmd.bridge._sensor_sampling import SensorSample, SensorSampler
+from small_mcap import CompressionType, McapWriter, Schema
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator
     from pathlib import Path
+
+    from pymcap_cli.cmd.bridge._library import JsonValue
 
 _TIME = """
 ================================================================================
@@ -108,63 +106,6 @@ def _write_recording(path: Path, duration_s: int) -> None:
             if tick % 20 == 0:
                 writer.add_message(4, log_time, image, publish_time=log_time)
         writer.finish()
-
-
-def _chunk(index: int, channel_ids: list[int]) -> ChunkIndex:
-    return ChunkIndex(
-        message_start_time=index * 10,
-        message_end_time=index * 10 + 9,
-        chunk_start_offset=index * 100,
-        chunk_length=100,
-        message_index_offsets=dict.fromkeys(channel_ids, 0),
-        message_index_length=0,
-        compression="",
-        compressed_size=0,
-        uncompressed_size=0,
-    )
-
-
-@pytest.mark.parametrize(
-    ("duration_s", "expected"),
-    [(0, 8), (15, 8), (17, 9), (20, 10), (61, 31), (240, 120), (3600, 120)],
-)
-def test_sample_count_one_per_two_seconds_within_bounds(duration_s: int, expected: int) -> None:
-    assert sample_count(duration_s * 1_000_000_000) == expected
-
-
-def test_pick_chunks_spreads_evenly_and_prefers_neighbors_with_more_channels() -> None:
-    # Channel 1 is in every chunk, channel 2 only in odd ones.
-    chunks = [_chunk(i, [1, 2] if i % 2 else [1]) for i in range(10)]
-
-    picked = pick_chunks(chunks, [1, 2], 5)
-
-    assert [chunk.chunk_start_offset // 100 for chunk in picked] == [1, 3, 5, 7, 9]
-
-
-def test_pick_chunks_takes_every_chunk_when_there_are_few() -> None:
-    chunks = [_chunk(i, [1]) for i in (2, 0, 1)]
-
-    assert [chunk.chunk_start_offset // 100 for chunk in pick_chunks(chunks, [1], 8)] == [0, 1, 2]
-    assert pick_chunks(chunks, [7], 8) == []
-
-
-@pytest.mark.parametrize(
-    ("latitude", "longitude", "status", "expected"),
-    [
-        (52.5000049, 13.4000051, 0, (13.40001, 52.5)),
-        (-33.9, 151.2, None, (151.2, -33.9)),
-        (52.5, 13.4, -1, None),
-        (0.0, 0.0, 0, None),
-        (math.nan, 13.4, 0, None),
-        (52.5, math.inf, 0, None),
-        (90.5, 13.4, 0, None),
-        (52.5, -180.5, 0, None),
-    ],
-)
-def test_fix_to_point_filters_unusable_fixes(
-    latitude: float, longitude: float, status: int | None, expected: tuple[float, float] | None
-) -> None:
-    assert fix_to_point(latitude, longitude, status) == expected
 
 
 def test_catalog_index_samples_tracks_and_previews(tmp_path: Path) -> None:
@@ -283,10 +224,7 @@ def test_catalog_index_samples_json_encoded_foxglove_topics(tmp_path: Path) -> N
 def test_catalog_index_without_pillow_keeps_topics_and_tracks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def missing_pillow(_data: bytes, _width: int) -> bytes:
-        raise ImportError("Pillow is not installed")
-
-    monkeypatch.setattr(catalog_index_module, "compressed_image_to_jpeg_thumbnail", missing_pillow)
+    monkeypatch.setattr(catalog_index_module, "has_pillow", lambda: False)
     recording = tmp_path / "example.mcap"
     _write_recording(recording, duration_s=20)
     index = CatalogIndex(tmp_path / "cache")
@@ -300,6 +238,178 @@ def test_catalog_index_without_pillow_keeps_topics_and_tracks(
     assert [track["topic"] for track in fields["tracks"]] == ["/gps/fix"]
     assert "previews" not in fields
     assert "thumbnail" not in fields
+
+
+def _png(width: int, height: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (200, 30, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _write_images(path: Path, images: dict[str, list[tuple[int, bytes]]], empty: list[str]) -> None:
+    """JSON images per topic as (log time, data), and channels without any message."""
+    with path.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
+        for channel_id, topic in enumerate([*images, *empty], start=1):
+            writer.add_channel(channel_id, topic, "json", 1)
+        for channel_id, messages in enumerate(images.values(), start=1):
+            for log_time, data in messages:
+                message = json.dumps({"format": "", "data": base64.b64encode(data).decode()})
+                writer.add_message(channel_id, log_time, message.encode(), publish_time=log_time)
+        writer.finish()
+
+
+def _index(recording: Path, cache_dir: Path) -> dict[str, JsonValue]:
+    index = CatalogIndex(cache_dir)
+    index.get(recording, "example.mcap")
+    index.wait()
+    fields = index.get(recording, "example.mcap")
+    assert fields is not None
+    return fields
+
+
+def test_catalog_index_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    frames = [_png(4, 2)] * 20
+    frames[0] = b"damaged"
+    frames[4] = _png(1, 2000)  # too tall for a JPEG once scaled
+    messages = [(_START_NS + i * _SECOND_NS, frame) for i, frame in enumerate(frames)]
+    _write_images(recording, {"/CAM_FRONT": messages}, [])
+
+    [preview] = _index(recording, tmp_path / "cache")["previews"]
+
+    # Ten samples over 19 s; those at 0 and 4 s are the damaged ones.
+    assert [frame["offset"] for frame in preview["frames"]] == [2, 6, 8, 10, 12, 14, 16, 18]
+
+
+def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(21)]
+    _write_images(recording, {"/CAM_FRONT": [(0, _png(4, 2)), *messages]}, [])
+
+    [preview] = _index(recording, tmp_path / "cache")["previews"]
+
+    assert [frame["offset"] for frame in preview["frames"]] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+
+
+def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(4)]
+    _write_images(recording, {"/CAM_FRONT": messages}, ["/CAM_BACK", "/CAM_BACK_LEFT"])
+
+    previews = _index(recording, tmp_path / "cache")["previews"]
+
+    assert [preview["topic"] for preview in previews] == ["/CAM_FRONT"]
+
+
+def test_catalog_index_ignores_images_on_a_gps_topic(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    image = json.dumps({"format": "", "data": base64.b64encode(_png(4, 2)).decode()}).encode()
+    with recording.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
+        writer.add_schema(2, "foxglove.LocationFix", "jsonschema", b"{}")
+        writer.add_channel(1, "/CAM_FRONT", "json", 1)
+        writer.add_channel(2, "/CAM_BACK", "json", 1)
+        writer.add_channel(3, "/mixed", "json", 1)
+        writer.add_channel(4, "/mixed", "json", 2)
+        for second in range(20):
+            log_time = _START_NS + second * _SECOND_NS
+            writer.add_message(1, log_time, image, publish_time=log_time)
+            writer.add_message(2, log_time, image, publish_time=log_time)
+            fix = b'{"latitude": 1, "longitude": 1}'
+            is_fix = second < 2
+            writer.add_message(
+                4 if is_fix else 3, log_time, fix if is_fix else image, publish_time=log_time
+            )
+        writer.finish()
+
+    fields = _index(recording, tmp_path / "cache")
+
+    assert [preview["topic"] for preview in fields["previews"]] == ["/CAM_BACK", "/CAM_FRONT"]
+    assert fields["tracks"] == [{"topic": "/mixed", "points": [[1.0, 1.0]]}]
+
+
+def _write_video_recording(path: Path) -> None:
+    """A 10 s H.264 stream at 10 Hz with a keyframe every second, next to a raw camera."""
+    stream = subprocess.run(
+        [
+            *("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=320x160:r=10:d=10"),
+            *("-c:v", "libx264", "-g", "10", "-bf", "0", "-x264-params", "aud=1:repeat-headers=1"),
+            *("-f", "h264", "-"),
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    delimiter = b"\x00\x00\x00\x01\x09"
+    packets = [delimiter + packet for packet in stream.split(delimiter)[1:]]
+    assert len(packets) == 100
+    with path.open("wb") as file:
+        writer = McapWriter(file, chunk_size=2048, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.CompressedVideo", "jsonschema", b"{}")
+        writer.add_schema(2, "foxglove.RawImage", "jsonschema", b"{}")
+        writer.add_channel(1, "/CAM_FRONT/video", "json", 1)
+        writer.add_channel(2, "/CAM_BACK/image_raw", "json", 2)
+        for index, packet in enumerate(packets):
+            log_time = _START_NS + index * _SECOND_NS // 10
+            video = {"format": "h264", "data": base64.b64encode(packet).decode()}
+            writer.add_message(1, log_time, json.dumps(video).encode(), publish_time=log_time)
+            raw = {
+                "width": 2,
+                "height": 1,
+                "encoding": "rgb8",
+                "step": 6,
+                "data": base64.b64encode(b"\x00\x00\xff" * 2).decode(),
+            }
+            writer.add_message(2, log_time, json.dumps(raw).encode(), publish_time=log_time)
+        writer.finish()
+
+
+def test_catalog_index_previews_video_keyframes_and_raw_images(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    _write_video_recording(recording)
+    index = CatalogIndex(tmp_path / "cache")
+    index.get(recording, "example.mcap")
+    index.wait()
+
+    fields = index.get(recording, "example.mcap")
+
+    assert fields is not None
+    video, raw = fields["previews"]
+    assert video["topic"] == "/CAM_FRONT/video"
+    assert [frame["offset"] for frame in video["frames"]] == [0, 2, 3, 4, 5, 7, 8, 9]
+    assert raw["topic"] == "/CAM_BACK/image_raw"
+    assert len(raw["frames"]) == 8
+    for preview, expected in ((video, (254, 0, 0)), (raw, (0, 0, 254))):
+        url = preview["frames"][-1]["url"].removeprefix("previews/")
+        pixel = Image.open(tmp_path / "cache" / url).convert("RGB").getpixel((1, 0))
+        assert pixel == pytest.approx(expected, abs=6)
+
+
+def test_catalog_index_without_ffmpeg_leaves_video_out_until_it_is_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording = tmp_path / "example.mcap"
+    _write_video_recording(recording)
+
+    def previewed_topics() -> list[str]:
+        index = CatalogIndex(tmp_path / "cache")
+        index.get(recording, "example.mcap")
+        index.wait()
+        fields = index.get(recording, "example.mcap")
+        assert fields is not None
+        return [preview["topic"] for preview in fields["previews"]]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_index_module, "has_video_support", lambda: False)
+        assert previewed_topics() == ["/CAM_BACK/image_raw"]
+        assert "previews of video need ffmpeg" in capsys.readouterr().out
+
+    assert previewed_topics() == ["/CAM_FRONT/video", "/CAM_BACK/image_raw"]
 
 
 def test_catalog_index_reports_an_unwritable_cache_dir(
@@ -325,14 +435,16 @@ def test_catalog_index_close_stops_a_running_job(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    original_pick_chunks = catalog_index_module.pick_chunks
+    original_sample = SensorSampler.sample
 
-    def blocking_pick_chunks(*args: Sequence[ChunkIndex] | Sequence[int] | int) -> list[ChunkIndex]:
+    def blocking_sample(
+        sampler: SensorSampler, count: int, stop: threading.Event
+    ) -> Iterator[SensorSample]:
         started.set()
         release.wait(5)
-        return original_pick_chunks(*args)
+        return original_sample(sampler, count, stop)
 
-    monkeypatch.setattr(catalog_index_module, "pick_chunks", blocking_pick_chunks)
+    monkeypatch.setattr(SensorSampler, "sample", blocking_sample)
     recording = tmp_path / "example.mcap"
     _write_recording(recording, duration_s=20)
     index = CatalogIndex(tmp_path / "cache")
