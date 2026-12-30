@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import http.client
 import io
+import os
+import time
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -82,6 +84,21 @@ def test_fetch_model_file_downloads_once(tmp_path: Path) -> None:
 
     assert path.read_bytes() == b"model.onnx"
     assert fetch_model_file(file, tmp_path / "models") == path
+
+
+def test_fetch_model_file_removes_old_unfinished_downloads(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    old, young = models / "old.part", models / "young.part"
+    old.touch()
+    young.touch()
+    two_days_ago = time.time() - 2 * 86_400
+    os.utime(old, (two_days_ago, two_days_ago))
+
+    fetch_model_file(_model_file(tmp_path, "model.onnx"), models)
+
+    assert not old.exists()
+    assert young.exists()
 
 
 def test_fetch_model_file_rejects_changed_content(tmp_path: Path) -> None:
