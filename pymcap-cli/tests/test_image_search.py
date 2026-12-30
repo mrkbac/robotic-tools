@@ -45,7 +45,7 @@ def _vectors(seed: int, shape: tuple[int, ...]) -> NDArray[np.float32]:
 
 def _put(
     store: VectorStore,
-    content_id: str,
+    fingerprint: str,
     vectors: Sequence[NDArray[np.float32]],
     *,
     step_ns: int = 60 * SECOND,
@@ -57,7 +57,7 @@ def _put(
         image = _picture(index)
         model.vectors[id(image)] = vector
         frames.append(CameraFrame(topic, index * step_ns, image))
-    store.put(content_id, embed_frames(frames, model))
+    store.put(fingerprint, embed_frames(frames, model))
 
 
 @pytest.fixture
@@ -117,7 +117,7 @@ def test_embed_frames_keeps_order_over_batches(monkeypatch: pytest.MonkeyPatch) 
 def test_vector_store_remembers_recordings_without_frames(store: VectorStore) -> None:
     _put(store, "empty", [])
 
-    assert store.content_ids() == {"empty"}
+    assert store.fingerprints() == {"empty"}
     assert ImageIndex(store).search_image(_vectors(0, ()), 5) == []
 
 
@@ -128,7 +128,7 @@ def test_vector_store_ignores_other_models(
         context.setattr("pymcap_cli.image_search.store.MODEL_VERSION", "older")
         _put(store, "scene-0061", _vectors(1, (1, CROPS)))
 
-    assert store.content_ids() == set()
+    assert store.fingerprints() == set()
     assert ImageIndex(store).search_image(_vectors(0, ()), 5) == []
 
 
@@ -142,12 +142,12 @@ def test_image_index_search_image_finds_whole_picture_and_quarter(store: VectorS
     whole = index.search_image(first[2, 0], 1)[0]
     quarter = index.search_image(second[1, 3], 1)[0]
 
-    assert (whole.content_id, whole.topic, whole.log_time_ns) == (
+    assert (whole.fingerprint, whole.topic, whole.log_time_ns) == (
         "scene-0061",
         "/CAM_FRONT",
         120 * SECOND,
     )
-    assert (quarter.content_id, quarter.topic, quarter.log_time_ns) == (
+    assert (quarter.fingerprint, quarter.topic, quarter.log_time_ns) == (
         "scene-0103",
         "/CAM_BACK",
         60 * SECOND,
@@ -178,7 +178,7 @@ def test_image_index_search_gives_one_hit_per_scene(store: VectorStore) -> None:
 
     hits = ImageIndex(store).search_image(same[0, 0], 10)
 
-    assert [(hit.content_id, hit.log_time_ns) for hit in hits] == [
+    assert [(hit.fingerprint, hit.log_time_ns) for hit in hits] == [
         ("scene-0061", 0),
         ("scene-0061", 12 * SECOND),
         ("scene-0061", 24 * SECOND),
@@ -196,12 +196,12 @@ def test_image_index_search_only_in_wanted_recordings(
     index = ImageIndex(store)
 
     best = index.search_image(vectors[4, 0], 5)
-    limited = index.search_image(vectors[4, 0], 5, content_ids={"scene-0103"})
+    limited = index.search_image(vectors[4, 0], 5, fingerprints={"scene-0103"})
 
-    assert (best[0].content_id, best[0].log_time_ns) == ("scene-0061", 240 * SECOND)
+    assert (best[0].fingerprint, best[0].log_time_ns) == ("scene-0061", 240 * SECOND)
     assert len(best) == 2
-    assert {hit.content_id for hit in limited} == {"scene-0103"}
-    assert index.search_image(vectors[4, 0], 5, content_ids=set()) == []
+    assert {hit.fingerprint for hit in limited} == {"scene-0103"}
+    assert index.search_image(vectors[4, 0], 5, fingerprints=set()) == []
 
 
 def test_image_index_search_is_not_crowded_out_by_one_scene(
@@ -216,7 +216,7 @@ def test_image_index_search_is_not_crowded_out_by_one_scene(
 
     hits = ImageIndex(store).search_image(query[0, 0], 20)
 
-    assert [hit.content_id for hit in hits] == ["scene-0061", "scene-0103"]
+    assert [hit.fingerprint for hit in hits] == ["scene-0061", "scene-0103"]
 
 
 def test_vector_store_can_be_created_by_many_threads_at_once(tmp_path: Path) -> None:
@@ -224,7 +224,7 @@ def test_vector_store_can_be_created_by_many_threads_at_once(tmp_path: Path) -> 
         path = tmp_path / str(attempt) / "vectors.sqlite"
         with ThreadPoolExecutor(8) as pool:
             stores = list(pool.map(lambda _, path=path: VectorStore(path), range(8)))
-        assert stores[0].content_ids() == set()
+        assert stores[0].fingerprints() == set()
 
 
 def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorStore) -> None:
@@ -244,4 +244,4 @@ def test_image_index_refresh_takes_over_new_replaced_and_deleted(store: VectorSt
     store.delete("scene-0061")
     index.refresh()
     assert index.search_image(new[0, 0], 5) == []
-    assert store.content_ids() == set()
+    assert store.fingerprints() == set()

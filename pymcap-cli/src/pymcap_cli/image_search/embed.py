@@ -56,7 +56,7 @@ def embed_frames(frames: Iterable[CameraFrame], model: ImageEmbedder) -> Recordi
     """Vectors of all ``frames`` except those that look like the last kept one of their topic."""
     center = load_centers().image
     kept: list[FrameVectors] = []
-    bits = [np.empty((0, CROPS, BIT_WORDS), np.uint64)]
+    bits: list[NDArray[np.uint64]] = [np.empty((0, CROPS, BIT_WORDS), np.uint64)]
     batch: list[CameraFrame] = []
     last_hashes: dict[str, int] = {}
 
