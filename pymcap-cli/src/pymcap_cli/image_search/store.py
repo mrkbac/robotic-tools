@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS recording (
     id INTEGER PRIMARY KEY,
     model TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
+    version INTEGER NOT NULL,
     bits BLOB NOT NULL,
     log_times_ns BLOB NOT NULL,
     UNIQUE (fingerprint, model)
@@ -111,16 +112,18 @@ class VectorStore:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def fingerprints(self) -> set[str]:
-        """The recordings that have vectors of this model, also those without a frame."""
+    def versions(self) -> dict[str, int]:
+        """What ``put`` got for each recording with this model, also for those without a frame."""
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT fingerprint FROM recording WHERE model = ?", (self.space.name,)
+                "SELECT fingerprint, version FROM recording WHERE model = ?", (self.space.name,)
             )
-            return {fingerprint for (fingerprint,) in rows}
+            return dict(rows)
 
-    def put(self, fingerprint: str, recording: RecordingVectors) -> None:
+    def put(self, fingerprint: str, recording: RecordingVectors, version: int) -> None:
         """Store all of a recording at once, replacing what was there.
+
+        ``version`` tells how the frames were chosen, so that a newer way can replace them.
 
         Vectors of other models stay, because another version of pymcap-cli may use them.
         """
@@ -129,12 +132,13 @@ class VectorStore:
             log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
             recording_id = secrets.randbits(63)
             db.execute(
-                "INSERT INTO recording (id, model, fingerprint, bits, log_times_ns)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO recording (id, model, fingerprint, version, bits, log_times_ns)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     recording_id,
                     self.space.name,
                     fingerprint,
+                    version,
                     recording.bits.astype("<u8").tobytes(),
                     log_times_ns.tobytes(),
                 ),
