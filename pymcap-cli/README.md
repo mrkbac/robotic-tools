@@ -1198,7 +1198,8 @@ been written to for 30 seconds, and makes the previews, newest
 recording first. It gives way to every other program and uses half of the cores;
 `--index-cores 1` slows it down further. Results are kept in the database of
 [`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and
-the preview images are in `previews/` next to it.
+the preview images are in `previews/` next to it, up to about 3 MB per recording with two cameras.
+`--db /data/catalog/index.sqlite` puts both somewhere else, such as on a larger disk.
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted

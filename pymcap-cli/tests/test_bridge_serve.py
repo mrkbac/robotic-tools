@@ -426,3 +426,22 @@ def test_serve_limits_the_cores_of_the_index(
 
     assert serve_module.serve([str(tmp_path)], index_cores=option, no_browser=True) == 0
     assert cores == [expected]
+
+
+def test_serve_keeps_the_index_where_db_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    db_paths: list[Path] = []
+
+    class RecordedCatalogServer(_CatalogServer):
+        def __init__(self, *args, index_cores: int) -> None:
+            super().__init__(*args, index_cores=index_cores)
+            db_paths.append(args[3])
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(catalog_module, "CatalogServer", RecordedCatalogServer)
+
+    db_path = tmp_path / "store" / "index.sqlite"
+    assert serve_module.serve([str(tmp_path)], db=db_path, no_browser=True) == 0
+    assert db_paths == [db_path]

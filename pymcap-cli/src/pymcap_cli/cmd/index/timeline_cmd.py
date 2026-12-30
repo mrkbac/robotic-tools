@@ -16,12 +16,12 @@ from pymcap_cli.cmd.index._helpers import (
     _format_count,
     _parse_time_or_exit,
     _path_prefix_predicate,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     console,
 )
 from pymcap_cli.index import SANE_EPOCH_NS
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 from pymcap_cli.utils import bytes_to_human
 
 # Bucket spec → SQLite ``strftime`` format. Keep these in sync with the
@@ -91,8 +91,8 @@ def timeline_cmd(
     try:
         with open_db(db_path, read_only=True) as conn:
             rows = conn.execute(sql, params).fetchall()
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     if not rows:

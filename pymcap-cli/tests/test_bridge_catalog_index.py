@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import sys
 import time
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
@@ -59,9 +60,9 @@ def made(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         names.append(path.name)
         if "broken" in path.name:
             raise ValueError("no chunks")
-        catalog_index_module.previews_dir(store, fingerprint, version).mkdir(
-            parents=True, exist_ok=True
-        )
+        frames = catalog_index_module.previews_file(store, fingerprint, version)
+        frames.parent.mkdir(parents=True, exist_ok=True)
+        frames.touch()
         return {"thumbnail": f"{path.name}-{version}.jpg"}
 
     monkeypatch.setattr(catalog_index_module, "make_previews", make_previews)
@@ -465,29 +466,30 @@ def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(
     assert len(made) == 3
 
 
-def test_recording_indexer_stops_when_the_database_is_deleted(
+def test_recording_indexer_starts_over_after_the_database_was_deleted(
     tmp_path: Path, made: list[str]
 ) -> None:
     root = tmp_path / "recordings"
-    _write(root / "example.mcap")
+    _write(root / "broken.mcap")
+    library = RecordingLibrary(root)
     store = tmp_path / "store"
+    deletions = iter([store])
 
     class DeletingExecutor(ThreadPoolExecutor):
         def shutdown(self, *args, **kwargs) -> None:
             super().shutdown(*args, **kwargs)
-            shutil.rmtree(store)
+            for path in deletions:
+                shutil.rmtree(path)
 
     indexer = RecordingIndexer(
-        RecordingLibrary(root),
-        store / "index.sqlite",
-        _VERSION,
-        lambda: DeletingExecutor(1),
-        settle_s=0,
+        library, store / "index.sqlite", _VERSION, lambda: DeletingExecutor(1), settle_s=0
     )
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="was deleted"):
         indexer.run(rescan_s=0.01)
+    indexer.run(rescan_s=None)
 
-    assert made == ["example.mcap"]
+    assert made == ["broken.mcap"] * 2
+    assert "indexing" not in _catalog(library, tmp_path)
 
 
 def test_catalog_index_reads_a_new_database_after_the_old_one_was_deleted(
@@ -557,3 +559,21 @@ def test_recording_indexer_gives_up_on_a_file_that_changes_without_a_new_time(
 
     assert made == ["example.mcap"] * 2
     assert "indexing" not in _catalog(library, tmp_path)
+
+
+def test_catalog_index_of_a_newer_version_still_lists_recordings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    db_path = tmp_path / "store" / "index.sqlite"
+    CatalogIndex(library, db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA user_version = 9999")
+
+    catalog = create_catalog(library, CatalogIndex(library, db_path))
+
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert "indexing" not in catalog
+    assert "update pymcap-cli" in capsys.readouterr().out

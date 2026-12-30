@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote, urlsplit
 
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, catalog_recordings
+from pymcap_cli.cmd.bridge._catalog_previews import read_preview
 from pymcap_cli.cmd.bridge._shared import create_digitalis_url
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/(previews/[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
+_PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32})/(\d{1,4})/(\d/\d{1,4}\.jpg)")
 
 
 def has_catalog_recordings(library: RecordingLibrary) -> bool:
@@ -149,7 +150,11 @@ class _CatalogHandler(BaseHTTPRequestHandler):
             elif path == "/catalog.json":
                 self._send_json(create_catalog(self.library, self.index), send_body=send_body)
             elif preview := _PREVIEW_RE.fullmatch(path):
-                self._send_preview(self.index.store / preview.group(1), send_body=send_body)
+                fingerprint, version, name = preview.groups()
+                self._send_preview(
+                    read_preview(self.index.store, fingerprint, int(version), name),
+                    send_body=send_body,
+                )
             elif path.startswith(_FILES_PREFIX):
                 self._send_file(unquote(path.removeprefix(_FILES_PREFIX)), send_body=send_body)
             else:
@@ -189,10 +194,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         if send_body:
             self.wfile.write(payload)
 
-    def _send_preview(self, path: Path, *, send_body: bool) -> None:
-        try:
-            payload = path.read_bytes()
-        except FileNotFoundError:
+    def _send_preview(self, payload: bytes | None, *, send_body: bool) -> None:
+        if payload is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         self.send_response(HTTPStatus.OK)

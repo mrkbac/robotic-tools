@@ -10,11 +10,12 @@ from rich.table import Table
 from pymcap_cli.cmd._cli_options import IndexDbOption
 from pymcap_cli.cmd.index._helpers import (
     _describe_error_kind,
+    _print_db_version_error,
     _pymcap_cli_version,
     _resolve_db,
     console,
 )
-from pymcap_cli.index.db import open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 from pymcap_cli.index.scanner import ScanStats, scan
 
 
@@ -83,64 +84,68 @@ def scan_cmd(
     console.print(f"[dim]DB:[/dim] {db_path}")
     console.print(f"[dim]Root:[/dim] {folder}")
 
-    with Progress(
-        TextColumn("[bold blue]Scanning"),
-        BarColumn(bar_width=None),
-        MofNCompleteColumn(),
-        TextColumn("•"),
-        TextColumn(
-            "[dim]walked={task.fields[walked]} dirs[/] "
-            "[green]indexed={task.fields[indexed]}[/] "
-            "[cyan]reused={task.fields[reused]}[/] "
-            "[dim]skip={task.fields[skip]}[/] "
-            "[red]err={task.fields[errored]}[/]"
-        ),
-        TimeElapsedColumn(),
-        console=console,
-        transient=True,
-    ) as progress_bar:
-        task_id = progress_bar.add_task(
-            "scan", total=None, walked=0, indexed=0, reused=0, skip=0, errored=0
-        )
-        seen = 0
+    try:
+        with Progress(
+            TextColumn("[bold blue]Scanning"),
+            BarColumn(bar_width=None),
+            MofNCompleteColumn(),
+            TextColumn("•"),
+            TextColumn(
+                "[dim]walked={task.fields[walked]} dirs[/] "
+                "[green]indexed={task.fields[indexed]}[/] "
+                "[cyan]reused={task.fields[reused]}[/] "
+                "[dim]skip={task.fields[skip]}[/] "
+                "[red]err={task.fields[errored]}[/]"
+            ),
+            TimeElapsedColumn(),
+            console=console,
+            transient=True,
+        ) as progress_bar:
+            task_id = progress_bar.add_task(
+                "scan", total=None, walked=0, indexed=0, reused=0, skip=0, errored=0
+            )
+            seen = 0
 
-        def _progress(stats: ScanStats) -> None:
-            nonlocal seen
-            total = stats.discovered + stats.deleted
-            if progress_bar.tasks[task_id].total != total:
-                progress_bar.update(task_id, total=total)
-            done = (
-                stats.deleted
-                + stats.stat_skipped
-                + stats.error_skipped
-                + stats.indexed
-                + stats.fingerprint_reused
-                + stats.errored
-            )
-            progress_bar.update(
-                task_id,
-                advance=done - seen,
-                walked=stats.dirs_walked,
-                indexed=stats.indexed,
-                reused=stats.fingerprint_reused,
-                skip=stats.stat_skipped + stats.error_skipped,
-                errored=stats.errored,
-            )
-            seen = done
+            def _progress(stats: ScanStats) -> None:
+                nonlocal seen
+                total = stats.discovered + stats.deleted
+                if progress_bar.tasks[task_id].total != total:
+                    progress_bar.update(task_id, total=total)
+                done = (
+                    stats.deleted
+                    + stats.stat_skipped
+                    + stats.error_skipped
+                    + stats.indexed
+                    + stats.fingerprint_reused
+                    + stats.errored
+                )
+                progress_bar.update(
+                    task_id,
+                    advance=done - seen,
+                    walked=stats.dirs_walked,
+                    indexed=stats.indexed,
+                    reused=stats.fingerprint_reused,
+                    skip=stats.stat_skipped + stats.error_skipped,
+                    errored=stats.errored,
+                )
+                seen = done
 
-        with open_db(db_path) as conn:
-            stats = scan(
-                folder,
-                conn,
-                pymcap_cli_version=_pymcap_cli_version(),
-                jobs=jobs,
-                recurse=not root_only,
-                retry_errors=retry_errors,
-                rebuild_missing=rebuild_missing,
-                read_message_indexes=read_message_indexes,
-                force_rebuild=force_rebuild,
-                progress=_progress,
-            )
+            with open_db(db_path) as conn:
+                stats = scan(
+                    folder,
+                    conn,
+                    pymcap_cli_version=_pymcap_cli_version(),
+                    jobs=jobs,
+                    recurse=not root_only,
+                    retry_errors=retry_errors,
+                    rebuild_missing=rebuild_missing,
+                    read_message_indexes=read_message_indexes,
+                    force_rebuild=force_rebuild,
+                    progress=_progress,
+                )
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
+        return 1
 
     table = Table(title="Scan summary", show_header=False)
     table.add_column(style="bold")

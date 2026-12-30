@@ -27,6 +27,7 @@ from concurrent.futures import (
 )
 from contextlib import suppress
 from dataclasses import dataclass
+from multiprocessing import resource_tracker
 from typing import TYPE_CHECKING
 
 import platformdirs
@@ -36,7 +37,7 @@ from pymcap_cli.cmd.bridge._catalog_previews import (
     is_readable_version,
     make_previews,
     ns_to_rfc3339,
-    previews_dir,
+    previews_file,
     previews_version,
     remove_stale_previews,
 )
@@ -99,7 +100,7 @@ def _run_job(job: _Job, version: int, store: Path) -> tuple[dict[str, JsonValue]
     with job.path.open("rb") as stream:
         fingerprint = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
     if fingerprint != job.fingerprint:
-        raise _RecordingChangedError("the file changed without a new modification time")
+        raise _RecordingChangedError("the file changed while it was indexed")
     return fields, time.monotonic() - started
 
 
@@ -140,8 +141,11 @@ class RecordingIndexer:
             with open_db(self._db_path) as conn:
                 database = self._db_path.stat()
                 while True:
-                    if not os.path.samestat(database, self._db_path.stat()):
-                        raise FileNotFoundError(f"{self._db_path} was replaced")
+                    if not self._db_path.exists() or not os.path.samestat(
+                        database, self._db_path.stat()
+                    ):
+                        self._failed.clear()  # their errors were in the old database
+                        raise FileNotFoundError(f"{self._db_path} was deleted")
                     jobs, pause_s = self._scan(conn, rescan_s or 0)
                     next_scan = math.inf if rescan_s is None else time.monotonic() + pause_s
                     while (jobs or self._running) and time.monotonic() < next_scan:
@@ -208,8 +212,8 @@ class RecordingIndexer:
         derived = file.derived
         if derived is None or derived.version < self._version:
             return False
-        frames = previews_dir(self._store, file.fingerprint, derived.version)
-        return not derived.has_error and frames.is_dir()
+        frames = previews_file(self._store, file.fingerprint, derived.version)
+        return not derived.has_error and frames.is_file()
 
     def _work(self, conn: sqlite3.Connection, jobs: list[_Job], until: float) -> None:
         while jobs and len(self._running) < self._cores and not self._is_suspect_next(jobs):
@@ -252,8 +256,8 @@ class RecordingIndexer:
                 jobs.insert(0, job)
                 return
         if isinstance(error, Exception):
-            self._failed.add(job.fingerprint)
             record_derived(conn, job.fingerprint, PREVIEWS_KIND, self._version, error)
+            self._failed.add(job.fingerprint)
             console.print(
                 f"[yellow]Catalog index failed[/] {escape(job.label)}: {escape(str(error))}",
                 soft_wrap=True,
@@ -356,16 +360,21 @@ class CatalogIndex:
         """Start the process, and again when it dies, such as from too little memory."""
         if sys.platform != "win32":
             # The process inherits this: Ctrl-C in the terminal must not end it while it starts.
+            # Python before 3.13 undoes it when it starts the resource tracker, so that comes first.
+            resource_tracker.ensure_running()
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         while True:
             with self._process_lock:
                 if self._is_closing.is_set():
                     return
-                self._process = multiprocessing.get_context("spawn").Process(
+                process = multiprocessing.get_context("spawn").Process(
                     target=_run_indexer, args=(self._library, self.db_path, self._version, cores)
                 )
-                self._process.start()
-            self._process.join()
+                with suppress(OSError):  # such as too many processes
+                    process.start()
+                    self._process = process
+            if self._process is process:
+                process.join()
             if self._is_closing.is_set():
                 return
             console.print("[yellow]Catalog index stopped unexpectedly;[/] starting it again")

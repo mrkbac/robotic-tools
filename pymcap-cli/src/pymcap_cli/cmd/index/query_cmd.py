@@ -24,7 +24,7 @@ from pymcap_cli.cmd.index._helpers import (
     _format_ts_ns,
     _parse_time_or_exit,
     _path_prefix_where,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     _safe_duration_ns,
     _short_id_from_fingerprint,
@@ -33,7 +33,7 @@ from pymcap_cli.cmd.index._helpers import (
 )
 from pymcap_cli.display.display_utils import _format_parts_with_colors
 from pymcap_cli.index import SANE_EPOCH_NS
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 
 # --at pins a single instant; --since/--until define a range. Supplying both is contradictory.
 _AT_WINDOW_CONSTRAINT = constraint_group(conflicts("--at", "--since", "--until"))
@@ -194,8 +194,8 @@ def query_cmd(
     try:
         with open_db(db_path, read_only=True) as conn:
             sql_rows = conn.execute(sql, params).fetchall()
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     rows: list[dict[str, object]] = [
