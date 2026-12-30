@@ -123,11 +123,12 @@ def _sample(
         for channel in summary.channels.values()
         if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.FIX
     }
-    sampler = SensorSampler(recording, {*gps, *cameras}, start_ns=bounds[0], end_ns=bounds[1])
+    sampler = SensorSampler(recording, {*gps, *cameras})
 
     points: dict[str, list[list[float]]] = {topic: [] for topic in sorted(gps)}
     rendered: dict[str, list[JsonValue]] = {topic: [] for topic in cameras}
-    for sample in sampler.sample(sample_count(sampler.duration_ns), stop):
+    count = sample_count(min(sampler.duration_ns, bounds[1] - bounds[0]))
+    for sample in sampler.sample(count, stop):
         if stop.is_set():
             raise IndexingStoppedError
         if isinstance(sample.message, GeoFix):
@@ -136,6 +137,8 @@ def _sample(
             if not track or track[-1] != point:
                 track.append(point)
             continue
+        if not bounds[0] <= sample.log_time_ns <= bounds[1]:
+            continue  # a wrong time, which has no place on the timeline
         try:
             image = decode_camera_image(sample.message)
             jpeg = image_to_jpeg_thumbnail(image, PREVIEW_WIDTH)

@@ -7,8 +7,10 @@ samples, not the recording's size, bounds the cost.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from pymcap_cli.core.sensor_decoder import (
@@ -30,6 +32,7 @@ MIN_SAMPLES = 8
 MAX_SAMPLES = 120
 # How far past its time a sample may be; encoders usually place a keyframe every 1 to 3 s.
 _SEARCH_NS = 4_000_000_000
+_MAX_GAP_FACTOR = 4
 _STATUS_NO_FIX = -1
 
 
@@ -38,18 +41,53 @@ def sample_count(duration_ns: int) -> int:
     return min(MAX_SAMPLES, max(MIN_SAMPLES, math.floor(duration_ns / SAMPLE_INTERVAL_NS + 0.5)))
 
 
+def spread_times(chunks: Sequence[ChunkIndex], count: int) -> list[int]:
+    """``count`` ascending times over the chunks, even except for unusually long gaps.
+
+    A message with a wrong time leaves a gap of hours or decades to the others, and so does a
+    long pause. Such a gap gets few times, so that they don't miss the rest of the recording.
+    """
+    edges = sorted({chunk.message_start_time for chunk in chunks})
+    edges.append(max(chunk.message_end_time for chunk in chunks))
+    lengths = [end - start for start, end in pairwise(edges)]
+    usual = sorted(lengths)[(len(lengths) - 1) * 9 // 10]
+    weights = [min(length, _MAX_GAP_FACTOR * usual) for length in lengths]
+    total = sum(weights)
+    if total == 0:
+        return [edges[0]]
+
+    times_ns: list[int] = []
+    segment, passed = 0, 0  # passed: weight of the segments before this one
+    for index in range(count):
+        position = index * total // count
+        while position >= passed + weights[segment]:
+            passed += weights[segment]
+            segment += 1
+        within = (position - passed) * lengths[segment] // weights[segment]
+        times_ns.append(edges[segment] + within)
+    return times_ns
+
+
 def assign_times(
     chunks: Sequence[ChunkIndex], times_ns: Sequence[int]
 ) -> list[tuple[ChunkIndex, list[int]]]:
-    """Give each of the ascending ``times_ns`` to the chunk that has it, or else to the next."""
-    remaining = iter(sorted(chunks, key=lambda chunk: chunk.message_start_time))
-    chunk = next(remaining, None)
+    """Group the ascending ``times_ns`` by the chunk to look in first.
+
+    That is the chunk that has the time, the last one to start if several do, or else the next.
+    """
+    ordered = sorted(chunks, key=lambda chunk: chunk.message_start_time)
+    starts = [chunk.message_start_time for chunk in ordered]
     assigned: list[tuple[ChunkIndex, list[int]]] = []
     for time_ns in times_ns:
-        while chunk is not None and chunk.message_end_time < time_ns:
-            chunk = next(remaining, None)
+        following = bisect_right(starts, time_ns)
+        chunk = next(
+            (chunk for chunk in reversed(ordered[:following]) if chunk.message_end_time >= time_ns),
+            None,
+        )
         if chunk is None:
-            break
+            if following == len(ordered):
+                break
+            chunk = ordered[following]
         if not assigned or assigned[-1][0] is not chunk:
             assigned.append((chunk, []))
         assigned[-1][1].append(time_ns)
@@ -83,15 +121,9 @@ class SensorSample:
 
 
 class SensorSampler:
-    """Samples ``topics`` of an open recording; topics that can't be decoded are left out.
+    """Samples ``topics`` of an open recording; topics that can't be decoded are left out."""
 
-    Only messages from ``start_ns`` to ``end_ns``, both inclusive, are used, so that a message
-    with a wrong time can't stretch the range the samples are spread over.
-    """
-
-    def __init__(
-        self, recording: McapFile, topics: Collection[str], *, start_ns: int, end_ns: int
-    ) -> None:
+    def __init__(self, recording: McapFile, topics: Collection[str]) -> None:
         summary = recording.summary
         assert summary is not None
         self._recording = recording
@@ -112,18 +144,16 @@ class SensorSampler:
         self._chunks = [
             chunk
             for chunk in summary.chunk_indexes
-            if chunk.message_end_time >= start_ns
-            and chunk.message_start_time <= end_ns
-            and any(channel_id in chunk.message_index_offsets for channel_id in self._decoders)
+            if any(channel_id in chunk.message_index_offsets for channel_id in self._decoders)
         ]
-        first_ns = min((chunk.message_start_time for chunk in self._chunks), default=start_ns)
-        last_ns = max((chunk.message_end_time for chunk in self._chunks), default=start_ns)
-        self._start_ns = max(start_ns, first_ns)
-        self._end_ns = min(end_ns, last_ns)
 
     @property
     def duration_ns(self) -> int:
-        return self._end_ns - self._start_ns
+        if not self._chunks:
+            return 0
+        return max(chunk.message_end_time for chunk in self._chunks) - min(
+            chunk.message_start_time for chunk in self._chunks
+        )
 
     def sample(self, count: int, stop: threading.Event | None = None) -> Iterator[SensorSample]:
         """Up to ``count`` samples per topic, spread evenly over time and in time order per topic.
@@ -131,7 +161,7 @@ class SensorSampler:
         Each is the first usable message from its time on; for video that is a keyframe.
         Ends early once ``stop`` is set.
         """
-        times_ns = [self._start_ns + index * self.duration_ns // count for index in range(count)]
+        times_ns = spread_times(self._chunks, count) if self._chunks else []
         # Topics share a read, and so its decompressed chunk, where they can.
         reads: dict[tuple[int, int], dict[str, deque[int]]] = {}
         for topic in set(self._topics.values()):
@@ -144,31 +174,17 @@ class SensorSampler:
                 ],
                 times_ns,
             )
-            for chunk, wanted in assigned:
+            for index, (chunk, wanted) in enumerate(assigned):
                 # The next message, or keyframe, may be in a later chunk.
                 end_ns = max(chunk.message_end_time, wanted[-1] + _SEARCH_NS)
-                read = (max(chunk.message_start_time, self._start_ns), min(end_ns, self._end_ns))
-                reads.setdefault(read, {})[topic] = deque(wanted)
+                if index + 1 < len(assigned):
+                    end_ns = min(end_ns, assigned[index + 1][1][0] - 1)
+                reads.setdefault((wanted[0], end_ns), {})[topic] = deque(wanted)
 
-        sampled_ns = dict.fromkeys(self._topics.values(), -1)
-        searched_ns = dict.fromkeys(self._topics.values(), -1)  # nothing usable is left up to here
         for (start_ns, end_ns), wanted_by_topic in sorted(reads.items(), key=lambda read: read[0]):
-            for topic, wanted in list(wanted_by_topic.items()):
-                # Chunks may overlap, and a late sample may already cover this read's times.
-                while wanted and wanted[0] <= sampled_ns[topic]:
-                    wanted.popleft()
-                if not wanted:
-                    del wanted_by_topic[topic]
-            if not wanted_by_topic:
-                continue
-            unread_ns = min(searched_ns[topic] for topic in wanted_by_topic) + 1
-            for sample in self._read(max(start_ns, unread_ns), end_ns, wanted_by_topic, stop):
-                sampled_ns[sample.topic] = searched_ns[sample.topic] = sample.log_time_ns
-                yield sample
             if stop is not None and stop.is_set():
                 return
-            for topic in wanted_by_topic:  # those that found too little
-                searched_ns[topic] = max(searched_ns[topic], end_ns)
+            yield from self._read(start_ns, end_ns, wanted_by_topic, stop)
 
     def _read(
         self,
@@ -193,9 +209,10 @@ class SensorSampler:
                 continue
             try:
                 decoded = self._decoders[channel.id](message.data)
-            except ValueError:
+                is_usable = _is_usable(decoded)
+            except Exception:  # noqa: BLE001, S112 - a damaged message must not cost the others
                 continue
-            if not _is_usable(decoded):
+            if not is_usable:
                 continue
             while wanted and wanted[0] <= message.log_time:
                 wanted.popleft()

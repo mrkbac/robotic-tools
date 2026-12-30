@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,6 +15,7 @@ from pymcap_cli.cmd.bridge._sensor_sampling import (
     assign_times,
     is_usable_fix,
     sample_count,
+    spread_times,
 )
 from pymcap_cli.core.sensor_decoder import GeoFix, VideoPacket
 from small_mcap import ChunkIndex, CompressionType, McapFile, McapWriter
@@ -41,10 +43,14 @@ def _chunk(start: int, end: int) -> ChunkIndex:
     )
 
 
-def _write(path: Path, messages: Sequence[tuple[int, str, Mapping[str, str | float]]]) -> None:
-    """Fixes on ``/gps/fix`` and video on ``/CAM_FRONT``; small chunks hold one or two messages."""
+def _write(
+    path: Path,
+    messages: Sequence[tuple[int, str, Mapping[str, str | float]]],
+    chunk_size: int = 64,
+) -> None:
+    """Fixes on ``/gps/fix`` and video on ``/CAM_FRONT``; one message per chunk by default."""
     with path.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer = McapWriter(stream, chunk_size=chunk_size, compression=CompressionType.NONE)
         writer.start()
         writer.add_schema(1, "foxglove.LocationFix", "jsonschema", b"{}")
         writer.add_schema(2, "foxglove.CompressedVideo", "jsonschema", b"{}")
@@ -55,12 +61,6 @@ def _write(path: Path, messages: Sequence[tuple[int, str, Mapping[str, str | flo
             data = json.dumps(message).encode()
             writer.add_message(channel_id, log_time, data, publish_time=log_time)
         writer.finish()
-
-
-def _sampler(
-    recording: McapFile, topics: set[str], *, start_ns: int = 0, end_ns: int = 3600 * _SECOND_NS
-) -> SensorSampler:
-    return SensorSampler(recording, topics, start_ns=start_ns, end_ns=end_ns)
 
 
 @pytest.mark.parametrize(
@@ -115,7 +115,7 @@ def test_sensor_sampler_sample_spreads_samples_and_skips_unusable_fixes(tmp_path
     )
 
     with McapFile.open(path) as recording:
-        sampler = _sampler(recording, {"/gps/fix"})
+        sampler = SensorSampler(recording, {"/gps/fix"})
         samples = list(sampler.sample(4))
 
     assert sampler.duration_ns == 20 * _SECOND_NS
@@ -142,7 +142,7 @@ def test_sensor_sampler_sample_takes_the_next_video_keyframe(tmp_path: Path) -> 
     )
 
     with McapFile.open(path) as recording:
-        samples = list(_sampler(recording, {"/CAM_FRONT"}).sample(6))
+        samples = list(SensorSampler(recording, {"/CAM_FRONT"}).sample(6))
 
     # Wanted at 0, 2, 4, 6, 8 and 10 s; 4 and 6 s share a keyframe, none follows 8 s.
     assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [0, 3, 7]
@@ -162,7 +162,7 @@ def test_sensor_sampler_sample_is_in_time_order_per_topic(tmp_path: Path) -> Non
     _write(path, fixes + video)  # the topics' chunks overlap in time
 
     with McapFile.open(path) as recording:
-        samples = list(_sampler(recording, {"/gps/fix", "/CAM_FRONT"}).sample(10))
+        samples = list(SensorSampler(recording, {"/gps/fix", "/CAM_FRONT"}).sample(10))
 
     for topic in ("/gps/fix", "/CAM_FRONT"):
         times = [sample.log_time_ns // _SECOND_NS for sample in samples if sample.topic == topic]
@@ -174,30 +174,90 @@ def test_sensor_sampler_without_matching_topics_is_empty(tmp_path: Path) -> None
     _write(path, [(0, "/gps/fix", {"latitude": 1.0, "longitude": 1.0})])
 
     with McapFile.open(path) as recording:
-        sampler = _sampler(recording, {"/CAM_BACK"})
+        sampler = SensorSampler(recording, {"/CAM_BACK"})
         assert sampler.duration_ns == 0
         assert list(sampler.sample(8)) == []
 
 
-def test_sensor_sampler_ignores_messages_outside_the_time_range(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outlier", [0, 996_400, 1_003_600, 9_000_000])
+@pytest.mark.parametrize("chunk_size", [64, 512])
+def test_sensor_sampler_sample_keeps_its_spread_despite_a_wrong_time(
+    tmp_path: Path, outlier: int, chunk_size: int
+) -> None:
     path = tmp_path / "example.mcap"
-    seconds = [0, *range(1000, 1021), 9_000]  # the first and last have a wrong time
-    _write(
-        path,
-        [
-            (second * _SECOND_NS, "/gps/fix", {"latitude": 1.0, "longitude": 1.0})
-            for second in seconds
-        ],
-    )
+    seconds = [*range(1_000_000, 1_000_300), outlier, *range(1_000_300, 1_000_600)]
+    fix = {"latitude": 1.0, "longitude": 1.0}
+    _write(path, [(second * _SECOND_NS, "/gps/fix", fix) for second in seconds], chunk_size)
 
     with McapFile.open(path) as recording:
-        sampler = _sampler(
-            recording, {"/gps/fix"}, start_ns=1000 * _SECOND_NS, end_ns=1020 * _SECOND_NS
-        )
-        samples = list(sampler.sample(4))
+        samples = list(SensorSampler(recording, {"/gps/fix"}).sample(120))
 
-    assert sampler.duration_ns == 20 * _SECOND_NS
-    assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [1000, 1005, 1010, 1015]
+    times = [sample.log_time_ns // _SECOND_NS for sample in samples]
+    times = [time for time in times if time != outlier]
+    assert len(times) >= 100
+    assert max(after - before for before, after in pairwise(times)) <= 12
+    assert times[0] <= 1_000_012
+    assert times[-1] >= 1_000_580
+
+
+def test_spread_times_is_even_over_chunks_of_any_length() -> None:
+    chunks = [_chunk(0, 9), _chunk(10, 40)]
+
+    assert spread_times(chunks, 4) == [0, 10, 20, 30]
+
+
+def test_spread_times_gives_a_long_gap_few_times() -> None:
+    chunks = [_chunk(start, start + 10) for start in (0, 10, 20, 30, 1_000_000, 1_000_010)]
+
+    times = spread_times(chunks, 9)
+
+    # The gap weighs as much as 4 of the 5 usual chunks.
+    assert times[:3] == [0, 10, 20]
+    assert len([time for time in times if 40 < time < 1_000_000]) == 3
+    assert times[-2:] == [1_000_000, 1_000_010]
+
+
+def test_spread_times_of_a_single_instant() -> None:
+    assert spread_times([_chunk(5, 5)], 8) == [5]
+
+
+def test_assign_times_prefers_the_last_chunk_to_start() -> None:
+    long, first, second = _chunk(0, 1000), _chunk(10, 19), _chunk(30, 39)
+
+    assert assign_times([long, first, second], [12, 25, 32]) == [
+        (first, [12]),
+        (long, [25]),
+        (second, [32]),
+    ]
+
+
+def test_sensor_sampler_sample_uses_every_chunk_of_the_same_range(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    fix = {"latitude": 1.0, "longitude": 1.0}
+    seconds = [second for start in range(1, 4) for second in (0, start, start + 3, start + 6, 20)]
+    _write(path, [(second * _SECOND_NS, "/gps/fix", fix) for second in seconds], 320)
+
+    with McapFile.open(path) as recording:
+        samples = list(SensorSampler(recording, {"/gps/fix"}).sample(10))
+
+    assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [0, 2, 4, 6, 8, 20]
+
+
+def test_sensor_sampler_sample_skips_messages_that_break_the_decoder(tmp_path: Path) -> None:
+    path = tmp_path / "example.mcap"
+    with path.open("wb") as stream:
+        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
+        writer.start()
+        writer.add_schema(1, "foxglove.LocationFix", "jsonschema", b"{}")
+        writer.add_channel(1, "/gps/fix", "json", 1)
+        writer.add_message(1, 0, b"[" * 200_000, publish_time=0)
+        writer.add_message(1, 1, b'{"latitude": 1, "longitude": 1}', publish_time=1)
+        writer.finish()
+
+    with McapFile.open(path) as recording:
+        samples = list(SensorSampler(recording, {"/gps/fix"}).sample(8))
+
+    assert [sample.log_time_ns for sample in samples] == [1]
 
 
 def test_sensor_sampler_sample_stops_while_nothing_is_usable(tmp_path: Path) -> None:
@@ -212,7 +272,7 @@ def test_sensor_sampler_sample_stops_while_nothing_is_usable(tmp_path: Path) -> 
     stop.set()
 
     with McapFile.open(path) as recording:
-        sampler = _sampler(recording, {"/gps/fix"})
+        sampler = SensorSampler(recording, {"/gps/fix"})
         assert list(sampler.sample(8, stop)) == []
         assert len(list(sampler.sample(8))) == 8
 
@@ -236,6 +296,6 @@ def test_sensor_sampler_sample_reads_unusable_messages_once(
 
     monkeypatch.setattr(_sensor_sampling, "is_usable_fix", record_fix)
     with McapFile.open(path) as recording:
-        assert list(_sampler(recording, {"/gps/fix"}).sample(20)) == []
+        assert list(SensorSampler(recording, {"/gps/fix"}).sample(20)) == []
 
     assert len(checked) <= 40
