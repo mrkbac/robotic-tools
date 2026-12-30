@@ -1193,7 +1193,8 @@ Foxglove schemas: `NavSatFix` and `LocationFix`, compressed and raw images, and
 include video.
 
 A background process keeps this catalog up to date while the server runs: it looks for new,
-changed, moved, and deleted recordings about every 30 seconds and makes the previews, newest
+changed, moved, and deleted recordings about every 30 seconds, waits until a recording has not
+been written to for 30 seconds, and makes the previews, newest
 recording first. It gives way to every other program and uses half of the cores;
 `--index-cores 1` slows it down further. Results are kept in the database of
 [`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import multiprocessing
+import os
 import shutil
 import signal
 import sqlite3
@@ -51,10 +52,10 @@ from pymcap_cli.index.derived import (
     lookup_files,
     record_derived,
 )
+from pymcap_cli.index.fingerprint import fingerprint_stream
 from pymcap_cli.index.scanner import scan
 
 if TYPE_CHECKING:
-    import os
     from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
@@ -64,7 +65,8 @@ if TYPE_CHECKING:
 
 PREVIEWS_KIND = "previews"
 _RESCAN_S = 30
-_SETTLE_S = 5
+_SETTLE_S = 30
+_MAX_WORKERS = 61  # of a process pool on Windows
 _INDEX_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error)
 
 
@@ -86,9 +88,17 @@ class _Job:
     fingerprint: str
 
 
+class _RecordingChangedError(Exception):
+    """The file at the path is no longer the one that was scanned."""
+
+
 def _run_job(job: _Job, version: int, store: Path) -> tuple[dict[str, JsonValue], float]:
     started = time.monotonic()
     fields = make_previews(job.path, job.fingerprint, version, store)
+    with job.path.open("rb") as stream:
+        fingerprint = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
+    if fingerprint != job.fingerprint:
+        raise _RecordingChangedError
     return fields, time.monotonic() - started
 
 
@@ -126,7 +136,10 @@ class RecordingIndexer:
         remove_stale_previews(self._store)
         try:
             with open_db(self._db_path) as conn:
+                database = self._db_path.stat()
                 while True:
+                    if not os.path.samestat(database, self._db_path.stat()):
+                        raise FileNotFoundError(f"{self._db_path} was replaced")
                     jobs, pause_s = self._scan(conn, rescan_s or 0)
                     next_scan = math.inf if rescan_s is None else time.monotonic() + pause_s
                     while (jobs or self._running) and time.monotonic() < next_scan:
@@ -165,17 +178,17 @@ class RecordingIndexer:
                 is_rescan=True,
             )
             errored += stats.errored
-            has_changes |= stats.indexed + stats.fingerprint_reused + stats.errored > 0
-        self._is_first_scan = False
+            has_changes |= stats.indexed + stats.fingerprint_reused > 0
         if not has_changes:
             # A slow walk alone, such as over a network, gets longer pauses.
             pause_s = max(pause_s, 10 * (time.monotonic() - started))
-        if errored:
+        if errored and self._is_first_scan:
             console.print(
                 f"[yellow]Catalog: files without a readable summary: {errored}.[/] "
                 "`pymcap-cli index errors` lists them.",
                 soft_wrap=True,
             )
+        self._is_first_scan = False
         entries = {str(path): (entry, path) for entry, path in catalog_recordings(self._library)}
         files = lookup_files(conn, entries, PREVIEWS_KIND)
         skipped = self._failed | {job.fingerprint for job in self._running.values()}
@@ -224,8 +237,9 @@ class RecordingIndexer:
         jobs: list[_Job],
     ) -> None:
         error = future.exception()
-        if isinstance(error, FileNotFoundError) and not job.path.exists():
-            return
+        is_gone = isinstance(error, FileNotFoundError) and not job.path.exists()
+        if is_gone or isinstance(error, _RecordingChangedError):
+            return  # the next scan finds out what became of it
         if isinstance(error, BrokenExecutor):  # such as out of memory
             self._stop_executor()
             if job.fingerprint not in self._suspects:
@@ -265,7 +279,7 @@ def _run_indexer(library: RecordingLibrary, db_path: Path, version: int, cores: 
 
     def create_executor() -> Executor:
         return ProcessPoolExecutor(
-            max_workers=cores,
+            max_workers=min(cores, _MAX_WORKERS),
             mp_context=multiprocessing.get_context("spawn"),
             initializer=enter_background,
             initargs=(cores,),
@@ -298,9 +312,12 @@ class CatalogIndex:
         self.db_path = db_path
         self._library = library
         self._lock = threading.Lock()
-        self._summaries: dict[int, dict[str, JsonValue]] = {}
+        self._summaries: dict[str, dict[str, JsonValue]] = {}
         self._previews: dict[tuple[str, int], dict[str, JsonValue]] = {}
         self._process: multiprocessing.process.BaseProcess | None = None
+        self._process_lock = threading.Lock()
+        self._supervisor: threading.Thread | None = None
+        self._is_closing = threading.Event()
         self._version = previews_version()
         try:
             with open_db(db_path):  # creates or migrates it
@@ -320,22 +337,42 @@ class CatalogIndex:
     def store(self) -> Path:
         return self.db_path.parent
 
-    def start(self, cores: int) -> None:
+    def start(self, cores: int, *, restart_s: float = _RESCAN_S) -> None:
         """Index in a process of its own from now on, until ``close``."""
-        self._process = multiprocessing.get_context("spawn").Process(
-            target=_run_indexer, args=(self._library, self.db_path, self._version, cores)
+        self._supervisor = threading.Thread(
+            target=self._supervise, args=(cores, restart_s), daemon=True
         )
-        self._process.start()
+        self._supervisor.start()
+
+    def _supervise(self, cores: int, restart_s: float) -> None:
+        """Start the process, and again when it dies, such as from too little memory."""
+        while True:
+            with self._process_lock:
+                if self._is_closing.is_set():
+                    return
+                self._process = multiprocessing.get_context("spawn").Process(
+                    target=_run_indexer, args=(self._library, self.db_path, self._version, cores)
+                )
+                self._process.start()
+            self._process.join()
+            if self._is_closing.is_set():
+                return
+            console.print("[yellow]Catalog index stopped unexpectedly;[/] starting it again")
+            if self._is_closing.wait(restart_s):
+                return
 
     def close(self) -> None:
         """Stop indexing; a recording that isn't done is made again next time."""
-        if self._process is None:
+        with self._process_lock:
+            self._is_closing.set()
+            if self._process is not None:
+                self._process.terminate()
+        if self._supervisor is None:
             return
-        self._process.terminate()
-        self._process.join(5)
-        if self._process.is_alive():
+        self._supervisor.join(5)
+        if self._supervisor.is_alive() and self._process is not None:
             self._process.kill()
-            self._process.join()
+            self._supervisor.join()
 
     def read(
         self, stats: Mapping[str, os.stat_result]
@@ -362,7 +399,7 @@ class CatalogIndex:
                 if file.content is None:
                     done += 1  # it has no readable summary
                     continue
-                fields[path] = dict(self._summaries[file.content.id])
+                fields[path] = dict(self._summaries[file.content.summary_fingerprint])
                 if file.derived is not None:
                     done += file.derived.version >= self._version
                     key = (file.fingerprint, file.derived.updated_at_ns)
@@ -371,8 +408,12 @@ class CatalogIndex:
 
     def _load(self, conn: sqlite3.Connection, files: dict[str, IndexedFile]) -> None:
         """Read what isn't in memory yet."""
-        contents = {file.content.id for file in files.values() if file.content is not None}
-        for content_id, summary in load_summaries(conn, contents - self._summaries.keys()).items():
+        fingerprints = {
+            file.content.id: file.content.summary_fingerprint
+            for file in files.values()
+            if file.content is not None and file.content.summary_fingerprint not in self._summaries
+        }
+        for content_id, summary in load_summaries(conn, fingerprints).items():
             fields: dict[str, JsonValue] = {
                 "topics": summary.topics,
                 "messages": summary.message_count,
@@ -380,7 +421,7 @@ class CatalogIndex:
             if summary.message_count:
                 fields["start"] = ns_to_rfc3339(summary.start_time_ns)
                 fields["end"] = ns_to_rfc3339(summary.end_time_ns)
-            self._summaries[content_id] = fields
+            self._summaries[fingerprints[content_id]] = fields
         missing = {
             file.fingerprint: file.derived.updated_at_ns
             for file in files.values()

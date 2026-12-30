@@ -25,9 +25,10 @@ JsonValue: TypeAlias = (
 
 @dataclass(frozen=True, slots=True)
 class IndexedContent:
-    """``id`` is the summary's, which files with different messages can share."""
+    """A summary, which files with different messages can share."""
 
     id: int
+    summary_fingerprint: str
     start_time_ns: int
 
 
@@ -62,7 +63,8 @@ def lookup_files(
 ) -> dict[str, IndexedFile]:
     """The indexed files among the absolute ``paths``, with their state of ``kind``."""
     rows = conn.execute(
-        """SELECT f.abs_path, f.size_bytes, f.mtime_ns, f.file_fingerprint, f.content_id,
+        """SELECT f.abs_path, f.size_bytes, f.mtime_ns, f.file_fingerprint,
+                  f.content_id, f.summary_fingerprint,
                   COALESCE(c.sane_message_start_time_ns, c.message_start_time_ns),
                   d.version, d.error IS NOT NULL, d.updated_at_ns
              FROM current_file f
@@ -71,16 +73,13 @@ def lookup_files(
             WHERE f.abs_path IN (SELECT value FROM json_each(?))""",
         (kind, json.dumps(list(paths))),
     )
-    return {
-        path: IndexedFile(
-            size,
-            mtime,
-            fingerprint,
-            None if content_id is None else IndexedContent(content_id, start),
-            None if version is None else DerivedState(version, bool(has_error), updated),
-        )
-        for path, size, mtime, fingerprint, content_id, start, version, has_error, updated in rows
-    }
+    files: dict[str, IndexedFile] = {}
+    for path, size, mtime, fingerprint, content_id, summary, start, *derived in rows:
+        content = None if content_id is None else IndexedContent(content_id, summary, start)
+        version, has_error, updated_at = derived
+        state = None if version is None else DerivedState(version, bool(has_error), updated_at)
+        files[path] = IndexedFile(size, mtime, fingerprint, content, state)
+    return files
 
 
 def load_summaries(

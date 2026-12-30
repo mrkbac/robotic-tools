@@ -21,6 +21,7 @@ from small_mcap import McapWriter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from multiprocessing.process import BaseProcess
     from pathlib import Path
 
     from pymcap_cli.index.derived import JsonValue
@@ -381,8 +382,15 @@ def test_catalog_index_names_missing_tools(
     assert hint in output if hint else output == ""
 
 
+def _wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
 def test_catalog_index_process_indexes_until_it_is_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     root = tmp_path / "recordings"
@@ -392,12 +400,19 @@ def test_catalog_index_process_indexes_until_it_is_closed(
     library = RecordingLibrary(root)
     index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
 
-    index.start(1)
-    assert index._process is not None
+    def killed_process() -> BaseProcess:
+        _wait_until(lambda: index._process is not None and index._process.is_alive())
+        process = index._process
+        assert process is not None
+        process.kill()
+        return process
+
+    index.start(1, restart_s=0)
     try:
-        deadline = time.monotonic() + 30
-        while "indexing" in create_catalog(library, index) and time.monotonic() < deadline:
-            time.sleep(0.05)
+        killed = killed_process()
+        _wait_until(lambda: index._process is not killed)
+        _wait_until(lambda: "indexing" not in create_catalog(library, index))
+        assert index._process is not None
         if sys.platform == "linux":
             assert os.getpriority(os.PRIO_PROCESS, index._process.pid or 0) == 19
     finally:
@@ -406,3 +421,113 @@ def test_catalog_index_process_indexes_until_it_is_closed(
     [indexed] = create_catalog(library, index)["recordings"]
     assert indexed["messages"] == 1
     assert not index._process.is_alive()
+    assert "stopped unexpectedly" in capsys.readouterr().out
+
+
+def test_recording_indexer_lists_a_recording_with_an_impossible_time(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "impossible.mcap", start_ns=2**64 - 1)
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert sorted(made) == ["example.mcap", "impossible.mcap"]
+    recordings = _catalog(library, tmp_path)["recordings"]
+    assert [recording["messages"] for recording in recordings] == [1, 1]
+
+
+def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "current.mcap", topic="/first")
+    library = RecordingLibrary(root)
+
+    class RotatingExecutor(ThreadPoolExecutor):
+        """Moves the recording away and writes the next one just before the job starts."""
+
+        def submit(self, *args, **kwargs) -> Future:
+            recording.rename(root / "rotated.mcap")
+            _write(recording, topic="/second")
+            return super().submit(*args, **kwargs)
+
+    _index(library, tmp_path, create_executor=lambda: RotatingExecutor(1))
+    assert _thumbnails(_catalog(library, tmp_path)) == {"current.mcap": None, "rotated.mcap": None}
+
+    _index(library, tmp_path)
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "current.mcap": "current.mcap-12.jpg",
+        "rotated.mcap": "rotated.mcap-12.jpg",
+    }
+    assert len(made) == 3
+
+
+def test_recording_indexer_stops_when_the_database_is_deleted(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    store = tmp_path / "store"
+
+    class DeletingExecutor(ThreadPoolExecutor):
+        def shutdown(self, *args, **kwargs) -> None:
+            super().shutdown(*args, **kwargs)
+            shutil.rmtree(store)
+
+    indexer = RecordingIndexer(
+        RecordingLibrary(root),
+        store / "index.sqlite",
+        _VERSION,
+        lambda: DeletingExecutor(1),
+        settle_s=0,
+    )
+    with pytest.raises(FileNotFoundError):
+        indexer.run(rescan_s=0.01)
+
+    assert made == ["example.mcap"]
+
+
+def test_catalog_index_reads_a_new_database_after_the_old_one_was_deleted(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "a.mcap", topic="/CAM_FRONT")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    create_catalog(library, index)
+
+    shutil.rmtree(tmp_path / "store")
+    recording.unlink()
+    _write(root / "b.mcap", topic="/CAM_BACK")
+    _index(library, tmp_path)
+
+    [indexed] = create_catalog(library, index)["recordings"]
+    assert [topic["name"] for topic in indexed["topics"]] == ["/CAM_BACK"]
+    assert made == ["a.mcap", "b.mcap"]
+
+
+def test_recording_indexer_counts_an_unreadable_file_that_came_back(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    root.mkdir()
+    (root / "example.mcap").write_bytes(b"not an MCAP")
+    library = RecordingLibrary(root)
+    moves = iter(
+        (
+            lambda: (root / "example.mcap").rename(tmp_path / "away"),
+            lambda: (tmp_path / "away").rename(root / "example.mcap"),
+        )
+    )
+    with open_db(tmp_path / "store" / "index.sqlite") as conn:
+        scanner_module.scan(root, conn, pymcap_cli_version="test")
+        for move in moves:
+            move()
+            scanner_module.scan(root, conn, pymcap_cli_version="test")
+
+    assert "indexing" not in _catalog(library, tmp_path)
+    assert made == []
