@@ -188,6 +188,16 @@ def test_image_model_uses_gpu_unless_forbidden(
 
 
 @pytest.mark.usefixtures("fake_runtime")
+def test_image_model_uses_core_ml_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(model.ort, "get_available_providers", lambda: ["CoreMLExecutionProvider"])
+
+    assert ImageModel(model_dir=tmp_path).device_name == "CPU"
+    assert ImageModel(device="gpu", model_dir=tmp_path).device_name == "Core ML"
+
+
+@pytest.mark.usefixtures("fake_runtime")
 def test_image_model_uses_the_gpu_of_a_plugin_after_one_that_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

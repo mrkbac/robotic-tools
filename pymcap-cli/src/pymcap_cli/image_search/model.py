@@ -37,7 +37,6 @@ _MAX_TOKENS = 64
 _DOWNLOAD_CHUNK = 1 << 20
 _DOWNLOAD_TIMEOUT = 60
 _STALE_DOWNLOAD_S = 86_400
-_GPU_PROVIDERS = {"CUDAExecutionProvider": "CUDA", "CoreMLExecutionProvider": "Core ML"}
 # Separate packages that add a GPU to onnxruntime, the fastest first. OpenVINO is for Intel's.
 _GPU_PLUGINS = {"onnxruntime_ep_openvino": "OpenVINO", "onnxruntime_ep_webgpu": "WebGPU"}
 _MIN_CHECK_SIMILARITY = 0.98
@@ -252,9 +251,9 @@ class ImageModel:
 
     def _use_gpu(self) -> bool:
         available = ort.get_available_providers()
-        for provider, name in _GPU_PROVIDERS.items():
-            if provider in available and self._try_gpu(name, provider=provider):
-                return True
+        cuda = "CUDAExecutionProvider"
+        if cuda in available and self._try_gpu("CUDA", provider=cuda):
+            return True
         for package, name in _GPU_PLUGINS.items():
             try:
                 gpu = _find_plugin_gpu(package)
@@ -264,7 +263,13 @@ class ImageModel:
                 continue
             if gpu is not None and self._try_gpu(name, plugin_gpu=gpu):
                 return True
-        return False
+        # On an M4 Max it is slower than the CPU and needs more of it, so only when asked for.
+        core_ml = "CoreMLExecutionProvider"
+        return (
+            self._is_gpu_required
+            and core_ml in available
+            and self._try_gpu("Core ML", provider=core_ml)
+        )
 
     def _try_gpu(
         self, name: str, *, provider: str | None = None, plugin_gpu: ort.OrtEpDevice | None = None
