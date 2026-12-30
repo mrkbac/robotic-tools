@@ -1,6 +1,6 @@
 """What was derived from each recording, such as previews.
 
-Rows belong to a recording's content, not to its path, so moved and copied files keep them.
+Rows belong to a file's bytes, not to its path, so moved and copied files keep them.
 There is no queue: work to do is a file whose row is missing or has an older version.
 Bulky results are files next to the database; a row holds only their description.
 """
@@ -25,8 +25,9 @@ JsonValue: TypeAlias = (
 
 @dataclass(frozen=True, slots=True)
 class IndexedContent:
+    """``id`` is the summary's, which files with different messages can share."""
+
     id: int
-    summary_fingerprint: str
     start_time_ns: int
 
 
@@ -43,6 +44,7 @@ class IndexedFile:
 
     size_bytes: int
     mtime_ns: int
+    fingerprint: str
     content: IndexedContent | None
     derived: DerivedState | None
 
@@ -60,12 +62,12 @@ def lookup_files(
 ) -> dict[str, IndexedFile]:
     """The indexed files among the absolute ``paths``, with their state of ``kind``."""
     rows = conn.execute(
-        """SELECT f.abs_path, f.size_bytes, f.mtime_ns, f.content_id, f.summary_fingerprint,
+        """SELECT f.abs_path, f.size_bytes, f.mtime_ns, f.file_fingerprint, f.content_id,
                   COALESCE(c.sane_message_start_time_ns, c.message_start_time_ns),
                   d.version, d.error IS NOT NULL, d.updated_at_ns
              FROM current_file f
              LEFT JOIN content c ON c.id = f.content_id
-             LEFT JOIN derived d ON d.content_id = f.content_id AND d.kind = ?
+             LEFT JOIN derived d ON d.file_fingerprint = f.file_fingerprint AND d.kind = ?
             WHERE f.abs_path IN (SELECT value FROM json_each(?))""",
         (kind, json.dumps(list(paths))),
     )
@@ -73,10 +75,11 @@ def lookup_files(
         path: IndexedFile(
             size,
             mtime,
-            None if content_id is None else IndexedContent(content_id, fingerprint, start),
+            fingerprint,
+            None if content_id is None else IndexedContent(content_id, start),
             None if version is None else DerivedState(version, bool(has_error), updated),
         )
-        for path, size, mtime, content_id, fingerprint, start, version, has_error, updated in rows
+        for path, size, mtime, fingerprint, content_id, start, version, has_error, updated in rows
     }
 
 
@@ -118,7 +121,7 @@ def load_summaries(
 
 def record_derived(
     conn: sqlite3.Connection,
-    content_id: int,
+    fingerprint: str,
     kind: str,
     version: int,
     result: Mapping[str, JsonValue] | Exception,
@@ -130,18 +133,19 @@ def record_derived(
         error, fields = None, json.dumps(result, separators=(",", ":"))
     conn.execute(
         "INSERT OR REPLACE INTO derived"
-        "(content_id, kind, version, error, fields_json, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
-        (content_id, kind, version, error, fields, time.time_ns()),
+        "(file_fingerprint, kind, version, error, fields_json, updated_at_ns) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (fingerprint, kind, version, error, fields, time.time_ns()),
     )
 
 
 def load_derived_fields(
-    conn: sqlite3.Connection, content_ids: Iterable[int], kind: str
-) -> dict[int, dict[str, JsonValue]]:
+    conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str
+) -> dict[str, dict[str, JsonValue]]:
     rows = conn.execute(
-        """SELECT content_id, fields_json FROM derived
+        """SELECT file_fingerprint, fields_json FROM derived
             WHERE fields_json IS NOT NULL AND kind = ?
-              AND content_id IN (SELECT value FROM json_each(?))""",
-        (kind, json.dumps(list(content_ids))),
+              AND file_fingerprint IN (SELECT value FROM json_each(?))""",
+        (kind, json.dumps(list(fingerprints))),
     )
-    return {content_id: json.loads(text) for content_id, text in rows}
+    return {fingerprint: json.loads(text) for fingerprint, text in rows}

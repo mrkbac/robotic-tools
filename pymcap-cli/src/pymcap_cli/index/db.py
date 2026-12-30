@@ -27,6 +27,7 @@ CURRENT_SCHEMA_VERSION = max((v for v, _, _ in _discover()), default=0)
 # because ``index_cmd`` imports this module during CLI startup, and a stray
 # ``RuntimeError`` would take out unrelated commands.
 _MIN_SQLITE_VERSION = (3, 37, 0)
+_LOCK_TIMEOUT_S = 30.0
 
 
 class IndexDbNeedsMigrationError(RuntimeError):
@@ -58,8 +59,8 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         )
     if not read_only:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(db_path, isolation_level=None, timeout=_LOCK_TIMEOUT_S)
+        _enable_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         apply_pending(conn)
@@ -82,6 +83,20 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA mmap_size=268435456")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL; SQLite doesn't wait for other processes here, unlike everywhere else."""
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+        else:
+            return
 
 
 def _schema_version(db_path: Path) -> int:

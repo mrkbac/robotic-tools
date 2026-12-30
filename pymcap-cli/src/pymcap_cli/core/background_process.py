@@ -35,8 +35,8 @@ def enter_background(cores: int) -> None:
     if sys.platform == "win32":
         import ctypes  # noqa: PLC0415
 
-        kernel32 = ctypes.windll.kernel32
-        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), _IDLE_PRIORITY_CLASS)
+        this_process = ctypes.c_void_p(-1)
+        ctypes.windll.kernel32.SetPriorityClass(this_process, _IDLE_PRIORITY_CLASS)
     else:
         os.nice(19)
     if sys.platform == "linux":

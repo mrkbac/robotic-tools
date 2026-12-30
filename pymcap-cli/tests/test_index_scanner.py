@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import struct
+from concurrent.futures import ThreadPoolExecutor
+from typing import IO, TYPE_CHECKING
 
 import pytest
 from pymcap_cli.index import scanner as index_scanner
@@ -15,6 +17,8 @@ from tests.fixtures.mcap_generator import create_multi_topic_mcap, create_simple
 if TYPE_CHECKING:
     import sqlite3
     from pathlib import Path
+
+    from small_mcap import Summary
 
 
 def _make_mcap_tree(root: Path, *, count: int = 3) -> list[Path]:
@@ -664,6 +668,51 @@ def test_session_finished_on_exception(tmp_path: Path, monkeypatch: pytest.Monke
         ).fetchone()
         assert row is not None
         assert row[0] is not None
+
+
+def test_scan_records_a_damaged_summary_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    damaged, _ = sorted(_make_mcap_tree(tmp_path, count=2))
+    get_summary = index_scanner.get_summary
+
+    def read_damaged(stream: IO[bytes]) -> Summary | None:
+        if stream.name == str(damaged):
+            raise struct.error("unpack requires a buffer of 8 bytes")
+        return get_summary(stream)
+
+    monkeypatch.setattr(index_scanner, "get_summary", read_damaged)
+    with open_db(tmp_path / "index.sqlite") as conn:
+        stats = scan(tmp_path, conn, pymcap_cli_version="test", jobs=1)
+        [message] = conn.execute("SELECT error_message FROM scan_error").fetchone()
+
+    assert (stats.indexed, stats.errored_by_kind) == (1, {"corrupt": 1})
+    assert message == "error: unpack requires a buffer of 8 bytes"
+
+
+def test_scan_while_another_process_writes_waits_for_it(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    root.mkdir()
+    _make_mcap_tree(root, count=300)
+    db_path = tmp_path / "index.sqlite"
+    with open_db(db_path):
+        pass
+
+    def scan_root(jobs: int) -> int:
+        with open_db(db_path) as conn:
+            return scan(root, conn, pymcap_cli_version="test", jobs=jobs).errored
+
+    with ThreadPoolExecutor(3) as executor:
+        assert list(executor.map(scan_root, [1, 1, 1])) == [0, 0, 0]
+
+
+def test_scan_as_rescan_leaves_a_session_only_for_changes(tmp_path: Path) -> None:
+    _make_mcap_tree(tmp_path, count=1)
+    with open_db(tmp_path / "index.sqlite") as conn:
+        for _ in range(3):
+            scan(tmp_path, conn, pymcap_cli_version="test", is_rescan=True)
+
+        assert _count(conn, "scan_session") == 1
 
 
 def test_scan_leaves_recently_changed_files_for_later(tmp_path: Path) -> None:

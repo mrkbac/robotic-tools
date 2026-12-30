@@ -224,7 +224,7 @@ def _iter_mcap_files(
     the first ``.mcap`` is yielded.
     """
     if root.is_file():
-        if root.suffix == ".mcap":
+        if root.suffix.lower() == ".mcap":
             yield root.resolve(), None
         return
     if not root.is_dir():
@@ -715,6 +715,13 @@ def _process_file(
             error_kind="corrupt",
             error_message=str(exc),
         )
+    except Exception as exc:  # noqa: BLE001 - damaged bytes raise anything, such as struct.error
+        return _ScanResult(
+            inp=inp,
+            file_fingerprint=file_fp,
+            error_kind="corrupt",
+            error_message=f"{type(exc).__name__}: {exc}",
+        )
 
 
 def _record_observation(
@@ -1129,6 +1136,7 @@ def scan(
     read_message_indexes: bool = False,
     force_rebuild: bool = False,
     settle_s: float = 0,
+    is_rescan: bool = False,
     progress: ScanProgressCallback | None = None,
 ) -> ScanStats:
     """Scan ``root`` and update ``conn``.
@@ -1143,7 +1151,8 @@ def scan(
     summary.
 
     Files changed within the last ``settle_s`` seconds are left for a later
-    scan: they are probably still being written.
+    scan: they are probably still being written. ``is_rescan=True`` is for
+    frequent scans: one that finds no change leaves no session behind.
     """
     stats = ScanStats()
     current_files = _current_files_for_root(conn, root, recurse=recurse)
@@ -1183,7 +1192,7 @@ def scan(
         active_session_id = _ensure_session()
         previous = current_files.get(str(inp.path))
         previous_content_id = None if previous is None else previous[2]
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         try:
             _record_error(conn, inp, kind, message, active_session_id)
             _record_observation(
@@ -1328,16 +1337,20 @@ def scan(
             if not buffered_inputs:
                 return
             _ensure_caches()
-            conn.execute("BEGIN")
+            # Read the files first: a slow disk must not keep other writers waiting.
+            results = [
+                _process_file(
+                    inp,
+                    file_fp_cache=file_fp_cache,
+                    known_summary_fps=known_summary_fps,
+                    rebuild_missing=rebuild_missing,
+                    read_message_indexes=read_message_indexes,
+                )
+                for inp in buffered_inputs
+            ]
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                for inp in buffered_inputs:
-                    result = _process_file(
-                        inp,
-                        file_fp_cache=file_fp_cache,
-                        known_summary_fps=known_summary_fps,
-                        rebuild_missing=rebuild_missing,
-                        read_message_indexes=read_message_indexes,
-                    )
+                for result in results:
                     _record_scan_result(result)
                 conn.execute("COMMIT")
             except Exception:
@@ -1366,7 +1379,7 @@ def scan(
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             if not done:
                 return
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 for future in done:
                     _record_scan_result(future.result())
@@ -1389,7 +1402,8 @@ def scan(
                 walker_workers=walker_workers,
             ):
                 stats.discovered += 1
-                _ensure_session()
+                if not is_rescan:
+                    _ensure_session()
                 abs_path = str(path)
                 current_paths.discard(abs_path)
                 if walker_st is not None:
@@ -1470,7 +1484,7 @@ def scan(
 
         for abs_path in sorted(current_paths):
             active_session_id = _ensure_session()
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 _record_deletion(
                     conn,

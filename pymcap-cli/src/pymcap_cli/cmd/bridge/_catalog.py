@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 _FILES_PREFIX = "/files/"
 _CHUNK_SIZE = 1 << 20
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
-_PREVIEW_RE = re.compile(r"/(previews/s\d+-[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
+_PREVIEW_RE = re.compile(r"/(previews/[0-9a-f]{32}/\d{1,4}/\d/\d{1,4}\.jpg)")
 
 
 def has_catalog_recordings(library: RecordingLibrary) -> bool:

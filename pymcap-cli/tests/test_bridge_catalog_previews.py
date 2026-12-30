@@ -14,7 +14,11 @@ import pymcap_cli.cmd.bridge._catalog_previews as catalog_previews_module
 import pytest
 from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from PIL import Image
-from pymcap_cli.cmd.bridge._catalog_previews import make_previews, previews_version
+from pymcap_cli.cmd.bridge._catalog_previews import (
+    make_previews,
+    previews_version,
+    remove_stale_previews,
+)
 from small_mcap import CompressionType, McapWriter, Schema
 
 if TYPE_CHECKING:
@@ -108,7 +112,7 @@ def _write_recording(path: Path, duration_s: int) -> None:
 
 
 def _make(recording: Path, store: Path) -> dict[str, JsonValue]:
-    return make_previews(recording, "s1:0a", previews_version(), store)
+    return make_previews(recording, "0a", previews_version(), store)
 
 
 def test_make_previews_samples_tracks_and_previews(tmp_path: Path) -> None:
@@ -366,7 +370,7 @@ def test_make_previews_without_ffmpeg_leaves_video_out(
 def test_make_previews_replaces_older_ones_but_not_those_in_the_making(tmp_path: Path) -> None:
     recording = tmp_path / "example.mcap"
     _write_images(recording, {"/CAM_FRONT": [(_START_NS, _png(4, 2))]}, [])
-    recording_dir = tmp_path / "previews" / "s1-0a"
+    recording_dir = tmp_path / "previews" / "0a"
     for name in ("3", "12.tmp-new", "12.tmp-stale"):
         (recording_dir / name).mkdir(parents=True)
     two_days_ago = time.time() - 2 * 86_400
@@ -374,6 +378,7 @@ def test_make_previews_replaces_older_ones_but_not_those_in_the_making(tmp_path:
 
     _make(recording, tmp_path)
     _make(recording, tmp_path)
+    remove_stale_previews(tmp_path)
 
     assert {path.name for path in recording_dir.iterdir()} == {
         "12.tmp-new",
@@ -385,4 +390,4 @@ def test_make_previews_leaves_nothing_behind_when_it_fails(tmp_path: Path) -> No
     with pytest.raises(FileNotFoundError):
         _make(tmp_path / "missing.mcap", tmp_path)
 
-    assert list((tmp_path / "previews" / "s1-0a").iterdir()) == []
+    assert list((tmp_path / "previews" / "0a").iterdir()) == []

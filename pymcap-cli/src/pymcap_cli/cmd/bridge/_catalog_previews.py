@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,7 +28,6 @@ PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
 _FORMAT = 1  # raise it to make the previews of every recording again
-_TMP_MARK = ".tmp-"
 _STALE_TMP_S = 86_400
 
 
@@ -152,18 +152,24 @@ def is_readable_version(version: int) -> bool:
     return version // 10 == _FORMAT
 
 
-def previews_dir(store: Path, summary_fingerprint: str, version: int) -> Path:
+def previews_dir(store: Path, fingerprint: str, version: int) -> Path:
     """Where the frames of a recording are, which is also their URL below the catalog."""
-    return store / "previews" / summary_fingerprint.replace(":", "-") / str(version)
+    return store / "previews" / fingerprint / str(version)
 
 
-def make_previews(
-    path: Path, summary_fingerprint: str, version: int, store: Path
-) -> dict[str, JsonValue]:
+def remove_stale_previews(store: Path) -> None:
+    """Remove what killed processes left; another server may be writing the younger ones."""
+    for tmp_dir in (store / "previews").glob("*/*.tmp-*"):
+        with suppress(FileNotFoundError):
+            if time.time() - tmp_dir.stat().st_mtime > _STALE_TMP_S:
+                shutil.rmtree(tmp_dir)
+
+
+def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> dict[str, JsonValue]:
     """Catalog fields from the messages of one MCAP; the frames are written below ``store``."""
-    out_dir = previews_dir(store, summary_fingerprint, version)
+    out_dir = previews_dir(store, fingerprint, version)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f"{version}{_TMP_MARK}", dir=out_dir.parent))
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"{version}.tmp-", dir=out_dir.parent))
     try:
         fields: dict[str, JsonValue] = {}
         with McapFile.open(path) as recording:
@@ -178,9 +184,7 @@ def make_previews(
                     _sample(recording, tmp_dir, url_prefix, bounds, has_previews=has_previews)
                 )
         for old in out_dir.parent.iterdir():
-            # Another server may be writing to a temporary folder right now.
-            is_in_use = _TMP_MARK in old.name and time.time() - old.stat().st_mtime < _STALE_TMP_S
-            if not is_in_use:
+            if ".tmp-" not in old.name:
                 shutil.rmtree(old)
         tmp_dir.replace(out_dir)
     finally:
