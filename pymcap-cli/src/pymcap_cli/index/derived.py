@@ -139,13 +139,13 @@ def _load_topic_sets(
         schemas: dict[str, str] = {}
         for signature in group.split(","):
             topic, schema = channels[int(signature)]
-            schemas[topic] = _merge_schemas(schemas.get(topic, schema), schema)
+            schemas[topic] = merge_schemas(schemas.get(topic, schema), schema)
         topics = tuple(TopicSchema(topic, schemas[topic]) for topic in sorted(schemas))
         by_signatures[group] = topic_sets.setdefault(topics, topics)
     return {content_id: by_signatures[group] for content_id, group in signatures.items()}
 
 
-def _merge_schemas(first: str, second: str) -> str:
+def merge_schemas(first: str, second: str) -> str:
     return first if first == second else "(multiple)"
 
 
@@ -162,7 +162,7 @@ def load_topic_counts(conn: sqlite3.Connection, content_id: int) -> dict[TopicSc
             WHERE cc.content_id = ?""",
         (content_id,),
     ):
-        schemas[topic] = _merge_schemas(schemas.get(topic, schema), schema)
+        schemas[topic] = merge_schemas(schemas.get(topic, schema), schema)
         previous = counts.get(topic)
         counts[topic] = previous if count is None else count + (previous or 0)
     return {TopicSchema(topic, schemas[topic]): counts[topic] for topic in sorted(schemas)}

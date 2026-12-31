@@ -677,3 +677,72 @@ def test_catalog_index_of_a_newer_version_still_lists_recordings(
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
     assert "indexing" not in catalog
     assert "update pymcap-cli" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("is_selected", [False, True])
+def test_catalog_index_lists_the_files_of_a_bag_as_one_recording(
+    tmp_path: Path, made: list[str], is_selected: bool
+) -> None:
+    root = tmp_path / "recordings"
+    bag = root / "runs" / "scene.1"
+    second = _write(bag / "scene.1_1.mcap", topic="/imu", start_ns=_START_NS + 60 * 10**9)
+    _write(root / "tail.mcap", payload=b"tail")
+    library = (
+        RecordingLibrary.from_paths((bag, root / "tail.mcap"))
+        if is_selected
+        else RecordingLibrary(root)
+    )
+    if is_selected:
+        library.root = root  # the same as in the folder, to compare the same names
+    _index(library, tmp_path)
+    first = _write(bag / "scene.1_0.mcap")
+
+    # The first file isn't indexed yet, so the recording has what is known of the second one.
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    catalog = create_catalog(library, index)
+    listed = catalog["recordings"][0]
+    assert catalog["indexing"] == {"done": 1, "total": 2}
+    assert (listed["messages"], listed["start"]) == (1, "2023-11-14T22:14:20.000000000Z")
+
+    _index(library, tmp_path)
+    catalog = create_catalog(library, index)
+    assert "indexing" not in catalog
+    assert catalog["recordings"][0] == {
+        "id": "runs/scene.1",
+        "name": "scene.1",
+        "dataset": "runs",
+        "source": {
+            "type": "remote-file",
+            "url": "files/runs/scene.1/scene.1_0.mcap",
+            "urls": ["files/runs/scene.1/scene.1_0.mcap", "files/runs/scene.1/scene.1_1.mcap"],
+        },
+        "size": first.stat().st_size + second.stat().st_size,
+        "messages": 2,
+        "start": "2023-11-14T22:13:20.000000000Z",
+        "end": "2023-11-14T22:14:20.000000000Z",
+        "thumbnail": f"scene.1_0.mcap-{_VERSION}.jpg",
+        "topicSet": 0,
+        "details": "details/runs/scene.1",
+    }
+    assert catalog["topicSets"][0] == [
+        {"name": "/LIDAR_TOP", "schema": "example/Raw"},
+        {"name": "/imu", "schema": "example/Raw"},
+    ]
+    assert sorted(made) == ["scene.1_0.mcap", "scene.1_1.mcap", "tail.mcap"]
+
+    # Merged once, and not again for each request
+    files = library.files()
+    assert index.read(files)[0]["runs/scene.1"] is index.read(files)[0]["runs/scene.1"]
+
+
+def test_catalog_index_names_a_bag_with_one_file_after_its_folder(
+    tmp_path: Path, made: list[str]
+) -> None:
+    _write(tmp_path / "recordings" / "scene" / "scene_0.mcap")
+    library = RecordingLibrary(tmp_path / "recordings")
+    _index(library, tmp_path)
+
+    (listed,) = _catalog(library, tmp_path)["recordings"]
+    assert (listed["id"], listed["name"], listed["messages"]) == ("scene", "scene", 1)
+    assert listed["source"] == {"type": "remote-file", "url": "files/scene/scene_0.mcap"}
+    assert made == ["scene_0.mcap"]

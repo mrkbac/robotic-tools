@@ -489,7 +489,7 @@ def serve(
                     "protect remote access with a trusted network or reverse proxy."
                 )
             if not no_browser:
-                # Only Foxglove sessions convert, filter or pace messages, and play split bags.
+                # Only Foxglove sessions convert, filter or pace messages.
                 # Browsers let the Digitalis website read plain http only from this machine.
                 needs_foxglove = (
                     transform_config is not None
@@ -497,7 +497,6 @@ def serve(
                     or speed != 1.0
                     or not should_loop
                     or hosts[0] not in {"localhost", "127.0.0.1", "[::1]"}
-                    or not library.files()
                 )
                 _launch_url(urls[0] if needs_foxglove else digitalis_url)
             stop_requested = asyncio.Event()

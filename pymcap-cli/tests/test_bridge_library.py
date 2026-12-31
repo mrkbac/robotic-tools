@@ -9,6 +9,7 @@ import struct
 import urllib.error
 import urllib.request
 from contextlib import closing, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from urllib.parse import urlencode
@@ -54,7 +55,6 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosedError
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import IO
 
     from small_mcap import RebuildInfo
@@ -353,11 +353,21 @@ def test_recording_library_lists_files_that_claim_the_same_split(tmp_path: Path)
     assert [file.path for file in library.files()] == paths
 
 
-def test_recording_library_files_leaves_out_split_bags_and_what_is_outside(tmp_path: Path) -> None:
+def _recording_file(root: Path, recording: str, path: str) -> RecordingFile:
+    stats = (root / path).stat()
+    return RecordingFile(
+        recording=recording,
+        path=path,
+        file=str((root / path).resolve()),
+        size_bytes=stats.st_size,
+        mtime_ns=stats.st_mtime_ns,
+    )
+
+
+def test_recording_library_files_leaves_out_what_is_outside(tmp_path: Path) -> None:
     root = tmp_path / "recordings"
     recording = root / "scene" / "EXAMPLE.MCAP"
     _write_mcap(recording, "/solo", 1, b"solo")
-    _write_mcap(root / "bag1" / "bag1_0.mcap", "/first", 1, b"first")
     _write_mcap(tmp_path / "outside.mcap", "/outside", 1, b"outside")
     (root / "outside.mcap").symlink_to(tmp_path / "outside.mcap")
     (root / "same.mcap").symlink_to(recording)
@@ -365,17 +375,56 @@ def test_recording_library_files_leaves_out_split_bags_and_what_is_outside(tmp_p
 
     library = RecordingLibrary(root)
 
-    stats = recording.stat()
-    expected = RecordingFile(
-        path="scene/EXAMPLE.MCAP",
-        file=str(recording),
-        size_bytes=stats.st_size,
-        mtime_ns=stats.st_mtime_ns,
-    )
+    expected = _recording_file(root, "scene/EXAMPLE.MCAP", "scene/EXAMPLE.MCAP")
     assert library.files() == (expected,)
-    assert library.find_file("scene/EXAMPLE.MCAP") == expected
-    assert library.find_file("bag1") is None
+    assert library.find_recording("scene/EXAMPLE.MCAP") == (expected,)
+    assert library.find_file("scene/EXAMPLE.MCAP") == recording
+    assert library.find_recording("outside.mcap") == ()
     assert library.find_file("outside.mcap") is None
+
+
+@pytest.mark.parametrize("is_selected", [False, True])
+def test_recording_library_files_keeps_the_files_of_a_bag_together(
+    tmp_path: Path, is_selected: bool
+) -> None:
+    root = tmp_path / "recordings"
+    names = [f"runs/scene/scene_{split}.mcap" for split in (0, 2, 10)]
+    for name in names:
+        _write_mcap(root / name, "/first", 1, b"first")
+    _write_mcap(root / "runs" / "scene" / "other.mcap", "/other", 1, b"other")
+    _write_mcap(root / "single" / "single_0.mcap", "/single", 1, b"single")
+    _write_mcap(root / "tail.mcap", "/tail", 1, b"tail")
+
+    library = (
+        RecordingLibrary.from_paths((root / "runs" / "scene", root / "single", root / "tail.mcap"))
+        if is_selected
+        else RecordingLibrary(root)
+    )
+
+    bag = tuple(_recording_file(root, "runs/scene", name) for name in names)
+    other = _recording_file(root, "runs/scene/other.mcap", "runs/scene/other.mcap")
+    single = _recording_file(root, "single", "single/single_0.mcap")
+    tail = _recording_file(root, "tail.mcap", "tail.mcap")
+    expected = (*bag, single, tail) if is_selected else (*bag, other, single, tail)
+    assert library.files() == expected
+    assert library.find_recording("runs/scene") == bag
+    assert library.find_file("runs/scene/scene_2.mcap") == root / "runs/scene/scene_2.mcap"
+    assert library.find_file("runs/scene") is None
+    is_found = library.find_file("runs/scene/other.mcap") is not None
+    assert is_found is not is_selected
+    roots = [Path(file.file) for file in expected] if is_selected else [root]
+    assert list(library.scan_roots()) == roots
+
+
+def test_recording_library_files_leaves_out_a_selected_bag_that_changed(tmp_path: Path) -> None:
+    for split in (0, 1):
+        _write_mcap(tmp_path / "scene" / f"scene_{split}.mcap", "/first", 1, b"first")
+    library = RecordingLibrary.from_paths((tmp_path / "scene",))
+
+    (tmp_path / "scene" / "scene_1.mcap").unlink()
+    assert [file.path for file in library.files()] == ["scene/scene_0.mcap"]
+    _write_mcap(tmp_path / "scene" / "scene_0.zstd.mcap", "/first", 1, b"first")
+    assert library.files() == ()
 
 
 def test_library_ui_always_uses_foxglove_desktop_deep_link() -> None:

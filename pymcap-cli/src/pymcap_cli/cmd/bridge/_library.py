@@ -400,8 +400,13 @@ class RecordingEntry:
 
 @dataclass(frozen=True, slots=True)
 class RecordingFile:
-    """``path`` names it below the library's root, ``file`` is where it is."""
+    """One file of a recording, which has several when it is a split ROS 2 bag.
 
+    ``path`` names it below the library's root, ``file`` is where it is. ``recording`` names the
+    recording: the folder of a ROS 2 bag, else the same as ``path``.
+    """
+
+    recording: str
     path: str
     file: str
     size_bytes: int
@@ -481,53 +486,57 @@ class RecordingLibrary:
         """The folder, or the selected files, which can be anywhere below ``root``."""
         if self._selected is None:
             return (self.root,)
-        return tuple(self._selected.paths.values())
+        return tuple(Path(file.file) for file in self.files())
 
     def files(self) -> tuple[RecordingFile, ...]:
-        """The recordings that are one MCAP file, without those deleted since the selection."""
-        if self._selected is None:
-            files, _ = self._discover()
-            return tuple(files[path] for path in sorted(files, key=_natural_path_key))
-        selected: list[RecordingFile] = []
-        for logical_path, path in self._selected.paths.items():
-            with suppress(FileNotFoundError):
-                stats = path.stat()
-                if stat.S_ISREG(stats.st_mode):
-                    selected.append(
-                        RecordingFile(logical_path, str(path), stats.st_size, stats.st_mtime_ns)
-                    )
-        return tuple(selected)
+        """All files, without those deleted since the selection.
 
-    def find_file(self, logical_path: str) -> RecordingFile | None:
+        The files of one recording follow each other, in the order they were recorded.
+        """
+        if self._selected is None:
+            found = self._discover()
+            return tuple(
+                file for path in sorted(found, key=_natural_path_key) for file in found[path]
+            )
+        return tuple(
+            file
+            for recording, path in self._selected.paths.items()
+            for file in _read_recording(recording, path)
+        )
+
+    def find_recording(self, recording: str) -> tuple[RecordingFile, ...]:
+        """The files of the recording with this name, none if there is no such recording."""
         try:
-            path = self.resolve([logical_path])[0]
-            stats = path.stat()
+            return _read_recording(recording, self.resolve([recording])[0])
         except (ValueError, OSError):
-            return None
-        if not stat.S_ISREG(stats.st_mode):
-            return None
-        return RecordingFile(logical_path, str(path), stats.st_size, stats.st_mtime_ns)
+            return ()
+
+    def find_file(self, logical_path: str) -> Path | None:
+        """Where the file with this ``path`` is."""
+        recording = logical_path
+        if self._selected is not None and logical_path not in self._selected.paths:
+            recording = logical_path.rpartition("/")[0]
+        for file in self.find_recording(recording):
+            if file.path == logical_path:
+                return Path(file.file)
+        return None
 
     def recordings(self) -> tuple[RecordingEntry, ...]:
         if self._selected is not None:
             return self._selected.entries
-        files, bags = self._discover()
-        entries = {
-            path: RecordingEntry(path=path, size_bytes=file.size_bytes)
-            for path, file in files.items()
-        }
-        entries.update(
-            (path, RecordingEntry(path=path, size_bytes=size)) for path, size in bags.items()
+        found = self._discover()
+        return tuple(
+            RecordingEntry(path=path, size_bytes=sum(file.size_bytes for file in found[path]))
+            for path in sorted(found, key=_natural_path_key)
         )
-        return tuple(entries[path] for path in sorted(entries, key=_natural_path_key))
 
-    def _discover(self) -> tuple[dict[str, RecordingFile], dict[str, int]]:
-        """The MCAP files and the sizes of the rosbag2 directories, by path below the root.
+    def _discover(self) -> dict[str, tuple[RecordingFile, ...]]:
+        """The files of each recording, by its path below the root.
 
         Works on strings, because ``Path`` takes most of the time in a tree of many recordings.
         """
-        files: dict[str, RecordingFile] = {}
-        bags: dict[str, int] = {}
+        files: dict[str, tuple[RecordingFile, ...]] = {}
+        bags: dict[str, tuple[RecordingFile, ...]] = {}
         bag_files: set[str] = set()  # also left out where another folder has a link to them
         root = str(self.root)
         prefix = root if root.endswith(os.sep) else root + os.sep
@@ -561,19 +570,27 @@ class RecordingLibrary:
                 splits: list[Path] = []
                 with suppress(ValueError):  # two files for one split, listed as they are
                     splits = find_bag_splits(Path(directory))
-                in_bag = {str(split.resolve()) for split in splits} & found.keys()
+                bag = _logical_path(directory, prefix)
+                in_bag = tuple(
+                    RecordingFile(
+                        bag, f"{bag}/{split.name}", path, stats.st_size, stats.st_mtime_ns
+                    )
+                    for split in splits
+                    if (stats := found.get(path := str(split.resolve()))) is not None
+                )
                 if in_bag:
-                    bag_files |= in_bag
-                    size = sum(found[path].st_size for path in in_bag)
-                    bags[_logical_path(directory, prefix)] = size
+                    bag_files.update(file.file for file in in_bag)
+                    bags[bag] = in_bag
             for path, stats in found.items():
                 logical_path = _logical_path(path, prefix)
-                files[logical_path] = RecordingFile(
-                    logical_path, path, stats.st_size, stats.st_mtime_ns
+                files[logical_path] = (
+                    RecordingFile(
+                        logical_path, logical_path, path, stats.st_size, stats.st_mtime_ns
+                    ),
                 )
         for path in bag_files:
             files.pop(_logical_path(path, prefix), None)
-        return files, bags
+        return files | bags
 
     def recording_details(
         self,
@@ -1249,6 +1266,32 @@ def _response(status: int, content_type: str, body: str) -> Response:
 
 def _json_response(status: int, body: Mapping[str, JsonValue]) -> Response:
     return _response(status, "application/json; charset=utf-8", json.dumps(body))
+
+
+def _read_recording(recording: str, path: Path) -> tuple[RecordingFile, ...]:
+    """The files of the recording at ``path``, a file or a ROS 2 bag, without deleted ones."""
+    if path.is_dir():
+        with suppress(ValueError):  # by now it has two files for one split
+            files = {
+                f"{recording}/{split.name}": split.resolve() for split in find_bag_splits(path)
+            }
+            return _read_files(recording, files)
+        return ()
+    return _read_files(recording, {recording: path})
+
+
+def _read_files(recording: str, files: dict[str, Path]) -> tuple[RecordingFile, ...]:
+    found: list[RecordingFile] = []
+    for logical_path, file in files.items():
+        with suppress(FileNotFoundError):
+            stats = file.stat()
+            if stat.S_ISREG(stats.st_mode):
+                found.append(
+                    RecordingFile(
+                        recording, logical_path, str(file), stats.st_size, stats.st_mtime_ns
+                    )
+                )
+    return tuple(found)
 
 
 def _logical_path(path: str, prefix: str) -> str:

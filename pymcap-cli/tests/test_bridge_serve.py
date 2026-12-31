@@ -285,7 +285,7 @@ def test_serve_launches_digitalis_unless_options_need_foxglove(
     assert launched == expected
 
 
-def test_serve_launches_foxglove_page_when_the_catalog_would_be_empty(
+def test_serve_launches_digitalis_for_a_split_bag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bag = tmp_path / "scene"
@@ -302,7 +302,9 @@ def test_serve_launches_foxglove_page_when_the_catalog_would_be_empty(
     monkeypatch.setattr(serve_module, "_launch_url", launched.append)
 
     assert serve_module.serve([str(tmp_path)], port=9090) == 0
-    assert launched == ["http://127.0.0.1:9090/"]
+    assert launched == [
+        "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json"
+    ]
 
 
 def test_is_graphical_session_requires_display_on_linux(monkeypatch) -> None:
