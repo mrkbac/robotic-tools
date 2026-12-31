@@ -509,6 +509,7 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
             ("/CAM_FRONT_LEFT", 2),
             ("/CAM_BACK", 2),
             ("/CAM_BACK/left", 2),
+            ("/CAM_BACK/right", 1),
         ]
         for channel_id, (topic, schema_id) in enumerate(topics, 1):
             writer.add_channel(channel_id, topic, "json", schema_id)
@@ -519,6 +520,7 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
         assert sorted(images_module._searchable_topics(opened)) == [
             "/CAM_BACK",
             "/CAM_BACK/left",
+            "/CAM_BACK/right",
             "/CAM_FRONT/compressed",
             "/CAM_FRONT_LEFT",
         ]

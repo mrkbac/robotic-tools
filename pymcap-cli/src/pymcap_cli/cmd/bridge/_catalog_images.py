@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 
 # Things stay in view for 1.5 s at the median: this catches 70% of them, one second 90%.
 _INTERVAL_NS = 2_000_000_000
+# The names under which ROS's image_transport publishes compressed copies below a raw topic.
+_TRANSPORTS = {"compressed", "ffmpeg", "foxglove"}
 _HIT_WIDTH = 480
 _STORE_NAME = "vectors.sqlite"
 
@@ -122,8 +124,10 @@ def _searchable_topics(recording: McapFile) -> list[str]:
         if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.RAW_IMAGE
     }
     topics = camera_topics(recording)
-    # ROS's image_transport publishes the other forms of a raw topic right below it.
-    copied = {topic.rpartition("/")[0] for topic in topics if topic not in raw}
+    # Other topics below a raw one may be other cameras.
+    copied = {
+        base for base, _, name in (topic.rpartition("/") for topic in topics) if name in _TRANSPORTS
+    }
     return [topic for topic in topics if topic not in raw or topic not in copied]
 
 
