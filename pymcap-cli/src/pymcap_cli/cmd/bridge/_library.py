@@ -451,7 +451,7 @@ class RecordingLibrary:
         self._details_cache: dict[
             str, tuple[tuple[tuple[str, int, int], ...], RecordingDetails | None]
         ] = {}
-        self._reported_bags: set[Path] = set()
+        self._reported: set[Path] = set()
 
     @classmethod
     def from_paths(cls, paths: tuple[Path, ...]) -> Self:
@@ -528,16 +528,21 @@ class RecordingLibrary:
         try:
             splits = find_bag_splits(path)
         except ValueError as exc:  # by now it has two files for one split
-            if path not in self._reported_bags:
-                self._reported_bags.add(path)
-                logger.warning("Left out a recording: %s", exc)
+            self._report_once(path, f"Left out a recording: {exc}")
             return ()
         files: dict[Path, str] = {}
         for split in splits:
             file = Path(os.path.realpath(split))
             if file.is_relative_to(folder):
                 files.setdefault(file, f"{recording}/{split.name}")  # another split can link to it
+            else:
+                self._report_once(split, f"Left out {split}, a link to outside of {folder}")
         return _read_files(recording, {name: file for file, name in files.items()})
+
+    def _report_once(self, path: Path, problem: str) -> None:
+        if path not in self._reported:
+            self._reported.add(path)
+            logger.warning(problem)
 
     def find_file(self, logical_path: str) -> Path | None:
         """Where the file with this ``path`` is."""

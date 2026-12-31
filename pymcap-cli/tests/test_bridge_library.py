@@ -418,7 +418,7 @@ def test_recording_library_files_keeps_the_files_of_a_bag_together(
 
 @pytest.mark.parametrize("is_selected", [False, True])
 def test_recording_library_never_follows_a_link_of_a_bag_to_the_outside(
-    tmp_path: Path, is_selected: bool
+    tmp_path: Path, is_selected: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     bag = tmp_path / "recordings" / "scene"
     _write_mcap(bag / "scene_0.mcap", "/first", 1, b"first")
@@ -436,6 +436,7 @@ def test_recording_library_never_follows_a_link_of_a_bag_to_the_outside(
     assert library.find_file("scene/scene_1.mcap") is None
     assert library.find_file("scene/scene_2.mcap") is None
     assert library.find_file("scene/scene_3.mcap") is None
+    assert sum("scene_1.mcap, a link to outside" in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("is_selected", [False, True])
