@@ -56,6 +56,15 @@ bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]
 bridge-proxy = ["pymcap-cli[bridge-codecs]"]
 draco = ["mcap-codec-support[draco]"]
 image = ["pillow>=10.0"]
+image-search = [
+    "pymcap-cli[image]",
+    "numpy>=2.0",
+    # 1.24 has no wheels for Python 3.10 and Intel Macs. No version has one for 3.14 on those.
+    "onnxruntime>=1.23,<1.24; python_version < '3.11' or (python_version < '3.14' and sys_platform == 'darwin' and platform_machine == 'x86_64')",
+    "onnxruntime>=1.24.4; python_version >= '3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    # 1.0 replaced `Tokenizer.encode`.
+    "tokenizers>=0.20,<1",
+]
 plot = [
     "kaleido>=1.0.0",
     "plotly>=6.0.0",

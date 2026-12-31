@@ -171,7 +171,7 @@ containers = ["pymcap_cli"]
 layers = [
     "cli",
     "cmd",
-    "exporters",
+    "exporters | image_search",
     "core",
     "display",
     "types | rosbag_reader",
@@ -262,6 +262,7 @@ allowed_importers = [
     "mcap_codec_support",
     "mcap_ros2_support_fast._dynamic_encoder",
     "pointcloud2",
+    "pymcap_cli.image_search",
 ]
 
 [[tool.importlinter.contracts]]
@@ -273,6 +274,15 @@ allowed_importers = [
     "mcap_codec_support.video",
     "pymcap_cli.exporters.image_exporter",
     "pymcap_cli.exporters.video_file_writer",
+    "pymcap_cli.image_search",
+]
+
+[[tool.importlinter.contracts]]
+name = "Model runtime imports are owned by image search"
+type = "protected"
+protected_modules = ["onnxruntime", "tokenizers"]
+allowed_importers = [
+    "pymcap_cli.image_search",
 ]
 
 [[tool.importlinter.contracts]]
