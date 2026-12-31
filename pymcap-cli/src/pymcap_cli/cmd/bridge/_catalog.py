@@ -50,7 +50,9 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
     for path, group in groupby(files, key=lambda file: file.recording):
         parts = list(group)
         *directories, name = path.split("/")
-        urls: list[JsonValue] = [_FILES_PREFIX[1:] + quote(part.path) for part in parts]
+        # A recorder has just created an empty one, or lost power. Digitalis can't open it.
+        readable = [part for part in parts if part.size_bytes] or parts[:1]
+        urls: list[JsonValue] = [_FILES_PREFIX[1:] + quote(part.path) for part in readable]
         # A Digitalis that doesn't know "urls" opens the first file.
         source: dict[str, JsonValue] = {"type": "remote-file", "url": urls[0]}
         if len(urls) > 1:
@@ -73,7 +75,8 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
                 number = topic_sets.setdefault(listed.topics, len(topic_sets))
                 numbers[id(listed.topics)] = number
             recording["topicSet"] = number
-            recording["details"] = _DETAILS_PREFIX[1:] + quote(path)
+            revision = f"?v={listed.revision}" if listed.revision else ""
+            recording["details"] = _DETAILS_PREFIX[1:] + quote(path) + revision
         recordings.append(recording)
     catalog: dict[str, JsonValue] = {
         "version": 1,

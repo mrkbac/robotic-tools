@@ -49,6 +49,11 @@ def rfc3339_to_ns(text: str) -> int:
     return seconds * 1_000_000_000 + int(text[20:29])
 
 
+def is_plausible_time(timestamp_ns: int, now_ns: int) -> bool:
+    """Whether a clock was set: not before 2000, and not in the future."""
+    return _SANE_START_NS <= timestamp_ns <= now_ns + _DAY_NS
+
+
 def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
     """Message time bounds, ignoring outlier chunk stamps (before 2000 or in the future)."""
     summary = recording.summary
@@ -61,7 +66,7 @@ def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
     statistics = summary.statistics
     if not stamps and statistics is not None and statistics.message_count:
         stamps = [statistics.message_start_time, statistics.message_end_time]
-    sane = [stamp for stamp in stamps if _SANE_START_NS <= stamp <= now_ns + _DAY_NS]
+    sane = [stamp for stamp in stamps if is_plausible_time(stamp, now_ns)]
     bounds = sane or stamps
     return (min(bounds), max(bounds)) if bounds else None
 

@@ -486,7 +486,7 @@ class RecordingLibrary:
         """The folder, or the selected files, which can be anywhere below ``root``."""
         if self._selected is None:
             return (self.root,)
-        return tuple(Path(file.file) for file in self.files())
+        return tuple(self._selected.paths.values())
 
     def files(self) -> tuple[RecordingFile, ...]:
         """All files, without those deleted since the selection.
@@ -501,15 +501,16 @@ class RecordingLibrary:
         return tuple(
             file
             for recording, path in self._selected.paths.items()
-            for file in _read_recording(recording, path)
+            for file in _read_recording(recording, path, path)
         )
 
     def find_recording(self, recording: str) -> tuple[RecordingFile, ...]:
         """The files of the recording with this name, none if there is no such recording."""
         try:
-            return _read_recording(recording, self.resolve([recording])[0])
+            path = self.resolve([recording])[0]
         except (ValueError, OSError):
             return ()
+        return _read_recording(recording, path, self.root if self._selected is None else path)
 
     def find_file(self, logical_path: str) -> Path | None:
         """Where the file with this ``path`` is."""
@@ -1268,21 +1269,27 @@ def _json_response(status: int, body: Mapping[str, JsonValue]) -> Response:
     return _response(status, "application/json; charset=utf-8", json.dumps(body))
 
 
-def _read_recording(recording: str, path: Path) -> tuple[RecordingFile, ...]:
-    """The files of the recording at ``path``, a file or a ROS 2 bag, without deleted ones."""
-    if path.is_dir():
-        with suppress(ValueError):  # by now it has two files for one split
-            files = {
-                f"{recording}/{split.name}": split.resolve() for split in find_bag_splits(path)
-            }
-            return _read_files(recording, files)
-        return ()
-    return _read_files(recording, {recording: path})
+def _read_recording(recording: str, path: Path, folder: Path) -> tuple[RecordingFile, ...]:
+    """The files of the recording at ``path``, a file or a ROS 2 bag, without deleted ones.
+
+    A bag's links to files outside ``folder`` are left out.
+    """
+    if not path.is_dir():
+        return _read_files(recording, {recording: path})
+    splits: list[Path] = []
+    with suppress(ValueError):  # by now it has two files for one split
+        splits = find_bag_splits(path)
+    files = {f"{recording}/{split.name}": split.resolve() for split in splits}
+    return _read_files(
+        recording, {name: file for name, file in files.items() if file.is_relative_to(folder)}
+    )
 
 
 def _read_files(recording: str, files: dict[str, Path]) -> tuple[RecordingFile, ...]:
     found: list[RecordingFile] = []
     for logical_path, file in files.items():
+        if file.suffix.lower() != ".mcap":
+            continue  # the target of a link
         with suppress(FileNotFoundError):
             stats = file.stat()
             if stat.S_ISREG(stats.st_mode):

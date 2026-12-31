@@ -9,7 +9,6 @@ import struct
 import urllib.error
 import urllib.request
 from contextlib import closing, suppress
-from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from urllib.parse import urlencode
@@ -55,6 +54,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosedError
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from typing import IO
 
     from small_mcap import RebuildInfo
@@ -412,8 +412,28 @@ def test_recording_library_files_keeps_the_files_of_a_bag_together(
     assert library.find_file("runs/scene") is None
     is_found = library.find_file("runs/scene/other.mcap") is not None
     assert is_found is not is_selected
-    roots = [Path(file.file) for file in expected] if is_selected else [root]
+    roots = [root / "runs/scene", root / "single", root / "tail.mcap"] if is_selected else [root]
     assert list(library.scan_roots()) == roots
+
+
+@pytest.mark.parametrize("is_selected", [False, True])
+def test_recording_library_never_follows_a_link_of_a_bag_to_the_outside(
+    tmp_path: Path, is_selected: bool
+) -> None:
+    bag = tmp_path / "recordings" / "scene"
+    _write_mcap(bag / "scene_0.mcap", "/first", 1, b"first")
+    _write_mcap(tmp_path / "outside.mcap", "/outside", 1, b"outside")
+    (bag / "scene_1.mcap").symlink_to(tmp_path / "outside.mcap")
+    (bag / "notes.txt").write_text("private")
+    (bag / "scene_2.mcap").symlink_to(bag / "notes.txt")
+
+    library = RecordingLibrary.from_paths((bag,)) if is_selected else RecordingLibrary(bag.parent)
+
+    expected = (_recording_file(bag.parent, "scene", "scene/scene_0.mcap"),)
+    assert library.files() == expected
+    assert library.find_recording("scene") == expected
+    assert library.find_file("scene/scene_1.mcap") is None
+    assert library.find_file("scene/scene_2.mcap") is None
 
 
 def test_recording_library_files_leaves_out_a_selected_bag_that_changed(tmp_path: Path) -> None:

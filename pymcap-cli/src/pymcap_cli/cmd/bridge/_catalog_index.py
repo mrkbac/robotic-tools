@@ -8,6 +8,8 @@ a request.
 from __future__ import annotations
 
 import atexit
+import hashlib
+import json
 import math
 import multiprocessing
 import os
@@ -330,6 +332,9 @@ class IndexProgress:
 class ListedRecording:
     fields: ListedFields
     topics: tuple[TopicSchema, ...]
+    # Of a split recording: Digitalis loads the details again when their URL changes, which more
+    # indexed files don't always show in the other fields.
+    revision: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,6 +454,10 @@ class CatalogIndex:
         listed = self._listed = self._read_files(conn, indexed, self._listed)
         recordings: dict[str, ListedRecording] = {}
         merged: dict[str, _MergedRecording] = {}
+        known_topics = {
+            id(known.recording.topics): known.recording.topics for known in self._merged.values()
+        }
+        topic_sets = {topics: topics for topics in known_topics.values()}
         done = total = 0
         for name, group in groupby(files, key=lambda file: file.recording):
             paths = [file.file for file in group]
@@ -460,7 +469,7 @@ class CatalogIndex:
             elif parts:
                 known = self._merged.get(name)
                 if known is None or list(map(id, known.parts)) != list(map(id, parts)):
-                    known = _MergedRecording(parts, _merge_recordings(parts))
+                    known = _MergedRecording(parts, _merge_recordings(parts, topic_sets))
                 merged[name] = known
                 recordings[name] = known.recording
         self._merged = merged
@@ -541,11 +550,17 @@ class CatalogIndex:
         return None
 
 
-def _merge_recordings(parts: tuple[ListedRecording, ...]) -> ListedRecording:
+def _merge_recordings(
+    parts: tuple[ListedRecording, ...],
+    topic_sets: dict[tuple[TopicSchema, ...], tuple[TopicSchema, ...]],
+) -> ListedRecording:
     topics = parts[0].topics
     if any(part.topics is not topics for part in parts):
         topics = merge_topics(part.topics for part in parts)
-    return ListedRecording(merge_listed([part.fields for part in parts]), topics)
+    topics = topic_sets.setdefault(topics, topics)
+    fields = [part.fields for part in parts]
+    revision = hashlib.blake2b(json.dumps(fields).encode(), digest_size=4).hexdigest()
+    return ListedRecording(merge_listed(fields), topics, revision)
 
 
 def _lookup_current(

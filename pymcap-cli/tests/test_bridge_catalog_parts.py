@@ -144,3 +144,25 @@ def test_merge_details_prefers_the_cameras_of_most_files() -> None:
     ]
     previews = merge_details(parts)["previews"]
     assert [preview["topic"] for preview in previews] == ["/CAM_LEFT", "/CAM_FRONT"]
+
+
+def test_merge_ignores_the_time_of_a_file_from_before_the_clock_was_set() -> None:
+    def preview(name: str) -> dict[str, list[dict[str, str | list[float]]]]:
+        return {"previews": [{"topic": _CAMERA, "offsets": [1], "url": f"{name}/{{index}}.jpg"}]}
+
+    boot = {
+        "messages": 4,
+        "start": "1970-01-01T00:00:05.000000000Z",
+        "end": "1970-01-01T00:00:35.000000000Z",
+    }
+    drive = {
+        "messages": 3,
+        "start": "2023-11-14T22:13:20.000000000Z",
+        "end": "2023-11-14T22:14:00.000000000Z",
+    }
+
+    assert merge_listed([boot, drive]) == {**drive, "messages": 7}
+    (merged,) = merge_details([(boot, preview("boot")), (drive, preview("drive"))])["previews"]
+    assert merged["frames"] == [{"offset": 1, "url": "drive/0.jpg"}]
+    # Without a better one, that time is all there is.
+    assert merge_listed([boot, boot]) == {**boot, "messages": 8}
