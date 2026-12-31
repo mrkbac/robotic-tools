@@ -175,15 +175,23 @@ def record_derived(
     version: int,
     result: Mapping[str, JsonValue] | Exception,
 ) -> None:
-    """Save the outcome for one recording; an exception is saved as its error."""
+    """Save the outcome for one recording; an exception is saved as its error.
+
+    An error never replaces what a newer version made.
+    """
     if isinstance(result, Exception):
         error, fields = f"{type(result).__name__}: {result}", None
     else:
         error, fields = None, json.dumps(result, separators=(",", ":"))
     conn.execute(
-        "INSERT OR REPLACE INTO derived"
-        "(file_fingerprint, kind, version, error, fields_json, updated_at_ns) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        """INSERT INTO derived
+             (file_fingerprint, kind, version, error, fields_json, updated_at_ns)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (file_fingerprint, kind) DO UPDATE
+             SET version = excluded.version, error = excluded.error,
+                 fields_json = excluded.fields_json, updated_at_ns = excluded.updated_at_ns
+           WHERE excluded.error IS NULL OR derived.error IS NOT NULL
+              OR excluded.version >= derived.version""",
         (fingerprint, kind, version, error, fields, time.time_ns()),
     )
 

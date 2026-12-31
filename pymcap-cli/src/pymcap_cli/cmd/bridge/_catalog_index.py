@@ -256,7 +256,14 @@ class RecordingIndexer:
             )
             return
         fields, duration_s = future.result()
-        record_derived(conn, job.fingerprint, PREVIEWS_KIND, self._version, fields)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Else a newer version replaced it, and its result has to stay. That one records only
+            # after removing the file, so it can't come between these two lines.
+            if previews_file(self._store, job.fingerprint, self._version).is_file():
+                record_derived(conn, job.fingerprint, PREVIEWS_KIND, self._version, fields)
+        finally:
+            conn.execute("COMMIT")
         self._done += 1
         total = self._done + len(self._running) + len(jobs)
         console.print(

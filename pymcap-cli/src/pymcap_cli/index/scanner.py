@@ -717,6 +717,8 @@ def _process_file(
 
         content = _build_content_row(summary_fp, info, inp.size_bytes, scan_kind, schema_hash_by_id)
         _check_range(content)
+        if SQLITE_MAX_INT in (content.message_start_time, content.message_end_time):
+            logger.warning("Has a time after 2262, which the index can't hold: %s", inp.path)
         return _ScanResult(
             inp=inp,
             file_fingerprint=file_fp,
