@@ -102,7 +102,10 @@ class FakeTailscale:
     ) -> None:
         status = {
             "BackendState": state,
-            "Self": {"DNSName": "recorder.example.ts.net.", "TailscaleIPs": ["127.0.0.1"]},
+            "Self": {
+                "DNSName": "recorder.example.ts.net.",
+                "TailscaleIPs": ["127.0.0.1", "::1"],
+            },
             "CertDomains": list(cert_domains) or None,
         }
         (self.folder / "status.json").write_text(json.dumps(status))
@@ -334,6 +337,22 @@ def test_tailscale_serve_ends_when_its_process_is_killed(
     assert result.returncode == -9, result.stderr.decode()
     assert result.stdout == b"serving\n"
     assert tailscale.has_ended()
+
+
+@pytest.mark.parametrize("taken", ["127.0.0.1", "::1"])
+@pytest.mark.usefixtures("tailscale")
+def test_tailscale_serve_leaves_a_port_used_on_any_address(
+    monkeypatch: pytest.MonkeyPatch, taken: str
+) -> None:
+    monkeypatch.setattr(
+        tailscale_module,
+        "_has_local_server",
+        lambda address, port: (address, port) == (taken, 443),
+    )
+    serve = TailscaleServe(TARGET)
+    serve.stop()
+
+    assert serve.url == "https://recorder.example.ts.net:8443/"
 
 
 def _wait_until(condition: Callable[[], bool]) -> None:

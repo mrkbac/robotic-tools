@@ -193,10 +193,12 @@ class TailscaleServe:
             raise _unexpected_answer(answer) from None
         return config
 
-    def _choose_port(self, address: str) -> int:
+    def _choose_port(self, addresses: list[str]) -> int:
         used = set(_used_ports(self._read_serve_config()))
         for port in _HTTPS_PORTS:
-            if port not in used and not _has_local_server(address, port):
+            if port not in used and not any(
+                _has_local_server(address, port) for address in addresses
+            ):
                 return port
         ports = ", ".join(map(str, _HTTPS_PORTS))
         raise TailscaleError(
@@ -207,7 +209,7 @@ class TailscaleServe:
     def _start(self) -> str:
         this_machine = self._read_status()["Self"]
         host = this_machine["DNSName"].rstrip(".")
-        port = self._choose_port(this_machine["TailscaleIPs"][0])
+        port = self._choose_port(this_machine["TailscaleIPs"])
         with tempfile.TemporaryFile() as output:
             with self._process_lock:
                 if self._is_stopping.is_set():
