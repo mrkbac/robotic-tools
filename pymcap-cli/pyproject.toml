@@ -68,7 +68,7 @@ image-search = [
 ]
 plot = [
     "kaleido>=1.0.0",
-    "plotly>=6.0.0",
+    "plotly>=7.3.0",
 ]
 webtransport = ["pymcap-cli[bridge]", "robo-ws-bridge[webtransport]"]
 pointcloud = [
