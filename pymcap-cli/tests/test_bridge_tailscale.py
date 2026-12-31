@@ -38,25 +38,26 @@ SESSION = {
 
 # Behaves like the program of Tailscale 1.106: `serve` keeps its entry only while it runs.
 FAKE_PROGRAM = """
-import json, os, sys, time
+import fcntl, json, sys, time
 from pathlib import Path
 
 folder = Path(__file__).parent
 args = sys.argv[1:]
 session = folder / "session.json"
 config = json.loads((folder / "config.json").read_text())
+if (folder / "silent").exists():
+    time.sleep(60)
 if args == ["status", "--json"]:
     if (folder / "stopped").exists():
         sys.exit("failed to connect to local tailscaled; it doesn't appear to be running")
     print((folder / "status.json").read_text())
 elif args == ["serve", "status", "--json"]:
     if session.exists():
-        entry = json.loads(session.read_text())
-        try:
-            os.kill(entry.pop("pid"), 0)
-            config["Foreground"] = {"ab12": entry}
-        except ProcessLookupError:
-            pass
+        with session.open() as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:  # held by a running `serve`
+                config["Foreground"] = {"ab12": json.load(file)}
     print(json.dumps(config))
 else:
     (folder / "started").touch()
@@ -69,12 +70,14 @@ else:
     port = option.removeprefix("--https=")
     host = json.loads((folder / "status.json").read_text())["Self"]["DNSName"].rstrip(".")
     entry = {
-        "pid": os.getpid(),
         "TCP": {port: {"HTTPS": True}},
         "Web": {f"{host}:{port}": {"Handlers": {"/": {"Proxy": target}}}},
     }
     new = folder / "session.new"
-    new.write_text(json.dumps(entry))
+    file = new.open("w")
+    fcntl.flock(file, fcntl.LOCK_EX)
+    json.dump(entry, file)
+    file.flush()
     new.rename(session)
     while not (folder / "stopped").exists():
         time.sleep(0.02)
@@ -250,16 +253,33 @@ def test_tailscale_serve_reports_a_daemon_that_is_not_running(tailscale: FakeTai
         TailscaleServe(TARGET)
 
 
-@pytest.mark.usefixtures("tailscale")
 def test_tailscale_serve_reports_a_program_that_does_not_answer(
-    monkeypatch: pytest.MonkeyPatch,
+    tailscale: FakeTailscale, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def time_out(*_args: object, **_kwargs: object) -> None:
-        raise subprocess.TimeoutExpired("tailscale", 20)
-
-    monkeypatch.setattr(subprocess, "run", time_out)
+    monkeypatch.setattr(tailscale_module, "_ANSWER_TIMEOUT_SECONDS", 0.1)
+    (tailscale.folder / "silent").touch()
     with pytest.raises(TailscaleError, match="doesn't answer"):
         TailscaleServe(TARGET)
+
+
+def test_tailscale_serve_reports_a_start_without_an_answer(
+    tailscale: FakeTailscale, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tailscale_module, "_START_TIMEOUT_SECONDS", 0.5)
+    (tailscale.folder / "slow").touch()
+    with pytest.raises(TailscaleError, match="can't serve the catalog: it doesn't answer"):
+        TailscaleServe(TARGET)
+
+
+def test_tailscale_serve_ignores_modules_in_the_current_directory(
+    tailscale: FakeTailscale, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "signal.py").write_text("raise SystemExit('imported')")
+    monkeypatch.chdir(tmp_path)
+    serve = TailscaleServe(TARGET)
+    entry = tailscale.served()
+    serve.stop()
+    assert entry is not None
 
 
 def test_tailscale_serve_reports_why_tailscale_refuses(tailscale: FakeTailscale) -> None:
@@ -351,7 +371,7 @@ def test_tailscale_serve_keep_running_returns_after_a_tailscale_update(
         task = asyncio.create_task(serve.keep_running())
         removed = tailscale.program.rename(tailscale.folder / "removed")
         tailscale.stopped.touch()
-        lost = await _wait_for_output(capsys, "Trying again.")
+        lost = await _wait_for_output(capsys, "trying again:")
         removed.rename(tailscale.program)
         await asyncio.sleep(0.3)
         tailscale.write_config(config)
@@ -366,14 +386,41 @@ def test_tailscale_serve_keep_running_returns_after_a_tailscale_update(
     serve.stop()
 
     assert "Tailscale can't be started" in lost
-    assert "Trying again." not in back
+    # Another problem is told too, but only once, not at each of the attempts.
+    assert back.count("trying again:") == back.count("Tailscale isn't running") == 1
     assert entry is not None
     assert tailscale.has_ended()
 
 
-@pytest.mark.parametrize("is_started", [False, True])
+def test_tailscale_serve_keep_running_tries_again_after_any_error(
+    tailscale: FakeTailscale,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(tailscale_module, "_CHECK_INTERVAL_SECONDS", 0.05)
+
+    def fail() -> None:
+        raise OSError("No space left on device")
+
+    async def restart(serve: TailscaleServe) -> None:
+        serve_again = serve._start
+        monkeypatch.setattr(serve, "_start", fail)
+        task = asyncio.create_task(serve.keep_running())
+        tailscale.stopped.touch()
+        await _wait_for_output(capsys, "trying again: No space left on device\n")
+        tailscale.stopped.unlink()
+        monkeypatch.setattr(serve, "_start", serve_again)
+        await _wait_for_output(capsys, "Reachable over Tailscale again")
+        task.cancel()
+
+    serve = TailscaleServe(TARGET)
+    asyncio.run(restart(serve))
+    serve.stop()
+
+
+@pytest.mark.parametrize("moment", ["status", "port", "serve"])
 def test_tailscale_serve_stop_ends_a_restart(
-    tailscale: FakeTailscale, monkeypatch: pytest.MonkeyPatch, is_started: bool
+    tailscale: FakeTailscale, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
     monkeypatch.setattr(tailscale_module, "_CHECK_INTERVAL_SECONDS", 0.05)
     started = tailscale.folder / "started"
@@ -384,16 +431,23 @@ def test_tailscale_serve_stop_ends_a_restart(
         return not has_stopped.wait(10)
 
     async def stop_during_restart(serve: TailscaleServe) -> None:
-        (tailscale.folder / "slow").touch()
         started.unlink()
-        if not is_started:
-            monkeypatch.setattr(tailscale_module, "_has_local_server", wait_for_stop)
         tailscale.stopped.touch()
         assert serve._process is not None
         serve._process.wait(10)
         tailscale.stopped.unlink()
+        if moment == "status":
+            (tailscale.folder / "silent").touch()
+        elif moment == "port":
+            monkeypatch.setattr(tailscale_module, "_has_local_server", wait_for_stop)
+        else:
+            (tailscale.folder / "slow").touch()
         task = asyncio.create_task(serve.keep_running())
-        await asyncio.to_thread(_wait_until, started.exists if is_started else is_choosing.is_set)
+        if moment == "status":
+            await asyncio.sleep(0.5)
+        else:
+            condition = is_choosing.is_set if moment == "port" else started.exists
+            await asyncio.to_thread(_wait_until, condition)
         task.cancel()
         serve.stop()
         has_stopped.set()
@@ -402,10 +456,10 @@ def test_tailscale_serve_stop_ends_a_restart(
     begin = time.monotonic()
     asyncio.run(stop_during_restart(serve))
     duration_s = time.monotonic() - begin
-    (tailscale.folder / "slow").unlink()
+    (tailscale.folder / "silent").unlink(missing_ok=True)
 
-    assert duration_s < 10
-    assert started.exists() == is_started
+    assert duration_s < 8
+    assert started.exists() == (moment == "serve")
     assert tailscale.has_ended()
 
 

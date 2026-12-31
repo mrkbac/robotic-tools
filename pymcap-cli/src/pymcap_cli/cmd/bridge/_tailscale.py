@@ -30,12 +30,12 @@ _ANSWER_TIMEOUT_SECONDS = 10.0
 _CHECK_INTERVAL_SECONDS = 5.0
 
 _STATE_PROBLEMS = {
-    "NeedsLogin": "Tailscale isn't signed in. Run `tailscale up`, then start again.",
+    "NeedsLogin": "Tailscale isn't signed in. Run `tailscale up`.",
     "NeedsMachineAuth": (
         "This machine still needs approval in your Tailscale network: "
         "https://login.tailscale.com/admin/machines"
     ),
-    "Stopped": "Tailscale is turned off. Run `tailscale up`, then start again.",
+    "Stopped": "Tailscale is turned off. Run `tailscale up`.",
 }
 
 # Tailscale drops the entry as soon as `tailscale serve` ends. This process ends it when its input
@@ -90,61 +90,13 @@ def _find_program() -> str:
         program = _MACOS_APP_PROGRAM
     if program is None:
         raise TailscaleError(
-            "Tailscale isn't installed. Get it from https://tailscale.com/download and sign in, "
-            "then start again."
+            "Tailscale isn't installed. Get it from https://tailscale.com/download and sign in."
         )
     return program
 
 
-def _run(program: str, *args: str) -> str:
-    try:
-        result = subprocess.run(  # noqa: S603
-            [program, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=_ANSWER_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise TailscaleError("Tailscale doesn't answer.") from None
-    except OSError as exc:  # such as during an update
-        raise TailscaleError(f"Tailscale can't be started: {exc}") from None
-    if result.returncode != 0:
-        raise TailscaleError(f"Tailscale isn't running: {result.stderr.strip()}")
-    return result.stdout
-
-
 def _unexpected_answer(answer: str) -> TailscaleError:
     return TailscaleError(f"Tailscale gave an unexpected answer: {answer[:200]!r}")
-
-
-def _read_status(program: str) -> _Status:
-    answer = _run(program, "status", "--json")
-    try:
-        status: _Status = json.loads(answer)
-    except ValueError:
-        raise _unexpected_answer(answer) from None
-    state = status["BackendState"]
-    if state != "Running":
-        raise TailscaleError(
-            _STATE_PROBLEMS.get(state, f"Tailscale isn't connected yet (state: {state}).")
-        )
-    if not status.get("CertDomains"):
-        raise TailscaleError(
-            "HTTPS certificates are off in your Tailscale network. Turn on MagicDNS and "
-            "HTTPS Certificates at https://login.tailscale.com/admin/dns, then start again."
-        )
-    return status
-
-
-def _read_serve_config(program: str) -> _ServeConfig:
-    answer = _run(program, "serve", "status", "--json")
-    try:
-        config: _ServeConfig = json.loads(answer)
-    except ValueError:
-        raise _unexpected_answer(answer) from None
-    return config
 
 
 def _used_ports(config: _ServeConfig) -> Iterator[int]:
@@ -164,18 +116,6 @@ def _has_local_server(address: str, port: int) -> bool:
             return True
     except OSError:
         return False
-
-
-def _choose_port(program: str, address: str) -> int:
-    used = set(_used_ports(_read_serve_config(program)))
-    for port in _HTTPS_PORTS:
-        if port not in used and not _has_local_server(address, port):
-            return port
-    ports = ", ".join(map(str, _HTTPS_PORTS))
-    raise TailscaleError(
-        f"The ports {ports} of this machine are all in use. "
-        "`tailscale serve status` shows what Tailscale serves."
-    )
 
 
 def _is_serving(config: _ServeConfig, address: str, target: str) -> bool:
@@ -201,10 +141,73 @@ class TailscaleServe:
         self._process: subprocess.Popen[bytes] | None = None
         self.url = self._start()
 
+    def _run(self, *args: str) -> str:
+        deadline = time.monotonic() + _ANSWER_TIMEOUT_SECONDS
+        try:
+            with subprocess.Popen(  # noqa: S603
+                [self._program, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ) as process:
+                while True:
+                    try:
+                        answer, problem = process.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if self._is_stopping.is_set() or time.monotonic() > deadline:
+                            process.kill()
+                            raise TailscaleError("Tailscale doesn't answer.") from None
+        except OSError as exc:  # such as during an update
+            raise TailscaleError(f"Tailscale can't be started: {exc}") from None
+        if process.returncode != 0:
+            raise TailscaleError(f"Tailscale isn't running: {problem.strip()}")
+        return answer
+
+    def _read_status(self) -> _Status:
+        answer = self._run("status", "--json")
+        try:
+            status: _Status = json.loads(answer)
+        except ValueError:
+            raise _unexpected_answer(answer) from None
+        state = status["BackendState"]
+        if state != "Running":
+            raise TailscaleError(
+                _STATE_PROBLEMS.get(state, f"Tailscale isn't connected yet (state: {state}).")
+            )
+        if not status.get("CertDomains"):
+            raise TailscaleError(
+                "HTTPS certificates are off in your Tailscale network. Turn on MagicDNS and "
+                "HTTPS Certificates at https://login.tailscale.com/admin/dns."
+            )
+        return status
+
+    def _read_serve_config(self) -> _ServeConfig:
+        answer = self._run("serve", "status", "--json")
+        try:
+            config: _ServeConfig = json.loads(answer)
+        except ValueError:
+            raise _unexpected_answer(answer) from None
+        return config
+
+    def _choose_port(self, address: str) -> int:
+        used = set(_used_ports(self._read_serve_config()))
+        for port in _HTTPS_PORTS:
+            if port not in used and not _has_local_server(address, port):
+                return port
+        ports = ", ".join(map(str, _HTTPS_PORTS))
+        raise TailscaleError(
+            f"The ports {ports} of this machine are all in use. "
+            "`tailscale serve status` shows what Tailscale serves."
+        )
+
     def _start(self) -> str:
-        this_machine = _read_status(self._program)["Self"]
+        this_machine = self._read_status()["Self"]
         host = this_machine["DNSName"].rstrip(".")
-        port = _choose_port(self._program, this_machine["TailscaleIPs"][0])
+        port = self._choose_port(this_machine["TailscaleIPs"][0])
         with tempfile.TemporaryFile() as output:
             with self._process_lock:
                 if self._is_stopping.is_set():
@@ -212,6 +215,7 @@ class TailscaleServe:
                 process = subprocess.Popen(  # noqa: S603
                     [
                         sys.executable,
+                        "-I",  # else it would import modules from the current directory
                         "-c",
                         _GUARD,
                         self._program,
@@ -233,7 +237,7 @@ class TailscaleServe:
                     if self._is_stopping.wait(0.1):
                         break
                     is_serving = _is_serving(
-                        _read_serve_config(self._program), f"{host}:{port}", self._target
+                        self._read_serve_config(), f"{host}:{port}", self._target
                     )
             finally:
                 if not is_serving:
@@ -242,26 +246,29 @@ class TailscaleServe:
             if not is_serving:
                 output.seek(0)
                 reason = output.read().decode(errors="replace").strip()
+                reason = reason or "it doesn't answer"
                 raise TailscaleError(f"Tailscale can't serve the catalog: {reason}")
         return f"https://{host}/" if port == 443 else f"https://{host}:{port}/"
 
     async def keep_running(self) -> None:
         """Start again whenever Tailscale restarted, such as after an update."""
-        has_warned = False
+        last_problem = ""
         while True:
             await asyncio.sleep(_CHECK_INTERVAL_SECONDS)
             if self._process is not None and self._process.poll() is None:
                 continue
             try:
                 url = await asyncio.to_thread(self._start)
-            except TailscaleError as exc:
-                if not has_warned:
+            except Exception as exc:  # noqa: BLE001 - nobody else would try again
+                if str(exc) != last_problem:
+                    last_problem = str(exc)
                     console.print(
-                        f"[yellow]Warning:[/] {escape(str(exc))} Trying again.", soft_wrap=True
+                        "[yellow]Not reachable over Tailscale, trying again:[/] "
+                        f"{escape(last_problem or repr(exc))}",
+                        soft_wrap=True,
                     )
-                    has_warned = True
                 continue
-            has_warned = False
+            last_problem = ""
             if url == self.url:
                 console.print(f"[green]Reachable over Tailscale again at[/] [bold]{url}[/]")
             else:

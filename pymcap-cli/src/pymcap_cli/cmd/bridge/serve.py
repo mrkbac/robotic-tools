@@ -539,7 +539,7 @@ def serve(
             finally:
                 if tailscale_serve is not None and tailscale_task is not None:
                     tailscale_task.cancel()
-                    # The event loop waits for a restart that is under way, and this ends it.
+                    # The event loop waits for a restart that is under way, which this ends.
                     tailscale_serve.stop()
                 try:
                     await _stop_library_server(
