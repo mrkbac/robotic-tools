@@ -129,8 +129,8 @@ def check_unchanged(path: Path, fingerprint: str) -> None:
 
 def _run_previews(job: _Job, version: int, store: Path) -> _Outcome:
     started = time.monotonic()
-    fields = make_previews(job.path, job.fingerprint, version, store)
-    check_unchanged(job.path, job.fingerprint)
+    verify = partial(check_unchanged, job.path, job.fingerprint)
+    fields = make_previews(job.path, job.fingerprint, version, store, verify=verify)
     return _Outcome(fields, time.monotonic() - started)
 
 
@@ -680,8 +680,10 @@ class CatalogIndex:
             summary = summaries[file.content.id]
             fields: dict[str, JsonValue] = {"messages": summary.message_count}
             if summary.message_count:
-                fields["start"] = ns_to_rfc3339(summary.start_time_ns)
-                fields["end"] = ns_to_rfc3339(summary.end_time_ns)
+                if summary.start_time_ns is not None:
+                    fields["start"] = ns_to_rfc3339(summary.start_time_ns)
+                if summary.end_time_ns is not None:
+                    fields["end"] = ns_to_rfc3339(summary.end_time_ns)
             fields.update(previews.get(file.fingerprint, {}))
             topics = topic_sets.setdefault(summary.topics, summary.topics)
             listed[path] = _CachedRecording(file, ListedRecording(fields, topics))

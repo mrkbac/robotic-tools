@@ -308,9 +308,9 @@ def test_recording_indexer_embeds_after_all_previews_and_only_once(
     make_previews = catalog_index_module.make_previews
     embed_recording = images_module.embed_recording
 
-    def record_previews(path: Path, *args):
+    def record_previews(path: Path, *args, **kwargs):
         steps.append(("previews", path.stem))
-        return make_previews(path, *args)
+        return make_previews(path, *args, **kwargs)
 
     def record_embedding(path: Path, *args):
         steps.append(("image search", path.stem))
