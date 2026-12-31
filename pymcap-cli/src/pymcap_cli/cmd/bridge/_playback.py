@@ -24,6 +24,7 @@ from small_mcap import (
 )
 
 from pymcap_cli.cmd.bridge._live_status import show_live_status
+from pymcap_cli.cmd.bridge._schema_text import schema_data_to_text
 from pymcap_cli.cmd.bridge._shared import console
 from pymcap_cli.core.input_handler import open_input
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths
@@ -110,6 +111,7 @@ class PlaybackChannel:
     schema_name: str
     schema_encoding: str
     schema_text: str
+    """As the Foxglove WebSocket protocol sends it: base64 for a binary schema encoding."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,7 +342,7 @@ class PlaybackTransformPlan(Protocol):
 
 def _playback_channel(schema: Schema | None, channel: Channel) -> PlaybackChannel:
     try:
-        schema_text = "" if schema is None else schema.data.decode("utf-8")
+        schema_text = "" if schema is None else schema_data_to_text(schema.encoding, schema.data)
     except UnicodeDecodeError as exc:
         raise PlaybackError(
             f"Schema for topic {channel.topic!r} is not UTF-8 and cannot be advertised"

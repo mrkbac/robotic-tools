@@ -106,6 +106,11 @@ User-facing notes for releases.
   the current Digitalis web app opens all of its files together.
 - Two files for the same split of a ROS 2 bag no longer break the list of recordings in
   `bridge serve`. They are listed one by one.
+- `bridge serve` and `bridge play` now play recordings with protobuf, FlatBuffers, and Cap'n Proto
+  topics. They failed with "Schema for topic ... is not UTF-8".
+- `bridge record` stores binary schemas such as protobuf as they are. It stored the base64
+  text that the server sends, which made those topics unreadable.
+  Record such topics again: `bridge serve` and `bridge play` no longer replay the old files.
 
 ### robo-ws-bridge
 

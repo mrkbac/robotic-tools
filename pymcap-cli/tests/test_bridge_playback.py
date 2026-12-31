@@ -1827,6 +1827,58 @@ def test_bridge_server_sink_sends_recorded_timestamp_and_time(
     assert 123 in times
 
 
+@pytest.mark.parametrize(
+    ("encoding", "schema_encoding", "schema_data", "expected"),
+    [
+        ("protobuf", "protobuf", b"\x0a\xff\x00", "Cv8A"),
+        ("protobuf", "protobuf", b"text", "dGV4dA=="),
+        ("flatbuffer", "flatbuffer", b"\x0a\xff\x00", "Cv8A"),
+        ("capnproto", "capnproto", b"\x0a\xff\x00", "Cv8A"),
+        ("json", "jsonschema", b"{}", "{}"),
+        ("cdr", "ros2msg", b"string data", "string data"),
+    ],
+)
+def test_bridge_server_sink_advertises_binary_schemas_as_base64(
+    tmp_path: Path, encoding: str, schema_encoding: str, schema_data: bytes, expected: str
+) -> None:
+    path = tmp_path / "input.mcap"
+    _write_mcap(
+        path,
+        "/imu",
+        [(1, b"payload")],
+        schema_data=schema_data,
+        schema_encoding=schema_encoding,
+        message_encoding=encoding,
+    )
+    prepared = prepare_playback([str(path)], MessageFilterOptions.from_args())
+    port = _free_port()
+
+    async def advertised_channels() -> list[dict[str, str]]:
+        sink = BridgeServerPlaybackSink("127.0.0.1", port)
+        await sink.start(prepared.channels)
+        try:
+            async with connect(
+                f"ws://127.0.0.1:{port}", subprotocols=["foxglove.websocket.v1"]
+            ) as websocket:
+                await websocket.recv()
+                return json.loads(await websocket.recv())["channels"]
+        finally:
+            await sink.close()
+
+    (channel,) = asyncio.run(advertised_channels())
+    assert channel["encoding"] == encoding
+    assert channel["schemaEncoding"] == schema_encoding
+    assert channel["schema"] == expected
+
+
+def test_prepare_playback_refuses_a_text_schema_that_is_not_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "input.mcap"
+    _write_mcap(path, "/imu", [(1, b"payload")], schema_data=b"\xff", schema_encoding="ros2msg")
+
+    with pytest.raises(PlaybackError, match="Schema for topic '/imu' is not UTF-8"):
+        prepare_playback([str(path)], MessageFilterOptions.from_args())
+
+
 def test_bridge_server_sink_advances_clock_without_subscriptions(
     tmp_path: Path,
 ) -> None:
