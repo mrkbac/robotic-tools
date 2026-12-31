@@ -1214,8 +1214,7 @@ uvx "pymcap-cli[bridge,video,image-search]" bridge serve /data/recordings
 curl "http://localhost:8767/search?q=a+bicycle&limit=5"
 ```
 
-Each hit has the recording, the camera topic, the time, and the link of a picture. In a ROS 2 bag it
-is a time of the whole recording. The
+Each hit has the recording, the camera topic, the time, and the link of a picture. The
 background process looks at one frame of every camera each 2 seconds, after it has made all the
 previews, and skips frames in which nothing changed. On 4 CPU cores that takes about 4 minutes
 per hour of one camera. An NVIDIA GPU is used if `onnxruntime` supports it, and an Intel
