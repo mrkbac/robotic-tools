@@ -1216,7 +1216,8 @@ Each hit has the recording, the camera topic, the time, and the link of a pictur
 background process looks at one frame of every camera each 2 seconds, after it has made all the
 previews, and skips frames in which nothing changed. On 4 CPU cores that takes about 4 minutes
 per hour of one camera. An NVIDIA GPU is used if `onnxruntime` supports it, and an Intel
-one with `--with onnxruntime-ep-openvino`. On a Mac the CPU is the faster choice. A GPU that computes
+one with `--with onnxruntime-ep-openvino`. On a Mac, `--with onnxruntime-ep-webgpu`
+uses the GPU, which leaves the CPU almost free. A GPU that computes
 wrong results is not used. `--image-search cpu` leaves the GPU alone, and `--image-search off`
 turns all of this off. Things that are in view for less than 2 seconds can be missed.
 
