@@ -122,12 +122,9 @@ def _searchable_topics(recording: McapFile) -> list[str]:
         if sensor_kind(summary.schemas.get(channel.schema_id)) is SensorKind.RAW_IMAGE
     }
     topics = camera_topics(recording)
-    # ROS's image_transport publishes the other forms of a raw topic below it.
-    return [
-        topic
-        for topic in topics
-        if topic not in raw or not any(other.startswith(f"{topic}/") for other in topics)
-    ]
+    # ROS's image_transport publishes the other forms of a raw topic right below it.
+    copied = {topic.rpartition("/")[0] for topic in topics if topic not in raw}
+    return [topic for topic in topics if topic not in raw or topic not in copied]
 
 
 def _read_frames(recording: McapFile) -> Iterator[CameraFrame]:

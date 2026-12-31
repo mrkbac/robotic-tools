@@ -79,11 +79,18 @@ def _picture(color: str, stripe: int) -> bytes:
     return buffer.getvalue()
 
 
-def _write(path: Path, frames: dict[str, list[str]], *, step_ns: int = 20 * _SECOND) -> None:
+def _write(
+    path: Path,
+    frames: dict[str, list[str]],
+    *,
+    step_ns: int = 20 * _SECOND,
+    chunk_size: int = 1,
+    use_chunking: bool = True,
+) -> None:
     """One picture of the color per step and camera topic."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=1)
+        writer = McapWriter(stream, chunk_size=chunk_size, use_chunking=use_chunking)
         writer.start()
         writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", _SCHEMA)
         for channel_id, (topic, colors) in enumerate(frames.items(), 1):
@@ -219,10 +226,47 @@ def test_catalog_server_search_posted_without_recordings_searches_all(
 
 @pytest.mark.parametrize(
     "body",
-    [b"", b"[]", b"{", b"{}", b'{"q": 1}', b'{"q": "\\ud83d"}', b'{"q": "red", "recordings": 1}'],
+    [
+        b"",
+        b"[]",
+        b"{",
+        b"{}",
+        b'{"q": 1}',
+        b'{"q": "\\ud83d"}',
+        b'{"q": "red", "recordings": 1}',
+        b'{"q": "red", "recordings": ["scene-1.mcap", 1]}',
+    ],
 )
 def test_catalog_server_search_rejects_bad_bodies(server: CatalogServer, body: bytes) -> None:
     assert _post(server, body)[0].status == 400
+
+
+@pytest.mark.parametrize("length", [str(10**9), "9" * 4500])
+def test_catalog_server_search_rejects_huge_bodies(server: CatalogServer, length: str) -> None:
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    connection.request("POST", "/search", headers={"Content-Length": length})
+
+    assert connection.getresponse().status == 413
+    connection.close()
+
+
+def test_catalog_server_search_links_another_picture_after_a_file_is_replaced(
+    server: CatalogServer, tmp_path: Path
+) -> None:
+    """Browsers keep the pictures, and the topic and time stay the same."""
+
+    def blue_hit() -> dict[str, str]:
+        _, body = _get(server, "/search?q=blue&limit=5")
+        return next(hit for hit in json.loads(body)["hits"] if hit["recording"] == "scene 1.mcap")
+
+    before = blue_hit()
+    _write(tmp_path / "recordings" / "scene 1.mcap", {"/CAM_FRONT": ["green", "blue"]})
+    _index(tmp_path / "recordings", tmp_path)
+
+    after = blue_hit()
+
+    assert (after["topic"], after["time"]) == (before["topic"], before["time"])
+    assert after["image"] != before["image"]
 
 
 def test_catalog_server_search_rejects_a_very_long_text(server: CatalogServer) -> None:
@@ -457,7 +501,13 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
         writer.start()
         writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", _SCHEMA)
         writer.add_schema(2, "foxglove.RawImage", "jsonschema", _SCHEMA)
-        topics = [("/CAM_FRONT", 2), ("/CAM_FRONT/compressed", 1), ("/CAM_FRONT_LEFT", 2)]
+        topics = [
+            ("/CAM_FRONT", 2),
+            ("/CAM_FRONT/compressed", 1),
+            ("/CAM_FRONT_LEFT", 2),
+            ("/CAM_BACK", 2),
+            ("/CAM_BACK/left", 2),
+        ]
         for channel_id, (topic, schema_id) in enumerate(topics, 1):
             writer.add_channel(channel_id, topic, "json", schema_id)
             writer.add_message(channel_id, _START_NS, b"{}", publish_time=_START_NS)
@@ -465,6 +515,8 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
 
     with McapFile.open(recording) as opened:
         assert sorted(images_module._searchable_topics(opened)) == [
+            "/CAM_BACK",
+            "/CAM_BACK/left",
             "/CAM_FRONT/compressed",
             "/CAM_FRONT_LEFT",
         ]
@@ -482,9 +534,13 @@ def test_embed_recording_ignores_the_gap_to_a_wrong_time(tmp_path: Path) -> None
     assert fields["frames"] == 2
 
 
-def test_embed_recording_takes_a_frame_every_two_seconds(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_chunking", [True, False])
+def test_embed_recording_takes_a_frame_every_two_seconds(
+    tmp_path: Path, use_chunking: bool
+) -> None:
     recording = tmp_path / "scene-1.mcap"
-    _write(recording, {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}, step_ns=_SECOND)
+    frames = {"/CAM_FRONT": ["red"] * 10, "/CAM_BACK": ["blue"]}
+    _write(recording, frames, step_ns=_SECOND, use_chunking=use_chunking)
 
     fields = images_module.embed_recording(
         recording, _fingerprint(recording), 1, tmp_path, "cpu", 1

@@ -180,6 +180,12 @@ class SensorSampler:
             if decoder is not None:
                 self._decoders[channel.id] = decoder
                 self._topics[channel.id] = channel.topic
+        counts = {} if summary.statistics is None else summary.statistics.channel_message_counts
+        self._messages_per_topic = max(
+            (counts.get(channel_id, 0) for channel_id in self._decoders), default=0
+        )
+        # Without chunks, or indexes in them, only reading everything tells what there is.
+        self._is_indexed = any(chunk.message_index_offsets for chunk in summary.chunk_indexes)
         self._chunks = [
             chunk
             for chunk in summary.chunk_indexes
@@ -198,10 +204,46 @@ class SensorSampler:
         self, interval_ns: int, stop: threading.Event | None = None
     ) -> Iterator[SensorSample]:
         """Like ``sample``, with about one per ``interval_ns`` and topic, fewer in long gaps."""
+        if not self._decoders:
+            return iter(())
+        if not self._is_indexed:
+            return self._read_every(interval_ns, stop)
         if not self._chunks:
             return iter(())
         timeline = _create_timeline(self._chunks, self._start_ns, self._end_ns)
-        return self.sample(max(1, math.ceil(sum(timeline.weights) / interval_ns)), stop)
+        count = max(1, math.ceil(sum(timeline.weights) / interval_ns))
+        if count > self._messages_per_topic:
+            # Also when a wrong time makes the recording seem years long.
+            return self._read_every(interval_ns, stop)
+        return self.sample(count, stop)
+
+    def _read_every(self, interval_ns: int, stop: threading.Event | None) -> Iterator[SensorSample]:
+        """Read all messages, and take the first usable one of each topic per ``interval_ns``."""
+        messages = self._recording.read_message(
+            lambda channel, _schema: channel.id in self._decoders,
+            start_time_ns=self._start_ns,
+            end_time_ns=self._end_ns + 1,
+        )
+        taken_ns: dict[str, int] = {}
+        for _schema, channel, message in messages:
+            if stop is not None and stop.is_set():
+                return
+            last_ns = taken_ns.get(channel.topic)
+            # In both directions, because without an index they come in the order of the file.
+            if last_ns is not None and abs(message.log_time - last_ns) < interval_ns:
+                continue
+            decoded = self._decode(channel.id, message.data)
+            if decoded is not None:
+                taken_ns[channel.topic] = message.log_time
+                yield SensorSample(channel.topic, message.log_time, decoded)
+
+    def _decode(self, channel_id: int, data: bytes | memoryview) -> SensorMessage | None:
+        """The message, or None if it can't be used."""
+        try:
+            decoded = self._decoders[channel_id](data)
+            return decoded if _is_usable(decoded) else None
+        except Exception:  # noqa: BLE001 - a damaged message must not cost the others
+            return None
 
     def sample(self, count: int, stop: threading.Event | None = None) -> Iterator[SensorSample]:
         """Up to ``count`` samples per topic, spread evenly over time and in time order per topic.
@@ -257,12 +299,8 @@ class SensorSampler:
             wanted = wanted_by_topic.get(channel.topic)
             if wanted is None or message.log_time < wanted[0]:
                 continue
-            try:
-                decoded = self._decoders[channel.id](message.data)
-                is_usable = _is_usable(decoded)
-            except Exception:  # noqa: BLE001, S112 - a damaged message must not cost the others
-                continue
-            if not is_usable:
+            decoded = self._decode(channel.id, message.data)
+            if decoded is None:
                 continue
             while wanted and wanted[0] <= message.log_time:
                 wanted.popleft()

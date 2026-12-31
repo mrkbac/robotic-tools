@@ -123,10 +123,11 @@ def _create_search_request(
         raise ValueError(f"limit must be 1 to {_MAX_HITS}")
     if recordings is None:
         return _SearchRequest(text.strip(), limit, None)
-    if not isinstance(recordings, list):
-        raise ValueError("recordings must be a list of ids")  # noqa: TRY004 - bad request, not a bug
-    ids = frozenset(item for item in recordings if isinstance(item, str))
-    return _SearchRequest(text.strip(), limit, ids)
+    listed = recordings if isinstance(recordings, list) else [None]
+    ids = [item for item in listed if isinstance(item, str)]
+    if len(ids) < len(listed):
+        raise ValueError("recordings must be a list of ids")
+    return _SearchRequest(text.strip(), limit, frozenset(ids))
 
 
 class CatalogSearch:
@@ -158,7 +159,10 @@ class CatalogSearch:
         hits: list[JsonValue] = []
         for hit in searcher.search(wanted.text, wanted.limit, searchable):
             recording = ids[hit.fingerprint]
-            frame = urlencode({"topic": hit.topic, "time": hit.log_time_ns})
+            # The version is only for the browser's cache, for when the file is replaced.
+            frame = urlencode(
+                {"topic": hit.topic, "time": hit.log_time_ns, "version": hit.fingerprint}
+            )
             hits.append(
                 {
                     "recording": recording,
@@ -303,7 +307,8 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         if not length.isdecimal():
             self.send_error(HTTPStatus.LENGTH_REQUIRED)
             return
-        if int(length) > _MAX_SEARCH_BYTES:
+        # Python doesn't convert numbers of thousands of digits.
+        if len(length) > len(str(_MAX_SEARCH_BYTES)) or int(length) > _MAX_SEARCH_BYTES:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
         try:
