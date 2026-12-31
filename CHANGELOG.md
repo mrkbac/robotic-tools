@@ -88,6 +88,9 @@ User-facing notes for releases.
   It also finds files that end in `.MCAP`.
 - Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
   also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
+- `bridge serve --tailscale` makes the catalog reachable over HTTPS from your phone and the other
+  devices in your Tailscale network, but not from the internet, and prints a link and a QR code.
+  It leaves everything else that Tailscale serves alone and ends together with the command.
 - A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.
 - The Digitalis catalog of `bridge serve` now has previews and GPS tracks for ROS 1 and
   protobuf recordings, and previews of video (`CompressedVideo`) and raw images. Before, only

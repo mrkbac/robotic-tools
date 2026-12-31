@@ -1164,9 +1164,18 @@ follow consumers dynamically and pauses playback while no selected topic has one
 [Digitalis](https://digitalis.marko.im/), which reads the files directly from your machine.
 Use Chrome, Edge, or Firefox; Safari blocks a website from reading `http://localhost`.
 The catalog is on the next port after `--port` (8767 by default), and opening that
-address in a browser leads to it in Digitalis. From another device this needs HTTPS, which
-a proxy can add. For example, `tailscale serve --bg 8767` makes it available to your other devices at
-`https://<machine>.<tailnet>.ts.net/`.
+address in a browser leads to it in Digitalis. From another device this needs HTTPS.
+
+`bridge serve <folder> --tailscale` makes the catalog reachable over HTTPS from the other devices in your
+[Tailscale](https://tailscale.com/) network, such as your phone, and prints a link and a QR code
+to scan. It uses `tailscale serve`, so the internet can't reach it, and everyone your Tailscale rules
+allow can open it without a login. It takes port 443 of the machine's Tailscale name, or 8443 or 10443
+when that is in use, leaves everything else that Tailscale serves alone, and ends together with the
+command. Tailscale must be signed in on both devices, with
+[HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates) turned on. On Linux,
+run `sudo tailscale set --operator=$USER` once, unless you run the command as root. The very first link
+can take up to a minute to open while Tailscale gets the certificate, and Chrome may ask whether
+Digitalis may access devices on your local network, which it needs for this.
 
 `--port` itself serves a minimal recording launcher for Foxglove, which streams the
 recordings. Only this converts, filters, and paces messages, so with `--preset`, a filter

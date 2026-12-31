@@ -13,6 +13,7 @@ import pymcap_cli.cmd.bridge._library as library_module
 import pymcap_cli.cmd.bridge._shared as shared_module
 import pymcap_cli.cmd.bridge.serve as serve_module
 import pytest
+from pymcap_cli.cmd.bridge._tailscale import TailscaleError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -499,3 +500,71 @@ def test_serve_keeps_the_index_where_db_says(
     db_path = tmp_path / "store" / "index.sqlite"
     assert serve_module.serve([str(tmp_path)], db=db_path, no_browser=True) == 0
     assert db_paths == [db_path]
+
+
+class _TailscaleServe:
+    def __init__(self, target: str) -> None:
+        self.target = target
+        self.url = "https://recorder.example.ts.net/"
+        self.is_running = True
+
+    async def keep_running(self) -> None:
+        await asyncio.Event().wait()
+
+    def stop(self) -> None:
+        self.is_running = False
+
+
+@pytest.mark.parametrize(
+    ("host", "target"),
+    [
+        (None, "http://127.0.0.1:9091"),
+        ("", "http://localhost:9091"),
+        ("::", "http://[::1]:9091"),
+        ("192.168.1.50", "http://192.168.1.50:9091"),
+    ],
+)
+def test_serve_tailscale_links_to_the_catalog_until_it_ends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str | None,
+    target: str,
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+    created: list[_TailscaleServe] = []
+
+    def create(target: str) -> _TailscaleServe:
+        created.append(_TailscaleServe(target))
+        return created[-1]
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(serve_module, "TailscaleServe", create)
+
+    arguments = {} if host is None else {"host": [host]}
+    assert (
+        serve_module.serve([str(tmp_path)], port=9090, tailscale=True, no_browser=True, **arguments)
+        == 0
+    )
+
+    assert [serve.target for serve in created] == [target]
+    assert not created[0].is_running
+    output = capsys.readouterr().out
+    assert "can open the catalog at https://recorder.example.ts.net/\n" in output
+
+
+def test_serve_tailscale_problem_ends_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "example.mcap").write_bytes(b"")
+
+    def fail(_target: str) -> None:
+        raise TailscaleError("Tailscale isn't signed in [test]")
+
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(serve_module, "TailscaleServe", fail)
+
+    assert serve_module.serve([str(tmp_path)], tailscale=True, no_browser=True) == 1
+    captured = capsys.readouterr()
+    assert "Error: Tailscale isn't signed in [test]" in captured.err
+    assert "Serving" not in captured.out

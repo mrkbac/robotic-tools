@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Protocol
 
 from cyclopts import Parameter
+from rich.markup import escape
 from robo_ws_bridge import (
     BridgeConnection,
     ConnectionState,
@@ -35,6 +36,7 @@ from pymcap_cli.cmd._cli_options import (
     OptionalPointCloudSortFieldOption,
     ServerPortOption,
     StartTimeOption,
+    TailscaleOption,
     TopicOption,
 )
 from pymcap_cli.cmd._message_filter_options import create_message_filter
@@ -66,6 +68,7 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
     resolve_playback_transform_config,
 )
 from pymcap_cli.cmd.bridge._shared import console, create_digitalis_url, display_hosts
+from pymcap_cli.cmd.bridge._tailscale import TailscaleError, TailscaleServe, print_link
 from pymcap_cli.cmd.bridge.play import LoopOption, SpeedOption
 from pymcap_cli.core.background_process import default_background_cores
 from pymcap_cli.core.message_filter import MessageFilterOptions
@@ -383,6 +386,7 @@ def serve(
     index_cores: IndexCoresOption = None,
     image_search: ImageSearchOption = "auto",
     db: IndexDbOption = None,
+    tailscale: TailscaleOption = False,
     no_browser: NoBrowserOption = False,
 ) -> int:
     """Host MCAP files or a recording directory for Digitalis and Foxglove clients.
@@ -402,6 +406,7 @@ def serve(
     pymcap-cli bridge serve part1.mcap part2.mcap --speed 2 --loop
     pymcap-cli bridge serve /data/recordings --port 9090
     pymcap-cli bridge serve recording.mcap --host 0.0.0.0 --port 8766
+    pymcap-cli bridge serve /data/recordings --tailscale
     ```
     """
     if not 1 <= port <= 65535:
@@ -486,6 +491,8 @@ def serve(
             image_search=image_search_device,
         )
 
+        tailscale_serve: TailscaleServe | None = None
+
         async def run_library() -> None:
             nonlocal was_stopped
             await library_server.start()
@@ -501,6 +508,8 @@ def serve(
             digitalis_url = create_digitalis_url({"catalog": catalog_url})
             console.print(f"  [bold]{digitalis_url}[/]", soft_wrap=True)
             console.print(f"  [dim]Index: {catalog_server.index.db_path}[/]", soft_wrap=True)
+            if tailscale_serve is not None:
+                print_link(tailscale_serve.url)
             if resolved_host not in {"127.0.0.1", "::1", "localhost"}:
                 console.print(
                     "[yellow]Warning:[/] Foxglove playback sessions and the catalog's file "
@@ -535,6 +544,9 @@ def serve(
                 installed_signals.append(signal_number)
             serve_task = asyncio.create_task(library_server.serve_forever())
             stop_task = asyncio.create_task(stop_requested.wait())
+            tailscale_task = (
+                asyncio.create_task(tailscale_serve.keep_running()) if tailscale_serve else None
+            )
             try:
                 done, _pending = await asyncio.wait(
                     (serve_task, stop_task),
@@ -545,6 +557,10 @@ def serve(
                 else:
                     was_stopped = True
             finally:
+                if tailscale_serve is not None and tailscale_task is not None:
+                    tailscale_task.cancel()
+                    # The event loop waits for a restart that is under way, which this ends.
+                    tailscale_serve.stop()
                 try:
                     await _stop_library_server(
                         library_server,
@@ -559,8 +575,13 @@ def serve(
                         )
 
         try:
+            if tailscale:
+                catalog_host = display_hosts(resolved_host)[0]
+                tailscale_serve = TailscaleServe(f"http://{catalog_host}:{catalog_server.port}")
             asyncio.run(run_library())
         finally:
+            if tailscale_serve is not None:
+                tailscale_serve.stop()
             catalog_server.shutdown()
             catalog_server.server_close()
         if was_stopped:
@@ -573,6 +594,9 @@ def serve(
             "plus image or draco when explicitly requested.\n"
             f"Missing: {missing}"
         )
+        return 1
+    except TailscaleError as exc:
+        ERR.print(f"[red]Error:[/] {escape(str(exc))}", soft_wrap=True)
         return 1
     except (PlaybackError, OSError, ValueError) as exc:
         ERR.print(f"[red]Error:[/] {exc}")

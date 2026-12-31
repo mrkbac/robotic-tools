@@ -224,6 +224,19 @@ IndexCoresOption = Annotated[
         ),
     ),
 ]
+TailscaleOption = Annotated[
+    bool,
+    Parameter(
+        name=["--tailscale"],
+        negative="",
+        group=SERVER_GROUP,
+        help=(
+            "Make the Digitalis catalog reachable over HTTPS from the other devices in your "
+            "Tailscale network, but not from the internet, and print its link and QR code. "
+            "It ends together with this command."
+        ),
+    ),
+]
 ImageSearchOption = Annotated[
     Literal["auto", "cpu", "gpu", "off"],
     Parameter(

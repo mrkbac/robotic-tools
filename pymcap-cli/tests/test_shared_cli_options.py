@@ -453,3 +453,11 @@ def test_bridge_proxy_shows_webtransport_options(capsys: pytest.CaptureFixture[s
         "--webtransport-key",
     ):
         assert option in output
+
+
+def test_bridge_serve_shows_tailscale_option(capsys: pytest.CaptureFixture[str]) -> None:
+    output = _help(capsys, "bridge", "serve")
+    assert "--tailscale" in output
+    assert "--no-tailscale" not in output
+    normalized = " ".join(output.replace("│", " ").split())
+    assert "but not from the internet" in normalized
