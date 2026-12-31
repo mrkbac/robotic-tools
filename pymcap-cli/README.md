@@ -1202,7 +1202,8 @@ Foxglove schemas: `NavSatFix` and `LocationFix`, compressed and raw images, and
 include video.
 
 A ROS 2 bag, meaning a folder `<name>` with files such as `<name>_0.mcap` and `<name>_1.mcap`, is one
-recording with the name of the folder. Digitalis opens all of its files on one timeline.
+recording with the name of the folder. The current Digitalis web app opens all of its files on one
+timeline, an older version only the first file.
 
 A background process keeps this catalog up to date while the server runs: it looks for new,
 changed, moved, and deleted recordings about every 30 seconds, waits until a recording has not

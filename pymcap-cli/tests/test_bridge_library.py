@@ -438,7 +438,24 @@ def test_recording_library_never_follows_a_link_of_a_bag_to_the_outside(
     assert library.find_file("scene/scene_3.mcap") is None
 
 
-def test_recording_library_files_leaves_out_a_selected_bag_that_changed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("is_selected", [False, True])
+def test_recording_library_counts_a_file_that_two_splits_share_once(
+    tmp_path: Path, is_selected: bool
+) -> None:
+    bag = tmp_path / "scene"
+    _write_mcap(bag / "scene_0.mcap", "/first", 1, b"first")
+    (bag / "scene_1.mcap").symlink_to(bag / "scene_0.mcap")
+
+    library = RecordingLibrary.from_paths((bag,)) if is_selected else RecordingLibrary(tmp_path)
+
+    expected = (_recording_file(tmp_path, "scene", "scene/scene_0.mcap"),)
+    assert library.files() == expected
+    assert library.find_recording("scene") == expected
+
+
+def test_recording_library_files_leaves_out_a_selected_bag_that_changed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     for split in (0, 1):
         _write_mcap(tmp_path / "scene" / f"scene_{split}.mcap", "/first", 1, b"first")
     library = RecordingLibrary.from_paths((tmp_path / "scene",))
@@ -447,6 +464,9 @@ def test_recording_library_files_leaves_out_a_selected_bag_that_changed(tmp_path
     assert [file.path for file in library.files()] == ["scene/scene_0.mcap"]
     _write_mcap(tmp_path / "scene" / "scene_0.zstd.mcap", "/first", 1, b"first")
     assert library.files() == ()
+    assert library.files() == ()
+    assert len(caplog.messages) == 1
+    assert "multiple files for split 0" in caplog.messages[0]
 
 
 def test_library_ui_always_uses_foxglove_desktop_deep_link() -> None:

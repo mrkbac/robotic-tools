@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import re
@@ -58,6 +59,8 @@ if TYPE_CHECKING:
     from pymcap_cli.cmd.bridge._playback_transforms import PlaybackTransformConfig
     from pymcap_cli.core.message_filter import MessageFilterOptions
     from pymcap_cli.index.derived import JsonValue
+
+logger = logging.getLogger(__name__)
 
 _MAX_FILES_PER_SESSION = 32
 _PLAYBACK_STATUS_ID = "playback"
@@ -448,6 +451,7 @@ class RecordingLibrary:
         self._details_cache: dict[
             str, tuple[tuple[tuple[str, int, int], ...], RecordingDetails | None]
         ] = {}
+        self._reported_bags: set[Path] = set()
 
     @classmethod
     def from_paths(cls, paths: tuple[Path, ...]) -> Self:
@@ -501,7 +505,7 @@ class RecordingLibrary:
         return tuple(
             file
             for recording, path in self._selected.paths.items()
-            for file in _read_recording(recording, path, path)
+            for file in self._read_recording(recording, path, path)
         )
 
     def find_recording(self, recording: str) -> tuple[RecordingFile, ...]:
@@ -510,7 +514,30 @@ class RecordingLibrary:
             path = self.resolve([recording])[0]
         except (ValueError, OSError):
             return ()
-        return _read_recording(recording, path, self.root if self._selected is None else path)
+        return self._read_recording(recording, path, self.root if self._selected is None else path)
+
+    def _read_recording(
+        self, recording: str, path: Path, folder: Path
+    ) -> tuple[RecordingFile, ...]:
+        """The files of the recording at ``path``, a file or a ROS 2 bag, without deleted ones.
+
+        A bag's links to files outside ``folder`` are left out.
+        """
+        if not path.is_dir():
+            return _read_files(recording, {recording: path})
+        try:
+            splits = find_bag_splits(path)
+        except ValueError as exc:  # by now it has two files for one split
+            if path not in self._reported_bags:
+                self._reported_bags.add(path)
+                logger.warning("Left out a recording: %s", exc)
+            return ()
+        files: dict[Path, str] = {}
+        for split in splits:
+            file = Path(os.path.realpath(split))
+            if file.is_relative_to(folder):
+                files.setdefault(file, f"{recording}/{split.name}")  # another split can link to it
+        return _read_files(recording, {name: file for file, name in files.items()})
 
     def find_file(self, logical_path: str) -> Path | None:
         """Where the file with this ``path`` is."""
@@ -572,16 +599,17 @@ class RecordingLibrary:
                 with suppress(ValueError):  # two files for one split, listed as they are
                     splits = find_bag_splits(Path(directory))
                 bag = _logical_path(directory, prefix)
-                in_bag = tuple(
-                    RecordingFile(
-                        bag, f"{bag}/{split.name}", path, stats.st_size, stats.st_mtime_ns
-                    )
-                    for split in splits
-                    if (stats := found.get(path := os.path.realpath(split))) is not None
-                )
+                in_bag: dict[str, RecordingFile] = {}
+                for split in splits:
+                    path = os.path.realpath(split)
+                    stats = found.get(path)
+                    if stats is not None and path not in in_bag:  # another split can link to it
+                        in_bag[path] = RecordingFile(
+                            bag, f"{bag}/{split.name}", path, stats.st_size, stats.st_mtime_ns
+                        )
                 if in_bag:
-                    bag_files.update(file.file for file in in_bag)
-                    bags[bag] = in_bag
+                    bag_files.update(in_bag)
+                    bags[bag] = tuple(in_bag.values())
             for path, stats in found.items():
                 logical_path = _logical_path(path, prefix)
                 files[logical_path] = (
@@ -1267,22 +1295,6 @@ def _response(status: int, content_type: str, body: str) -> Response:
 
 def _json_response(status: int, body: Mapping[str, JsonValue]) -> Response:
     return _response(status, "application/json; charset=utf-8", json.dumps(body))
-
-
-def _read_recording(recording: str, path: Path, folder: Path) -> tuple[RecordingFile, ...]:
-    """The files of the recording at ``path``, a file or a ROS 2 bag, without deleted ones.
-
-    A bag's links to files outside ``folder`` are left out.
-    """
-    if not path.is_dir():
-        return _read_files(recording, {recording: path})
-    splits: list[Path] = []
-    with suppress(ValueError):  # by now it has two files for one split
-        splits = find_bag_splits(path)
-    files = {f"{recording}/{split.name}": Path(os.path.realpath(split)) for split in splits}
-    return _read_files(
-        recording, {name: file for name, file in files.items() if file.is_relative_to(folder)}
-    )
 
 
 def _read_files(recording: str, files: dict[str, Path]) -> tuple[RecordingFile, ...]:
