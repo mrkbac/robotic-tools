@@ -224,6 +224,17 @@ IndexCoresOption = Annotated[
         ),
     ),
 ]
+ImageSearchOption = Annotated[
+    Literal["auto", "cpu", "gpu", "off"],
+    Parameter(
+        name=["--image-search"],
+        group=SERVER_GROUP,
+        help=(
+            "Find recordings by what their cameras show. 'auto' uses the GPU if there is one, "
+            "'cpu' never does. Needs the image-search extra, and is off without it."
+        ),
+    ),
+]
 WebTransportOption = Annotated[
     bool,
     Parameter(

@@ -42,7 +42,7 @@ def ns_to_rfc3339(timestamp_ns: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanoseconds:09d}Z"
 
 
-def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
+def time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
     """Message time bounds, ignoring outlier chunk stamps (before 2000 or in the future)."""
     summary = recording.summary
     assert summary is not None
@@ -59,8 +59,8 @@ def _time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
     return (min(bounds), max(bounds)) if bounds else None
 
 
-def _camera_topics(recording: McapFile) -> list[str]:
-    """The busiest cameras, which skips low rate copies such as throttled streams.
+def camera_topics(recording: McapFile) -> list[str]:
+    """Topics with pictures that can be decoded, the busiest first.
 
     Raw images come last: they are often another copy of a compressed topic.
     """
@@ -80,7 +80,7 @@ def _camera_topics(recording: McapFile) -> list[str]:
             _, messages = ranks.get(channel.topic, (False, 0))
             is_raw = kind is SensorKind.RAW_IMAGE
             ranks[channel.topic] = (is_raw, messages - counts.get(channel.id, 0))
-    return sorted(ranks, key=lambda topic: (ranks[topic], topic))[:MAX_IMAGE_TOPICS]
+    return sorted(ranks, key=lambda topic: (ranks[topic], topic))
 
 
 def shorten_track(points: list[list[float]], count: int) -> list[list[float]]:
@@ -131,7 +131,8 @@ def _sample(
     """
     summary = recording.summary
     assert summary is not None
-    cameras = _camera_topics(recording) if has_previews else []
+    # The busiest skip low rate copies, such as throttled streams.
+    cameras = camera_topics(recording)[:MAX_IMAGE_TOPICS] if has_previews else []
     gps = {
         channel.topic
         for channel in summary.channels.values()
@@ -246,7 +247,7 @@ def make_previews(
             ZipFile(stream, "w") as frames,
             McapFile.open(path) as recording,
         ):
-            bounds = None if recording.summary is None else _time_bounds(recording, time.time_ns())
+            bounds = None if recording.summary is None else time_bounds(recording, time.time_ns())
             if bounds is not None:
                 url_prefix = f"previews/{fingerprint}/{version}"
                 has_previews = version % 10 > 0

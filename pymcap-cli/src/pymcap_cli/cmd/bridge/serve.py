@@ -25,6 +25,7 @@ from pymcap_cli.cmd._cli_options import (
     EarlyBailOption,
     EndTimeOption,
     ExcludeTopicOption,
+    ImageSearchOption,
     IndexCoresOption,
     IndexDbOption,
     NoBrowserOption,
@@ -130,6 +131,21 @@ def _library_root(files: list[str]) -> Path | None:
     if not candidate.is_dir() or find_bag_splits(candidate):
         return None
     return candidate
+
+
+def _resolve_image_search(
+    option: Literal["auto", "cpu", "gpu", "off"],
+) -> Literal["auto", "cpu", "gpu"] | None:
+    """The device to index images on, or None to leave image search off."""
+    from pymcap_cli.cmd.bridge._catalog_index import has_image_search  # noqa: PLC0415
+
+    if option == "off":
+        return None
+    if has_image_search():
+        return option
+    if option == "auto":
+        return None
+    raise ValueError("--image-search needs an extra: use pymcap-cli\\[bridge,image-search]")
 
 
 def _bind_host(host: str) -> str:
@@ -365,6 +381,7 @@ def serve(
     end: EndTimeOption = "",
     early_bail: EarlyBailOption = False,
     index_cores: IndexCoresOption = None,
+    image_search: ImageSearchOption = "auto",
     db: IndexDbOption = None,
     no_browser: NoBrowserOption = False,
 ) -> int:
@@ -440,6 +457,7 @@ def serve(
             RecordingLibraryServer,
         )
 
+        image_search_device = _resolve_image_search(image_search)
         library_root = _library_root(files)
         library = (
             RecordingLibrary(library_root)
@@ -465,6 +483,7 @@ def serve(
             port + 1 if 0 < port < 65535 else 0,
             (db or default_db_path()).expanduser(),
             index_cores=index_cores or default_background_cores(),
+            image_search=image_search_device,
         )
 
         async def run_library() -> None:
