@@ -1,6 +1,6 @@
 [project]
 name = "pymcap-cli"
-version = "0.37.0"
+version = "0.38.0"
 description = "High-performance Python CLI for MCAP file processing with advanced recovery, filtering, and optimization capabilities"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,12 +50,12 @@ all = ["pymcap-cli[video,pointcloud,plot,image,draco,bridge,xxhash]"]
 lite = ["pymcap-cli[image,draco,bridge,xxhash]"]
 bridge = [
     "pymcap-cli[xxhash]",
-    "robo-ws-bridge>=0.14.0",
+    "robo-ws-bridge>=0.15.0",
     "segno>=1.6.6",
 ]
 bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]
 bridge-proxy = ["pymcap-cli[bridge-codecs]"]
-draco = ["mcap-codec-support[draco]"]
+draco = ["mcap-codec-support[draco]>=0.21.0"]
 image = ["pillow>=10.0"]
 image-search = [
     "pymcap-cli[image]",
@@ -72,10 +72,10 @@ plot = [
 ]
 webtransport = ["pymcap-cli[bridge]", "robo-ws-bridge[webtransport]"]
 pointcloud = [
-    "mcap-codec-support[pointcloud]>=0.20.0",
+    "mcap-codec-support[pointcloud]>=0.21.0",
 ]
 video = [
-    "mcap-codec-support[video]>=0.20.0",
+    "mcap-codec-support[video]>=0.21.0",
 ]
 xxhash = ["xxhash>=3.0.0"]
 
