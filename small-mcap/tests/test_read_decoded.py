@@ -7,6 +7,7 @@ from small_mcap import (
     JSONDecoderFactory,
     JSONEncoderFactory,
     McapWriter,
+    read_message,
     read_message_decoded,
 )
 
@@ -122,3 +123,16 @@ def test_read_message_decoded_decoder_caching():
     assert len(decoded) == 5
     # Decoder should only be looked up once, then cached
     assert call_count == 1
+
+
+def test_readers_close_early() -> None:
+    buffer = _create_mcap_with_json_messages([{"id": 1}, {"id": 2}])
+    raw = read_message(buffer)
+    first = next(raw)
+    raw.close()
+    assert next(raw, None) is None
+
+    decoded = read_message_decoded([[first, first]], decoder_factories=[JSONDecoderFactory()])
+    assert next(decoded).decoded_message == {"id": 1}
+    decoded.close()
+    assert next(decoded, None) is None
