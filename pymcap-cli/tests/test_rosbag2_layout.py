@@ -62,6 +62,15 @@ def test_find_bag_splits_ignores_foreign_names(tmp_path: Path) -> None:
     assert [p.name for p in find_bag_splits(bag)] == ["rec_0.mcap"]
 
 
+def test_find_bag_splits_of_a_name_with_glob_characters(tmp_path: Path) -> None:
+    bag = tmp_path / "rec [1]"
+    bag.mkdir()
+    for name in ("rec [1]_0.mcap", "rec [1]_1.mcap"):
+        (bag / name).write_bytes(b"x")
+
+    assert [p.name for p in find_bag_splits(bag)] == ["rec [1]_0.mcap", "rec [1]_1.mcap"]
+
+
 def test_find_bag_splits_accepts_compression_tagged_names(tmp_path: Path) -> None:
     bag = tmp_path / "rosbag2_2026_06_04-10_56_12"
     bag.mkdir()

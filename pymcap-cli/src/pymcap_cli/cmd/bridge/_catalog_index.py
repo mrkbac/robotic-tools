@@ -8,7 +8,9 @@ a request.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import importlib.util
+import json
 import math
 import multiprocessing
 import os
@@ -29,13 +31,20 @@ from concurrent.futures import (
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import groupby
 from multiprocessing import resource_tracker
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import platformdirs
 from rich.markup import escape
 
+from pymcap_cli.cmd.bridge._catalog_parts import (
+    merge_counts,
+    merge_details,
+    merge_listed,
+    merge_topics,
+)
 from pymcap_cli.cmd.bridge._catalog_previews import (
     is_readable_version,
     make_previews,
@@ -71,6 +80,7 @@ if TYPE_CHECKING:
     from types import FrameType
 
     from pymcap_cli.cmd.bridge._catalog_images import ImageSearcher
+    from pymcap_cli.cmd.bridge._catalog_parts import DetailFields, ListedFields
     from pymcap_cli.cmd.bridge._library import RecordingFile, RecordingLibrary
     from pymcap_cli.image_search.model import Device
     from pymcap_cli.index.derived import JsonValue, TopicSchema
@@ -460,8 +470,6 @@ class RecordingIndexer:
         errored = 0
         has_changes = False
         for root in self._library.scan_roots():
-            if root != self._library.root and root.is_dir():
-                continue  # a selected split bag, which the catalog leaves out
             stats = scan(
                 root,
                 conn,
@@ -558,13 +566,22 @@ class IndexProgress:
 
 @dataclass(frozen=True, slots=True)
 class ListedRecording:
-    fields: dict[str, JsonValue]
+    fields: ListedFields
     topics: tuple[TopicSchema, ...]
+    # Of a split recording: Digitalis loads the details again when their URL changes, which more
+    # indexed files don't always show in the other fields.
+    revision: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class _CachedRecording:
     file: IndexedFile
+    recording: ListedRecording
+
+
+@dataclass(frozen=True, slots=True)
+class _MergedRecording:
+    parts: tuple[ListedRecording, ...]
     recording: ListedRecording
 
 
@@ -580,6 +597,7 @@ class CatalogIndex:
         self._library = library
         self._lock = threading.Lock()
         self._listed: dict[str, _CachedRecording] = {}
+        self._merged: dict[str, _MergedRecording] = {}
         self._process: multiprocessing.process.BaseProcess | None = None
         self._process_lock = threading.Lock()
         self._supervisor: threading.Thread | None = None
@@ -667,7 +685,10 @@ class CatalogIndex:
     def read(
         self, files: Sequence[RecordingFile]
     ) -> tuple[dict[str, ListedRecording], IndexProgress]:
-        """What the list of recordings shows of those that are indexed as they are now, by path."""
+        """What the list shows of the recordings that are indexed as they are now, by their name.
+
+        Of a split recording it shows what the files that are indexed have together.
+        """
         with (
             suppress(*_INDEX_ERRORS),  # such as a deleted database
             open_db(self.db_path, read_only=True) as conn,
@@ -675,7 +696,8 @@ class CatalogIndex:
         ):
             return self._read(conn, files)
         # It is made again, unless it could not be opened in the first place.
-        return {}, IndexProgress(0, len(files) if self._is_usable else 0)
+        total = len({file.recording for file in files}) if self._is_usable else 0
+        return {}, IndexProgress(0, total)
 
     def read_fingerprints(self, files: Sequence[RecordingFile]) -> dict[str, str]:
         """What identifies the bytes of each file that is indexed as it is now, by path."""
@@ -687,10 +709,46 @@ class CatalogIndex:
         self, conn: sqlite3.Connection, files: Sequence[RecordingFile]
     ) -> tuple[dict[str, ListedRecording], IndexProgress]:
         indexed = _lookup_current(conn, files)
+        listed = self._listed = self._read_files(conn, indexed, self._listed)
+        recordings: dict[str, ListedRecording] = {}
+        merged: dict[str, _MergedRecording] = {}
+        known_topics = {
+            id(known.recording.topics): known.recording.topics for known in self._merged.values()
+        }
+        topic_sets = {topics: topics for topics in known_topics.values()}
+        done = total = 0
+        for name, group in groupby(files, key=lambda file: file.recording):
+            paths = [file.file for file in group]
+            total += 1
+            done += all(path in indexed and self._is_done(indexed[path]) for path in paths)
+            parts = tuple(listed[path].recording for path in paths if path in listed)
+            if len(parts) == 1:
+                recordings[name] = parts[0]
+            elif parts:
+                known = self._merged.get(name)
+                if known is None or list(map(id, known.parts)) != list(map(id, parts)):
+                    known = _MergedRecording(parts, _merge_recordings(parts, topic_sets))
+                merged[name] = known
+                recordings[name] = known.recording
+        self._merged = merged
+        return recordings, IndexProgress(done, total)
+
+    def _is_done(self, file: IndexedFile) -> bool:
+        # One without content has no readable summary.
+        return file.content is None or (
+            file.derived is not None and file.derived.version >= self._version
+        )
+
+    def _read_files(
+        self,
+        conn: sqlite3.Connection,
+        indexed: Mapping[str, IndexedFile],
+        known_files: Mapping[str, _CachedRecording],
+    ) -> dict[str, _CachedRecording]:
         listed: dict[str, _CachedRecording] = {}
         missing: dict[str, IndexedFile] = {}
         for path, file in indexed.items():
-            cached = self._listed.get(path)
+            cached = known_files.get(path)
             if cached is not None and cached.file == file:
                 listed[path] = cached
             elif file.content is not None:
@@ -705,42 +763,62 @@ class CatalogIndex:
         for path, file in missing.items():
             assert file.content is not None
             summary = summaries[file.content.id]
-            fields: dict[str, JsonValue] = {"messages": summary.message_count}
+            fields: ListedFields = {"messages": summary.message_count}
             if summary.message_count:
                 if summary.start_time_ns is not None:
                     fields["start"] = ns_to_rfc3339(summary.start_time_ns)
                 if summary.end_time_ns is not None:
                     fields["end"] = ns_to_rfc3339(summary.end_time_ns)
-            fields.update(previews.get(file.fingerprint, {}))
+            fields.update(cast("ListedFields", previews.get(file.fingerprint, {})))
             topics = topic_sets.setdefault(summary.topics, summary.topics)
             listed[path] = _CachedRecording(file, ListedRecording(fields, topics))
-        self._listed = listed
-        done = sum(
-            # One without content has no readable summary.
-            file.content is None
-            or (file.derived is not None and file.derived.version >= self._version)
-            for file in indexed.values()
-        )
-        progress = IndexProgress(done, len(files))
-        return {path: cached.recording for path, cached in listed.items()}, progress
+        return listed
 
-    def read_details(self, file: RecordingFile) -> dict[str, JsonValue] | None:
-        """All topics, tracks and previews of a recording that is indexed as it is now."""
+    def read_details(self, files: Sequence[RecordingFile]) -> dict[str, JsonValue] | None:
+        """All topics, tracks and previews of the recording with these files, if it is indexed."""
         with suppress(*_INDEX_ERRORS), open_db(self.db_path, read_only=True) as conn:
-            indexed = _lookup_current(conn, [file]).get(file.file)
-            if indexed is None or indexed.content is None:
+            listed = self._read_files(conn, _lookup_current(conn, files), {})
+            parts = [cached for file in files if (cached := listed.get(file.file)) is not None]
+            if not parts:
                 return None
+            counts = merge_counts(
+                load_topic_counts(conn, part.file.content.id)
+                for part in parts
+                if part.file.content is not None
+            )
             topics: list[JsonValue] = []
-            for topic, count in load_topic_counts(conn, indexed.content.id).items():
+            for topic, count in counts.items():
                 fields: dict[str, JsonValue] = {"name": topic.topic, "schema": topic.schema}
                 if count is not None:
                     fields["messages"] = count
                 topics.append(fields)
             previews = load_derived_fields(
-                conn, _readable_fingerprints([indexed]), PREVIEWS_KIND, "details"
+                conn, _readable_fingerprints(part.file for part in parts), PREVIEWS_KIND, "details"
             )
-            return {"topics": topics, **previews.get(indexed.fingerprint, {})}
+            details = [previews.get(part.file.fingerprint, {}) for part in parts]
+            if len(parts) == 1:
+                return {"topics": topics, **details[0]}
+            merged = merge_details(
+                [
+                    (part.recording.fields, cast("DetailFields", fields))
+                    for part, fields in zip(parts, details, strict=True)
+                ]
+            )
+            return {"topics": topics, **cast("dict[str, JsonValue]", merged)}
         return None
+
+
+def _merge_recordings(
+    parts: tuple[ListedRecording, ...],
+    topic_sets: dict[tuple[TopicSchema, ...], tuple[TopicSchema, ...]],
+) -> ListedRecording:
+    topics = parts[0].topics
+    if any(part.topics is not topics for part in parts):
+        topics = merge_topics(part.topics for part in parts)
+    topics = topic_sets.setdefault(topics, topics)
+    fields = [part.fields for part in parts]
+    revision = hashlib.blake2b(json.dumps(fields).encode(), digest_size=4).hexdigest()
+    return ListedRecording(merge_listed(fields), topics, revision)
 
 
 def _lookup_current(

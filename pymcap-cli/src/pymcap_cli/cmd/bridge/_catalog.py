@@ -17,8 +17,9 @@ from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from small_mcap import McapError
@@ -49,7 +50,7 @@ _PREVIEW_RE = re.compile(r"/previews/([0-9a-f]{32})/(\d{1,4})/(\d/\d{1,4}\.jpg)"
 
 
 def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, JsonValue]:
-    """Build a v1 catalog of every single-file recording in ``library``.
+    """Build a v1 catalog of every recording in ``library``.
 
     Every client loads all of it, so it has only what the list, its search and the map need;
     ``details`` leads to the rest of a recording. Recordings that aren't indexed yet are listed
@@ -61,28 +62,36 @@ def create_catalog(library: RecordingLibrary, index: CatalogIndex) -> dict[str, 
     topic_sets: dict[tuple[TopicSchema, ...], int] = {}
     numbers: dict[int, int] = {}  # by object, because comparing long sets takes a while
     recordings: list[JsonValue] = []
-    for file in files:
-        *directories, name = file.path.split("/")
-        url_path = quote(file.path)
+    for path, group in groupby(files, key=lambda file: file.recording):
+        parts = list(group)
+        *directories, name = path.split("/")
+        # A recorder has just created an empty one, or lost power. Digitalis can't open it.
+        readable = [part for part in parts if part.size_bytes] or parts[:1]
+        urls: list[JsonValue] = [_FILES_PREFIX[1:] + quote(part.path) for part in readable]
+        # A Digitalis that doesn't know "urls" opens the first file.
+        source: dict[str, JsonValue] = {"type": "remote-file", "url": urls[0]}
+        if len(urls) > 1:
+            source["urls"] = urls
         recording: dict[str, JsonValue] = {
-            "id": file.path,
-            "name": PurePosixPath(name).stem,
-            "source": {"type": "remote-file", "url": _FILES_PREFIX[1:] + url_path},
-            "size": file.size_bytes,
+            "id": path,
+            "name": PurePosixPath(name).stem if parts[0].path == path else name,
+            "source": source,
+            "size": sum(part.size_bytes for part in parts),
         }
         if directories:
             recording["dataset"] = directories[0]
         if len(directories) > 1:
             recording["session"] = "/".join(directories[1:])
-        listed = indexed.get(file.file)
+        listed = indexed.get(path)
         if listed is not None:
-            recording.update(listed.fields)
+            recording.update(cast("dict[str, JsonValue]", listed.fields))
             number = numbers.get(id(listed.topics))
             if number is None:
                 number = topic_sets.setdefault(listed.topics, len(topic_sets))
                 numbers[id(listed.topics)] = number
             recording["topicSet"] = number
-            recording["details"] = _DETAILS_PREFIX[1:] + url_path
+            revision = f"?v={listed.revision}" if listed.revision else ""
+            recording["details"] = _DETAILS_PREFIX[1:] + quote(path) + revision
         recordings.append(recording)
     catalog: dict[str, JsonValue] = {
         "version": 1,
@@ -149,33 +158,37 @@ class CatalogSearch:
         assert searcher is not None
         files = self._list()
         if wanted.recordings is not None:
-            files = tuple(file for file in files if file.path in wanted.recordings)
+            files = tuple(file for file in files if file.recording in wanted.recordings)
         fingerprints = self._index.read_fingerprints(files)
-        ids: dict[str, str] = {}  # the first of several copies
+        found: dict[str, RecordingFile] = {}  # the first of several copies
         for file in files:
             if file.file in fingerprints:
-                ids.setdefault(fingerprints[file.file], file.path)
-        searchable = searcher.searchable() & ids.keys()
+                found.setdefault(fingerprints[file.file], file)
+        searchable = searcher.searchable() & found.keys()
         hits: list[JsonValue] = []
         for hit in searcher.search(wanted.text, wanted.limit, searchable):
-            recording = ids[hit.fingerprint]
+            file = found[hit.fingerprint]
             # The version is only for the browser's cache, for when the file is replaced.
             frame = urlencode(
                 {"topic": hit.topic, "time": hit.log_time_ns, "version": hit.fingerprint}
             )
             hits.append(
                 {
-                    "recording": recording,
+                    "recording": file.recording,
                     "topic": hit.topic,
                     "time": ns_to_rfc3339(hit.log_time_ns),
                     "score": round(hit.score, 4),
-                    "image": f"{_FRAMES_PREFIX[1:]}{quote(recording)}?{frame}",
+                    "image": f"{_FRAMES_PREFIX[1:]}{quote(file.path)}?{frame}",
                 }
             )
+        recordings = {file.recording for file in files}
+        incomplete = {
+            file.recording for file in files if fingerprints.get(file.file) not in searchable
+        }
         return {
             "hits": hits,
-            "searched": sum(fingerprints.get(file.file) in searchable for file in files),
-            "total": len(files),
+            "searched": len(recordings - incomplete),
+            "total": len(recordings),
         }
 
     def _list(self) -> tuple[RecordingFile, ...]:
@@ -386,17 +399,17 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         topic, log_time = query.get("topic", [""])[0], query.get("time", [""])[0]
         payload = None
         if log_time.isdecimal():
-            with suppress(ValueError, OSError, McapError):  # not in the library, or damaged
-                path = self.library.resolve([logical_path])[0]
-                payload = read_frame_jpeg(path, topic, int(log_time))
+            path = self.library.find_file(logical_path)
+            if path is not None:
+                with suppress(ValueError, OSError, McapError):  # deleted meanwhile, or damaged
+                    payload = read_frame_jpeg(path, topic, int(log_time))
         if payload is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         self._send_jpeg(payload, "private, max-age=3600", send_body=send_body)
 
-    def _send_details(self, logical_path: str, *, send_body: bool) -> None:
-        file = self.library.find_file(logical_path)
-        details = None if file is None else self.index.read_details(file)
+    def _send_details(self, recording: str, *, send_body: bool) -> None:
+        details = self.index.read_details(self.library.find_recording(recording))
         if details is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -423,7 +436,7 @@ class _CatalogHandler(BaseHTTPRequestHandler):
         if found is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        with Path(found.file).open("rb") as file:
+        with found.open("rb") as file:
             size = os.fstat(file.fileno()).st_size
             try:
                 byte_range = parse_range(self.headers.get("Range", ""), size)

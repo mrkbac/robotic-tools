@@ -1180,8 +1180,7 @@ Digitalis may access devices on your local network, which it needs for this.
 `--port` itself serves a minimal recording launcher for Foxglove, which streams the
 recordings. Only this converts, filters, and paces messages, so with `--preset`, a filter
 such as `--topic`, `--speed`, or `--no-loop`, it opens instead of Digitalis. The same goes
-when `--host` names one address other than localhost, and for a folder with only split ROS 2 bags, which
-the catalog can't list yet. Passing explicit
+when `--host` names one address other than localhost. Passing explicit
 files shows only those files; passing a directory discovers recordings beneath it.
 Opening one file or a multi-file selection launches Foxglove Desktop through
 `foxglove://open`. Pass `--no-browser` for headless operation. Playback loops by
@@ -1202,13 +1201,17 @@ Foxglove schemas: `NavSatFix` and `LocationFix`, compressed and raw images, and
 `CompressedVideo`. Previews need the `image` extra, or the `video` extra to
 include video.
 
+A ROS 2 bag, meaning a folder `<name>` with files such as `<name>_0.mcap` and `<name>_1.mcap`, is one
+recording with the name of the folder. The current Digitalis web app opens all of its files on one
+timeline, an older version only the first file.
+
 A background process keeps this catalog up to date while the server runs: it looks for new,
 changed, moved, and deleted recordings about every 30 seconds, waits until a recording has not
 been written to for 30 seconds, and makes the previews, newest
 recording first. It gives way to every other program and uses half of the cores;
 `--index-cores 1` slows it down further. Results are kept in the database of
 [`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and
-the preview images are in `previews/` next to it, up to about 3 MB per recording with two cameras.
+the preview images are in `previews/` next to it, up to about 3 MB per file with two cameras.
 `--db /data/catalog/index.sqlite` puts both somewhere else, such as on a larger disk.
 
 #### Search by what the cameras show

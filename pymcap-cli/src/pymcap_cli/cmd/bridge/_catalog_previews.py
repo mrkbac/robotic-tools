@@ -5,6 +5,7 @@ Sampling mirrors Digitalis's local-folder catalog so served and local clips look
 
 from __future__ import annotations
 
+import calendar
 import heapq
 import math
 import os
@@ -32,7 +33,7 @@ MAX_IMAGE_TOPICS = 2
 PREVIEW_WIDTH = 240
 _SANE_START_NS = 946_684_800 * 1_000_000_000  # 2000-01-01
 _DAY_NS = 86_400 * 1_000_000_000
-_LIST_POINTS = 20
+LIST_POINTS = 20
 _FORMAT = 1  # raise it to make the previews of every recording again
 _STALE_TMP_S = 86_400
 
@@ -40,6 +41,17 @@ _STALE_TMP_S = 86_400
 def ns_to_rfc3339(timestamp_ns: int) -> str:
     seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanoseconds:09d}Z"
+
+
+def rfc3339_to_ns(text: str) -> int:
+    """Read what ``ns_to_rfc3339`` wrote."""
+    seconds = calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+    return seconds * 1_000_000_000 + int(text[20:29])
+
+
+def is_plausible_time(timestamp_ns: int, now_ns: int) -> bool:
+    """Whether a clock was set: not before 2000, and not in the future."""
+    return _SANE_START_NS <= timestamp_ns <= now_ns + _DAY_NS
 
 
 def time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
@@ -54,7 +66,7 @@ def time_bounds(recording: McapFile, now_ns: int) -> tuple[int, int] | None:
     statistics = summary.statistics
     if not stamps and statistics is not None and statistics.message_count:
         stamps = [statistics.message_start_time, statistics.message_end_time]
-    sane = [stamp for stamp in stamps if _SANE_START_NS <= stamp <= now_ns + _DAY_NS]
+    sane = [stamp for stamp in stamps if is_plausible_time(stamp, now_ns)]
     bounds = sane or stamps
     return (min(bounds), max(bounds)) if bounds else None
 
@@ -167,7 +179,7 @@ def _sample(
     details: dict[str, JsonValue] = {}
     if tracks := {topic: track for topic, track in points.items() if track}:
         listed["tracks"] = [
-            {"topic": topic, "points": shorten_track(track, _LIST_POINTS)}
+            {"topic": topic, "points": shorten_track(track, LIST_POINTS)}
             for topic, track in tracks.items()
         ]
         details["tracks"] = [{"topic": topic, "points": track} for topic, track in tracks.items()]

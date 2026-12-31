@@ -9,6 +9,7 @@ files, and aggregates the per-split summaries into one logical view for ``info``
 from __future__ import annotations
 
 import dataclasses
+import glob
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,7 +46,7 @@ def find_bag_splits(directory: Path) -> list[Path]:
     name = directory.name
     prefix = f"{name}_"
     indexed: dict[int, Path] = {}
-    for candidate in directory.glob(f"{prefix}*{_MCAP_SUFFIX}"):
+    for candidate in directory.glob(f"{glob.escape(prefix)}*{_MCAP_SUFFIX}"):
         stem = candidate.stem[len(prefix) :]
         index = stem.partition(".")[0]
         if index.isdigit():

@@ -84,6 +84,7 @@ def _write(
     path: Path,
     frames: dict[str, list[str]],
     *,
+    start_ns: int = _START_NS,
     step_ns: int = 20 * _SECOND,
     chunk_size: int = 1,
     use_chunking: bool = True,
@@ -98,7 +99,7 @@ def _write(
             writer.add_channel(channel_id, topic, "json", 1)
             for index, color in enumerate(colors):
                 data = base64.b64encode(_picture(color, index)).decode()
-                time_ns = _START_NS + index * step_ns
+                time_ns = start_ns + index * step_ns
                 writer.add_message(
                     channel_id,
                     time_ns,
@@ -216,6 +217,48 @@ def test_catalog_server_search_only_in_the_posted_recordings(server: CatalogServ
     result = json.loads(body)
     assert {hit["recording"] for hit in result["hits"]} == {"scene-2.mcap"}
     assert (result["searched"], result["total"]) == (1, 1)
+
+
+def test_catalog_server_search_finds_a_moment_in_a_split_bag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(CatalogIndex, "start", lambda _self, _cores: None)
+    root = tmp_path / "recordings"
+    _write(root / "scene" / "scene_0.mcap", {"/CAM_FRONT": ["red", "red"]})
+    _write(
+        root / "scene" / "scene_1.mcap",
+        {"/CAM_FRONT": ["green", "blue"]},
+        start_ns=_START_NS + 40 * _SECOND,
+    )
+    _write(root / "other" / "other_0.mcap", {"/CAM_FRONT": ["green"]})
+    _index(root, tmp_path)
+    _write(root / "other" / "other_1.mcap", {"/CAM_FRONT": ["blue"]})  # not indexed yet
+    server = CatalogServer(
+        RecordingLibrary(root),
+        "127.0.0.1",
+        0,
+        tmp_path / "index.sqlite",
+        index_cores=1,
+        image_search="cpu",
+    )
+    try:
+        everywhere = json.loads(_get(server, "/search?q=blue&limit=1")[1])
+        wanted = {"q": "red", "limit": 5, "recordings": ["scene"]}
+        in_one = json.loads(_post(server, json.dumps(wanted).encode())[1])
+        response, _ = _get(server, "/" + everywhere["hits"][0]["image"])
+        missing, _ = _get(server, f"/frames/scene?topic=%2FCAM_FRONT&time={_START_NS}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    [hit] = everywhere["hits"]
+    assert (hit["recording"], hit["time"]) == ("scene", "2023-11-14T22:14:20.000000000Z")
+    # A bag counts once all of its files can be searched.
+    assert (everywhere["searched"], everywhere["total"]) == (1, 2)
+    assert {hit["recording"] for hit in in_one["hits"]} == {"scene"}
+    assert (in_one["searched"], in_one["total"]) == (1, 1)
+    assert response.headers["Content-Type"] == "image/jpeg"
+    assert missing.status == 404
 
 
 def test_catalog_server_search_posted_without_recordings_searches_all(
@@ -489,7 +532,7 @@ def test_unusable_vector_store_turns_only_image_search_off(
     index = CatalogIndex(RecordingLibrary(root), tmp_path / "index.sqlite", image_search="cpu")
 
     listed, _ = index.read(RecordingLibrary(root).files())
-    assert "thumbnail" in listed[str(root / "scene-1.mcap")].fields
+    assert "thumbnail" in listed["scene-1.mcap"].fields
     assert index.image_searcher is None
     output = capsys.readouterr().out
     assert "image search is paused" in output

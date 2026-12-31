@@ -72,7 +72,7 @@ User-facing notes for releases.
 - `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
   instead of the launcher page for Foxglove, which stays available at the printed address.
   The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
-  `--no-loop`, a `--host` with one address other than localhost, or only split ROS 2 bags.
+  `--no-loop`, or a `--host` with one address other than localhost.
 - `bridge serve` now indexes the recordings for the Digitalis catalog in a process of its own.
   It gives way to other programs and uses at most half of the cores, or `--index-cores`.
   New recordings are picked up within about a minute, a moved or copied one keeps its previews,
@@ -101,6 +101,9 @@ User-facing notes for releases.
   recordings work. For 5,000 recordings with two cameras it sends 1 MB instead of more than
   100 MB. Previews and topics in it need the current Digitalis web app, which loads the
   details of a recording when it is on screen.
+- The Digitalis catalog of `bridge serve` now lists ROS 2 bags, which it left out. A bag that is
+  split into several files is one recording, with one timeline, previews, and GPS track, and
+  the current Digitalis web app opens all of its files together.
 - Two files for the same split of a ROS 2 bag no longer break the list of recordings in
   `bridge serve`. They are listed one by one.
 

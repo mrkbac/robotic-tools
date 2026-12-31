@@ -407,3 +407,26 @@ def test_create_catalog_skips_a_recording_deleted_while_serving(tmp_path: Path) 
     catalog = create_catalog(library, CatalogIndex(library, tmp_path / "index.sqlite"))
 
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+
+
+def test_catalog_server_serves_the_files_and_details_of_a_split_bag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(CatalogIndex, "start", lambda _self, _cores: None)
+    bag = tmp_path / "recordings" / "scene 1"
+    _write_mcap(bag / "scene 1_0.mcap", "/LIDAR_TOP", [1_700_000_000_000_000_000])
+    _write_mcap(bag / "scene 1_1.mcap", "/LIDAR_TOP", [1_700_000_001_000_000_000] * 2)
+    _index(bag.parent, tmp_path / "index.sqlite")
+    server = CatalogServer(
+        RecordingLibrary(bag.parent), "127.0.0.1", 0, tmp_path / "index.sqlite", index_cores=1
+    )
+    try:
+        recording = json.loads(_request(server, "/catalog.json")[1])["recordings"][0]
+        contents = [_request(server, f"/{url}")[1] for url in recording["source"]["urls"]]
+        details = json.loads(_request(server, f"/{recording['details']}")[1])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert contents == [path.read_bytes() for path in sorted(bag.iterdir())]
+    assert details == {"topics": [{"name": "/LIDAR_TOP", "schema": "example/Raw", "messages": 3}]}

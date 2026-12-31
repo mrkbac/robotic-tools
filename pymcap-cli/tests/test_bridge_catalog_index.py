@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -19,6 +20,7 @@ from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, RecordingIndexer
 from pymcap_cli.cmd.bridge._catalog_previews import previews_version
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from pymcap_cli.index.db import open_db
+from pymcap_cli.index.derived import lookup_files
 from small_mcap import McapWriter
 
 if TYPE_CHECKING:
@@ -677,3 +679,150 @@ def test_catalog_index_of_a_newer_version_still_lists_recordings(
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
     assert "indexing" not in catalog
     assert "update pymcap-cli" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("is_selected", [False, True])
+def test_catalog_index_lists_the_files_of_a_bag_as_one_recording(
+    tmp_path: Path, made: list[str], is_selected: bool
+) -> None:
+    root = tmp_path / "recordings"
+    bag = root / "runs" / "scene.1"
+    second = _write(bag / "scene.1_1.mcap", topic="/imu", start_ns=_START_NS + 60 * 10**9)
+    _write(root / "tail.mcap", payload=b"tail")
+    library = (
+        RecordingLibrary.from_paths((bag, root / "tail.mcap"))
+        if is_selected
+        else RecordingLibrary(root)
+    )
+    if is_selected:
+        library.root = root  # the same as in the folder, to compare the same names
+    _index(library, tmp_path)
+    first = _write(bag / "scene.1_0.mcap")
+
+    # The first file isn't indexed yet, so the recording has what is known of the second one.
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    catalog = create_catalog(library, index)
+    listed = catalog["recordings"][0]
+    assert listed["details"] == "details/runs/scene.1"
+    assert catalog["indexing"] == {"done": 1, "total": 2}
+    assert (listed["messages"], listed["start"]) == (1, "2023-11-14T22:14:20.000000000Z")
+
+    _index(library, tmp_path)
+    catalog = create_catalog(library, index)
+    assert "indexing" not in catalog
+    assert catalog["recordings"][0] == {
+        "id": "runs/scene.1",
+        "name": "scene.1",
+        "dataset": "runs",
+        "source": {
+            "type": "remote-file",
+            "url": "files/runs/scene.1/scene.1_0.mcap",
+            "urls": ["files/runs/scene.1/scene.1_0.mcap", "files/runs/scene.1/scene.1_1.mcap"],
+        },
+        "size": first.stat().st_size + second.stat().st_size,
+        "messages": 2,
+        "start": "2023-11-14T22:13:20.000000000Z",
+        "end": "2023-11-14T22:14:20.000000000Z",
+        "thumbnail": f"scene.1_0.mcap-{_VERSION}.jpg",
+        "topicSet": 0,
+        "details": catalog["recordings"][0]["details"],
+    }
+    assert catalog["topicSets"][0] == [
+        {"name": "/LIDAR_TOP", "schema": "example/Raw"},
+        {"name": "/imu", "schema": "example/Raw"},
+    ]
+    assert sorted(made) == ["scene.1_0.mcap", "scene.1_1.mcap", "tail.mcap"]
+
+    assert re.fullmatch(
+        r"details/runs/scene\.1\?v=[0-9a-f]{8}", catalog["recordings"][0]["details"]
+    )
+
+    # Merged once, and not again for each request
+    files = library.files()
+    assert index.read(files)[0]["runs/scene.1"] is index.read(files)[0]["runs/scene.1"]
+
+
+def test_catalog_index_names_a_bag_with_one_file_after_its_folder(
+    tmp_path: Path, made: list[str]
+) -> None:
+    _write(tmp_path / "recordings" / "scene" / "scene_0.mcap")
+    library = RecordingLibrary(tmp_path / "recordings")
+    _index(library, tmp_path)
+
+    (listed,) = _catalog(library, tmp_path)["recordings"]
+    assert (listed["id"], listed["name"], listed["messages"]) == ("scene", "scene", 1)
+    assert listed["source"] == {"type": "remote-file", "url": "files/scene/scene_0.mcap"}
+    assert made == ["scene_0.mcap"]
+
+
+def test_catalog_index_changes_the_details_url_for_each_file_with_previews(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    parts = [
+        _write(root / "scene" / f"scene_{split}.mcap", start_ns=_START_NS + split)
+        for split in range(5)
+    ]
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    before = _catalog(library, tmp_path)["recordings"][0]
+
+    with open_db(tmp_path / "store" / "index.sqlite") as conn:
+        fingerprint = lookup_files(conn, [str(parts[4])], "previews")[str(parts[4])].fingerprint
+        conn.execute("DELETE FROM derived WHERE file_fingerprint = ?", (fingerprint,))
+    after = _catalog(library, tmp_path)["recordings"][0]
+
+    assert len(made) == 5
+    assert before.pop("details") != after.pop("details")
+    assert before == after
+
+
+def test_catalog_index_shares_the_topics_of_split_bags(tmp_path: Path, made: list[str]) -> None:
+    root = tmp_path / "recordings"
+    for number, name in enumerate(("first", "second")):
+        _write(root / name / f"{name}_0.mcap", start_ns=_START_NS + number)
+        _write(root / name / f"{name}_1.mcap", topic="/imu", start_ns=_START_NS + number)
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+
+    listed, _ = index.read(library.files())
+
+    assert len(made) == 4
+    assert listed["first"].topics is listed["second"].topics
+
+
+def test_create_catalog_opens_a_bag_without_its_empty_file(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "scene" / "scene_0.mcap")
+    (root / "scene" / "scene_1.mcap").touch()
+    (root / "empty").mkdir()
+    (root / "empty" / "empty_0.mcap").touch()
+
+    recordings = _catalog(RecordingLibrary(root), tmp_path)["recordings"]
+
+    assert [recording["source"] for recording in recordings] == [
+        {"type": "remote-file", "url": "files/empty/empty_0.mcap"},
+        {"type": "remote-file", "url": "files/scene/scene_0.mcap"},
+    ]
+
+
+@pytest.mark.parametrize("name", ["scene", "other.mcap"])
+def test_recording_indexer_forgets_a_selected_recording_that_was_deleted(
+    tmp_path: Path, made: list[str], name: str
+) -> None:
+    root = tmp_path / "recordings"
+    kept = _write(root / "kept.mcap", payload=b"kept")
+    files = {
+        "scene": _write(root / "scene" / "scene_0.mcap"),
+        "other.mcap": _write(root / "other.mcap", topic="/imu"),
+    }
+    library = RecordingLibrary.from_paths((kept, root / "scene", root / "other.mcap"))
+    _index(library, tmp_path)
+    files.pop(name).unlink()
+    _index(library, tmp_path)
+
+    with open_db(tmp_path / "store" / "index.sqlite", read_only=True) as conn:
+        paths = {path for (path,) in conn.execute("SELECT abs_path FROM current_file")}
+    assert len(made) == 3
+    assert paths == {str(kept), *map(str, files.values())}
