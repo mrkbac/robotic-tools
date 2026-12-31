@@ -364,14 +364,15 @@ def test_recording_indexer_skips_a_name_that_is_not_utf8(
 ) -> None:
     root = tmp_path / "recordings"
     _write(root / "example.mcap")
-    shutil.copy(root / "example.mcap", os.fsencode(root) + b"/caf\xe9.mcap")
+    shutil.copy(root / "example.mcap", os.fsencode(root) + b"/\xe9.mcap")
+    (root / "latest.mcap").symlink_to(os.fsdecode(b"\xe9.mcap"))
     library = RecordingLibrary(root)
 
     _index(library, tmp_path)
 
     assert made == ["example.mcap"]
     assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
-    assert "caf\\udce9.mcap" in caplog.text
+    assert "\\udce9.mcap" in caplog.text
 
 
 def test_catalog_index_without_a_writable_folder_still_lists_recordings(

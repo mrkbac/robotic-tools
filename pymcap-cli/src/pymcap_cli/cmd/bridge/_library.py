@@ -543,7 +543,7 @@ class RecordingLibrary:
                         if entry.is_dir(follow_symlinks=False):
                             directories.append(entry.path)
                             continue
-                        if not entry.name.lower().endswith(".mcap") or not is_utf8_path(entry.path):
+                        if not entry.name.lower().endswith(".mcap"):
                             continue
                         with suppress(OSError):  # deleted meanwhile, or a dangling link
                             path = entry.path
@@ -552,7 +552,7 @@ class RecordingLibrary:
                                 path = os.path.realpath(path)
                                 if not (path.startswith(prefix) and path.lower().endswith(".mcap")):
                                     continue
-                            if stat.S_ISREG(stats.st_mode):
+                            if stat.S_ISREG(stats.st_mode) and is_utf8_path(path):
                                 found[path] = stats
                                 has_splits |= entry.name.startswith(bag_name)
             except OSError:
