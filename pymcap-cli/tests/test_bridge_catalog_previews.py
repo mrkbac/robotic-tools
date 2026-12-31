@@ -415,9 +415,11 @@ def test_make_previews_leaves_nothing_behind_when_it_fails(tmp_path: Path) -> No
 
 def test_read_preview_of_a_damaged_file(tmp_path: Path) -> None:
     (tmp_path / "previews" / "0a").mkdir(parents=True)
-    (tmp_path / "previews" / "0a" / "12.zip").write_bytes(b"")
+    damaged = tmp_path / "previews" / "0a" / "12.zip"
+    damaged.write_bytes(b"")
 
     assert read_preview(tmp_path, "0a", 12, "0/0.jpg") is None
+    assert not damaged.exists()  # so it is made again
 
 
 def test_shorten_track_keeps_the_ends_and_the_corners() -> None:

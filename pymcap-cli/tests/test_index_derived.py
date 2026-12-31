@@ -56,20 +56,17 @@ def test_lookup_files_returns_the_state_of_one_kind(tmp_path: Path) -> None:
         failed = lookup_files(conn, paths, "previews")[str(recording)].derived
         assert failed is not None
         assert (failed.version, failed.has_error) == (3, True)
-        assert load_derived_fields(conn, [fingerprint], "previews") == {}
+        assert load_derived_fields(conn, [fingerprint], "previews", "list") == {}
 
-        record_derived(conn, fingerprint, "previews", 4, {"thumbnail": "0.jpg"})
+        fields = {"list": {"thumbnail": "0.jpg"}, "details": {}}
+        record_derived(conn, fingerprint, "previews", 4, fields)
         made = lookup_files(conn, paths, "previews")[str(recording)].derived
         assert made is not None
         assert (made.version, made.has_error) == (4, False)
-        assert load_derived_fields(conn, [fingerprint], "previews") == {
+        assert load_derived_fields(conn, [fingerprint], "previews", "list") == {
             fingerprint: {"thumbnail": "0.jpg"}
         }
-        assert load_derived_fields(conn, [fingerprint], "previews", part="list") == {}
-        record_derived(conn, fingerprint, "previews", 4, {"list": {"start": 1}, "details": {}})
-        assert load_derived_fields(conn, [fingerprint], "previews", part="list") == {
-            fingerprint: {"start": 1}
-        }
+        assert load_derived_fields(conn, [fingerprint], "previews", "other") == {}
         assert lookup_files(conn, paths, "other")[str(recording)].derived is None
 
 

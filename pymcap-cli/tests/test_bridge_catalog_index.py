@@ -339,6 +339,40 @@ def test_catalog_index_deleted_while_serving_still_lists_recordings(tmp_path: Pa
     catalog = create_catalog(library, index)
 
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert catalog["indexing"] == {"done": 0, "total": 1}  # it is made again
+
+
+def test_catalog_index_shares_topics_between_requests(tmp_path: Path, made: list[str]) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "first.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    index.read(library.files())
+    _write(root / "second.mcap", start_ns=_START_NS + 1)
+    _index(library, tmp_path)
+
+    listed, _ = index.read(library.files())
+
+    assert made == ["first.mcap", "second.mcap"]
+    assert len({id(recording.topics) for recording in listed.values()}) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems only have valid names")
+def test_recording_indexer_skips_a_name_that_is_not_utf8(
+    tmp_path: Path, made: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    shutil.copy(root / "example.mcap", os.fsencode(root) + b"/\xe9.mcap")
+    (root / "latest.mcap").symlink_to(os.fsdecode(b"\xe9.mcap"))
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert made == ["example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
+    assert "\\udce9.mcap" in caplog.text
 
 
 def test_catalog_index_without_a_writable_folder_still_lists_recordings(

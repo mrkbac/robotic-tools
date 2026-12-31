@@ -49,6 +49,7 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
 )
 from pymcap_cli.cmd.bridge.serve import BridgeServerPlaybackSink
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths, find_bag_splits
+from pymcap_cli.utils import is_utf8_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -457,6 +458,8 @@ class RecordingLibrary:
             is_mcap = path.is_file() and path.suffix.lower() == ".mcap"
             if not is_mcap and not splits:
                 raise ValueError(f"MCAP file does not exist: {path}")
+            if not is_utf8_path(str(path)):
+                raise ValueError(f"File name is not valid UTF-8: {str(path)!a}")
             relative = path.relative_to(root).as_posix()
             if relative in selected_paths:
                 raise ValueError(f"duplicate file selection: {path}")
@@ -525,6 +528,7 @@ class RecordingLibrary:
         """
         files: dict[str, RecordingFile] = {}
         bags: dict[str, int] = {}
+        bag_files: set[str] = set()  # also left out where another folder has a link to them
         root = str(self.root)
         prefix = root if root.endswith(os.sep) else root + os.sep
         directories = [root]
@@ -548,7 +552,7 @@ class RecordingLibrary:
                                 path = os.path.realpath(path)
                                 if not (path.startswith(prefix) and path.lower().endswith(".mcap")):
                                     continue
-                            if stat.S_ISREG(stats.st_mode):
+                            if stat.S_ISREG(stats.st_mode) and is_utf8_path(path):
                                 found[path] = stats
                                 has_splits |= entry.name.startswith(bag_name)
             except OSError:
@@ -557,18 +561,18 @@ class RecordingLibrary:
                 splits: list[Path] = []
                 with suppress(ValueError):  # two files for one split, listed as they are
                     splits = find_bag_splits(Path(directory))
-                sizes = [
-                    stats.st_size
-                    for split in splits
-                    if (stats := found.pop(str(split.resolve()), None)) is not None
-                ]
-                if sizes:
-                    bags[_logical_path(directory, prefix)] = sum(sizes)
+                in_bag = {str(split.resolve()) for split in splits} & found.keys()
+                if in_bag:
+                    bag_files |= in_bag
+                    size = sum(found[path].st_size for path in in_bag)
+                    bags[_logical_path(directory, prefix)] = size
             for path, stats in found.items():
                 logical_path = _logical_path(path, prefix)
                 files[logical_path] = RecordingFile(
                     logical_path, path, stats.st_size, stats.st_mtime_ns
                 )
+        for path in bag_files:
+            files.pop(_logical_path(path, prefix), None)
         return files, bags
 
     def recording_details(
