@@ -6,7 +6,7 @@ import struct
 import sys
 import threading
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -122,7 +122,8 @@ NonChunkRecord = (
 )
 
 
-_ReaderReturnType = Iterable[tuple[Schema | None, Channel, Message]]
+_MessageTuple = tuple[Schema | None, Channel, Message]
+_ReaderReturnType = Generator[_MessageTuple, None, None]
 _ShouldIncludeType = Callable[[Channel, Schema | None], bool]
 
 
@@ -1445,7 +1446,7 @@ def include_topics(topics: str | Iterable[str]) -> Callable[[Channel, Schema | N
 
 
 def read_message(
-    stream: IO[bytes] | Iterable[IO[bytes] | _ReaderReturnType],
+    stream: IO[bytes] | Iterable[IO[bytes] | Iterable[_MessageTuple]],
     should_include: _ShouldIncludeType = _should_include_all,
     start_time_ns: int = 0,
     end_time_ns: int = sys.maxsize,
@@ -1469,7 +1470,7 @@ def read_message(
                 only effective with non-overlapping chunks.
 
     Returns:
-        Iterable of (schema, channel, message) tuples
+        Generator of (schema, channel, message) tuples
 
     Raises:
         McapError: If reverse=True on a non-seekable stream
@@ -1497,11 +1498,11 @@ def read_message(
         )
 
     if isinstance(stream, Iterable):
-        streams = cast("Iterable[IO[bytes] | _ReaderReturnType]", stream)
+        streams = cast("Iterable[IO[bytes] | Iterable[_MessageTuple]]", stream)
         remapper = Remapper()
 
         def remap_schema_channel(
-            generator: _ReaderReturnType,
+            generator: Iterable[_MessageTuple],
             stream_id: int,
         ) -> _ReaderReturnType:
             for schema, channel, message in generator:
@@ -1527,7 +1528,7 @@ def read_message(
                         num_workers,
                     )
                     if isinstance(s, io.IOBase)
-                    else cast("_ReaderReturnType", s),
+                    else cast("Iterable[_MessageTuple]", s),
                     stream_id=i,
                 )
                 for i, s in enumerate(streams)
@@ -1585,7 +1586,7 @@ class DecodedMessage:
 
 
 def read_message_decoded(
-    stream: IO[bytes] | Iterable[IO[bytes] | _ReaderReturnType],
+    stream: IO[bytes] | Iterable[IO[bytes] | Iterable[_MessageTuple]],
     should_include: _ShouldIncludeType = _should_include_all,
     start_time_ns: int = 0,
     end_time_ns: int = sys.maxsize,
@@ -1593,7 +1594,7 @@ def read_message_decoded(
     reverse: bool = False,
     validate_crc: bool = False,
     num_workers: int = 0,
-) -> Iterable[DecodedMessage]:
+) -> Generator[DecodedMessage, None, None]:
     decoders: dict[tuple[int, int], _DecoderFn] = {}
 
     # Split factories once so we can dispatch without per-message getattr.
