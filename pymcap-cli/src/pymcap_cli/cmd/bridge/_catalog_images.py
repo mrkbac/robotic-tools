@@ -101,7 +101,7 @@ def _load_image_model(device: Device, threads: int) -> _WorkerModel:
 
 def _load_model(device: Device, threads: int) -> ImageModel:
     if not default_model_dir().is_dir():
-        console.print("[dim]Catalog image search downloads its model, about 450 MB, once.[/]")
+        console.print("[dim]Catalog image search downloads its model, 450 to 700 MB, once.[/]")
     try:
         model = ImageModel(device=device, threads=threads)
         # Searching needs these. The first search shouldn't have to wait for the download.
