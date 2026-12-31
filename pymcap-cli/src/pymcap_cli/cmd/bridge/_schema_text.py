@@ -14,9 +14,19 @@ logger = logging.getLogger(__name__)
 _BINARY_SCHEMA_ENCODINGS = frozenset({"protobuf", "flatbuffer", "capnproto"})
 
 
+def _is_base64(data: bytes) -> bool:
+    try:
+        base64.b64decode(data, validate=True)
+    except ValueError:
+        return False
+    return True
+
+
 def schema_data_to_text(schema_encoding: str, data: bytes) -> str:
     """Raises ``UnicodeDecodeError`` when the data of a text encoding isn't UTF-8."""
-    if schema_encoding in _BINARY_SCHEMA_ENCODINGS:
+    # Up to 0.37.0, `bridge record` stored the base64 text itself. A real binary schema always
+    # has bytes that base64 doesn't use: a leading newline in protobuf, zeros in the others.
+    if schema_encoding in _BINARY_SCHEMA_ENCODINGS and not _is_base64(data):
         return base64.b64encode(data).decode("ascii")
     return data.decode("utf-8")
 

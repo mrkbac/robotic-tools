@@ -110,7 +110,7 @@ User-facing notes for releases.
   topics. They failed with "Schema for topic ... is not UTF-8".
 - `bridge record` stores binary schemas such as protobuf as they are. It stored the base64
   text that the server sends, which made those topics unreadable.
-  Record such topics again: `bridge serve` and `bridge play` no longer replay the old files.
+  `bridge serve` and `bridge play` still replay the old files.
 
 ### robo-ws-bridge
 
