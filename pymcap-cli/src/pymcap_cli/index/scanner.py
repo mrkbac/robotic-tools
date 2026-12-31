@@ -38,7 +38,7 @@ from concurrent.futures import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, overload
 
 import xxhash
 from small_mcap import (
@@ -51,10 +51,16 @@ from small_mcap import (
 )
 
 from pymcap_cli.index import SANE_EPOCH_NS
-from pymcap_cli.index.db import finish_session, intern_file_path, start_session
+from pymcap_cli.index.db import (
+    SQLITE_MAX_INT,
+    finish_session,
+    intern_file_path,
+    start_session,
+)
 from pymcap_cli.index.fingerprint import fingerprint_stream
 from pymcap_cli.index.summary_fingerprint import compute_schema_hash_map, summary_fingerprint
 from pymcap_cli.types.info_data import collect_channel_metrics
+from pymcap_cli.utils import is_utf8_path
 
 if TYPE_CHECKING:
     import sqlite3
@@ -224,7 +230,7 @@ def _iter_mcap_files(
     the first ``.mcap`` is yielded.
     """
     if root.is_file():
-        if root.suffix == ".mcap":
+        if root.suffix.lower() == ".mcap":
             yield root.resolve(), None
         return
     if not root.is_dir():
@@ -239,7 +245,7 @@ def _iter_mcap_files(
             return
         with scan_it:
             for entry in scan_it:
-                if not entry.name.endswith(".mcap"):
+                if not entry.name.lower().endswith(".mcap"):
                     continue
                 try:
                     st = entry.stat()
@@ -322,7 +328,7 @@ def _scan_directory(
                     if entry.is_dir(follow_symlinks=False):
                         new_dirs.append(entry.path)
                         continue
-                    if not entry.name.endswith(".mcap"):
+                    if not entry.name.lower().endswith(".mcap"):
                         continue
                     st = entry.stat()
                 except OSError:
@@ -354,7 +360,7 @@ def _iter_mcap_files_serial(
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
                         continue
-                    if not entry.name.endswith(".mcap"):
+                    if not entry.name.lower().endswith(".mcap"):
                         continue
                     st = entry.stat()
                 except OSError:
@@ -541,6 +547,28 @@ def unpack_distribution_blob(blob: bytes | None) -> list[int] | None:
     return list(struct.unpack(f"<{bucket_count}I", body))
 
 
+@overload
+def _limit_time(timestamp_ns: int) -> int: ...
+@overload
+def _limit_time(timestamp_ns: int | None) -> int | None: ...
+def _limit_time(timestamp_ns: int | None) -> int | None:
+    """SQLite has no room for times after 2262, such as -1 written as unsigned."""
+    return None if timestamp_ns is None else min(timestamp_ns, SQLITE_MAX_INT)
+
+
+def _check_range(content: _ContentRow) -> None:
+    """Reject numbers that SQLite can't store and only a damaged summary has."""
+    numbers = [
+        content.message_count,
+        content.compressed_size_bytes,
+        content.uncompressed_size_bytes,
+        *(channel.message_count for channel in content.channels),
+        *(channel.uncompressed_size_bytes for channel in content.channels),
+    ]
+    if any(number is not None and number > SQLITE_MAX_INT for number in numbers):
+        raise McapError("MCAP summary has a count or size that is out of range")
+
+
 def _build_content_row(
     summary_fp: str,
     info: RebuildInfo,
@@ -566,8 +594,8 @@ def _build_content_row(
             metadata=json.dumps(ch.metadata) if ch.metadata else None,
             message_count=channel_message_counts.get(ch.id),
             uncompressed_size_bytes=channel_sizes.get(ch.id),
-            message_start_time=metrics.message_start_time.get(ch.id),
-            message_end_time=metrics.message_end_time.get(ch.id),
+            message_start_time=_limit_time(metrics.message_start_time.get(ch.id)),
+            message_end_time=_limit_time(metrics.message_end_time.get(ch.id)),
             distribution_blob=(
                 _pack_distribution_counts(distribution)
                 if (distribution := metrics.per_channel_distributions.get(ch.id)) is not None
@@ -632,10 +660,10 @@ def _build_content_row(
         attachment_count=(stats.attachment_count if stats is not None else 0),
         metadata_count=(stats.metadata_count if stats is not None else 0),
         chunk_count=(stats.chunk_count if stats is not None else len(summary.chunk_indexes)),
-        message_start_time=(stats.message_start_time if stats is not None else 0),
-        message_end_time=(stats.message_end_time if stats is not None else 0),
-        sane_message_start_time=min(sane_starts) if sane_starts else None,
-        sane_message_end_time=max(sane_ends) if sane_ends else None,
+        message_start_time=_limit_time(stats.message_start_time if stats is not None else 0),
+        message_end_time=_limit_time(stats.message_end_time if stats is not None else 0),
+        sane_message_start_time=_limit_time(min(sane_starts, default=None)),
+        sane_message_end_time=_limit_time(max(sane_ends, default=None)),
         compression=compression,
         compressed_size_bytes=compressed_size_bytes,
         uncompressed_size_bytes=uncompressed_size_bytes,
@@ -688,6 +716,9 @@ def _process_file(
             )
 
         content = _build_content_row(summary_fp, info, inp.size_bytes, scan_kind, schema_hash_by_id)
+        _check_range(content)
+        if SQLITE_MAX_INT in (content.message_start_time, content.message_end_time):
+            logger.warning("Has a time after 2262, which the index can't hold: %s", inp.path)
         return _ScanResult(
             inp=inp,
             file_fingerprint=file_fp,
@@ -715,6 +746,22 @@ def _process_file(
             error_kind="corrupt",
             error_message=str(exc),
         )
+    except Exception as exc:  # noqa: BLE001 - damaged bytes raise anything, such as struct.error
+        return _ScanResult(
+            inp=inp,
+            file_fingerprint=file_fp,
+            error_kind="corrupt",
+            error_message=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def _current_content_id(conn: sqlite3.Connection, file_path_id: int) -> int | None:
+    """The content of a path now, which another process may have changed since the scan began."""
+    row = conn.execute(
+        "SELECT content_id FROM file_observation WHERE file_path_id = ? ORDER BY id DESC LIMIT 1",
+        (file_path_id,),
+    ).fetchone()
+    return None if row is None else row[0]
 
 
 def _record_observation(
@@ -722,10 +769,10 @@ def _record_observation(
     inp: _ScanInput,
     file_fp: str,
     content_id: int | None,
-    previous_content_id: int | None,
     session_id: int,
 ) -> None:
     file_path_id = intern_file_path(conn, str(inp.path))
+    previous_content_id = _current_content_id(conn, file_path_id)
     conn.execute(
         """INSERT INTO file_observation
            (file_path_id, size_bytes, mtime_ns, inode, file_fingerprint,
@@ -735,7 +782,7 @@ def _record_observation(
             file_path_id,
             inp.size_bytes,
             inp.mtime_ns,
-            inp.inode,
+            inp.inode if inp.inode <= SQLITE_MAX_INT else None,  # such as from mergerfs
             file_fp,
             content_id,
             session_id,
@@ -816,10 +863,10 @@ def _record_error(
 def _record_deletion(
     conn: sqlite3.Connection,
     abs_path: str,
-    previous_content_id: int | None,
     session_id: int,
 ) -> None:
     file_path_id = intern_file_path(conn, abs_path)
+    previous_content_id = _current_content_id(conn, file_path_id)
     conn.execute(
         """INSERT INTO file_observation
            (file_path_id, size_bytes, mtime_ns, inode, file_fingerprint,
@@ -1128,6 +1175,8 @@ def scan(
     rebuild_missing: bool = False,
     read_message_indexes: bool = False,
     force_rebuild: bool = False,
+    settle_s: float = 0,
+    is_rescan: bool = False,
     progress: ScanProgressCallback | None = None,
 ) -> ScanStats:
     """Scan ``root`` and update ``conn``.
@@ -1140,6 +1189,10 @@ def scan(
     times, etc.) get refreshed in place. Per-channel metrics are refreshed
     only when this scan reads MessageIndex records or rebuilds a missing
     summary.
+
+    Files changed within the last ``settle_s`` seconds are left for a later
+    scan: they are probably still being written. ``is_rescan=True`` is for
+    frequent scans: one that finds no change leaves no session behind.
     """
     stats = ScanStats()
     current_files = _current_files_for_root(conn, root, recurse=recurse)
@@ -1177,9 +1230,7 @@ def scan(
 
     def _record_scan_error(inp: _ScanInput, kind: str, message: str, file_fp: str = "") -> None:
         active_session_id = _ensure_session()
-        previous = current_files.get(str(inp.path))
-        previous_content_id = None if previous is None else previous[2]
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         try:
             _record_error(conn, inp, kind, message, active_session_id)
             _record_observation(
@@ -1187,7 +1238,6 @@ def scan(
                 inp,
                 file_fp,
                 None,
-                previous_content_id,
                 active_session_id,
             )
             conn.execute("COMMIT")
@@ -1198,8 +1248,6 @@ def scan(
     def _record_scan_result(result: _ScanResult) -> None:
         """Apply one scan result. Caller wraps a batch in a single BEGIN/COMMIT."""
         active_session_id = _ensure_session()
-        previous = current_files.get(str(result.inp.path))
-        previous_content_id = None if previous is None else previous[2]
         if result.error_kind is not None:
             _record_error(
                 conn,
@@ -1213,7 +1261,6 @@ def scan(
                 result.inp,
                 result.file_fingerprint or "",
                 None,
-                previous_content_id,
                 active_session_id,
             )
             stats.errored += 1
@@ -1225,7 +1272,6 @@ def scan(
                 result.inp,
                 result.file_fingerprint or "",
                 content_id,
-                previous_content_id,
                 active_session_id,
             )
             file_fp_cache[result.file_fingerprint or ""] = result.summary_fingerprint
@@ -1248,7 +1294,6 @@ def scan(
                     result.inp,
                     result.file_fingerprint or "",
                     content_id,
-                    previous_content_id,
                     active_session_id,
                 )
                 stats.fingerprint_reused += 1
@@ -1270,7 +1315,6 @@ def scan(
                     result.inp,
                     result.file_fingerprint or "",
                     content_id,
-                    previous_content_id,
                     active_session_id,
                 )
                 known_summary_fps.add(result.summary_fingerprint)
@@ -1324,16 +1368,20 @@ def scan(
             if not buffered_inputs:
                 return
             _ensure_caches()
-            conn.execute("BEGIN")
+            # Read the files first: a slow disk must not keep other writers waiting.
+            results = [
+                _process_file(
+                    inp,
+                    file_fp_cache=file_fp_cache,
+                    known_summary_fps=known_summary_fps,
+                    rebuild_missing=rebuild_missing,
+                    read_message_indexes=read_message_indexes,
+                )
+                for inp in buffered_inputs
+            ]
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                for inp in buffered_inputs:
-                    result = _process_file(
-                        inp,
-                        file_fp_cache=file_fp_cache,
-                        known_summary_fps=known_summary_fps,
-                        rebuild_missing=rebuild_missing,
-                        read_message_indexes=read_message_indexes,
-                    )
+                for result in results:
                     _record_scan_result(result)
                 conn.execute("COMMIT")
             except Exception:
@@ -1362,7 +1410,7 @@ def scan(
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             if not done:
                 return
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 for future in done:
                     _record_scan_result(future.result())
@@ -1384,8 +1432,13 @@ def scan(
                 on_dir_done=_on_dir_done,
                 walker_workers=walker_workers,
             ):
+                if not is_utf8_path(str(path)):
+                    if not is_rescan or retry_errors:  # a server says it only once
+                        logger.warning("Skipped, its name is not valid UTF-8: %a", str(path))
+                    continue
                 stats.discovered += 1
-                _ensure_session()
+                if not is_rescan:
+                    _ensure_session()
                 abs_path = str(path)
                 current_paths.discard(abs_path)
                 if walker_st is not None:
@@ -1407,6 +1460,8 @@ def scan(
                     mtime_ns=st.st_mtime_ns,
                     inode=st.st_ino,
                 )
+                if 0 <= time.time() - st.st_mtime < settle_s:
+                    continue
                 previous = current_files.get(abs_path)
                 if (
                     not force_rebuild
@@ -1422,6 +1477,7 @@ def scan(
                 if (
                     not force_rebuild
                     and not retry_errors
+                    and previous is not None  # else it was gone and needs a new observation
                     and _error_skip(conn, inp, rebuild_missing=rebuild_missing)
                 ):
                     stats.error_skipped += 1
@@ -1464,12 +1520,11 @@ def scan(
 
         for abs_path in sorted(current_paths):
             active_session_id = _ensure_session()
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 _record_deletion(
                     conn,
                     abs_path,
-                    current_files[abs_path][2],
                     active_session_id,
                 )
                 conn.execute("COMMIT")

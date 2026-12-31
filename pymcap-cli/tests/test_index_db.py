@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import pytest
 from pymcap_cli.index import migrations
 from pymcap_cli.index.db import (
     CURRENT_SCHEMA_VERSION,
-    IndexDbNeedsMigrationError,
+    IndexDbVersionError,
     connect,
     default_db_path,
     finish_session,
@@ -44,6 +45,7 @@ def test_connect_creates_db_and_applies_schema(tmp_path: Path) -> None:
             "channel_metadata",
             "file_observation",
             "scan_error",
+            "derived",
         }.issubset(tables)
 
         views = {
@@ -54,6 +56,15 @@ def test_connect_creates_db_and_applies_schema(tmp_path: Path) -> None:
 
         applied = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
         assert applied == [(version,) for version in range(1, CURRENT_SCHEMA_VERSION + 1)]
+
+
+def test_connect_creates_db_from_several_connections_at_once(tmp_path: Path) -> None:
+    def create(attempt: int) -> int:
+        with open_db(tmp_path / f"{attempt // 4}.sqlite") as conn:
+            return conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+
+    with ThreadPoolExecutor(4) as executor:
+        assert set(executor.map(create, range(24))) == {CURRENT_SCHEMA_VERSION}
 
 
 def test_reopen_is_idempotent(tmp_path: Path) -> None:
@@ -161,7 +172,7 @@ def test_read_only_open_rejects_pending_migrations_without_mutating(tmp_path: Pa
     finally:
         probe.close()
 
-    with pytest.raises(IndexDbNeedsMigrationError) as excinfo:
+    with pytest.raises(IndexDbVersionError) as excinfo:
         connect(db_path, read_only=True)
 
     assert excinfo.value.current_version == 1
@@ -202,3 +213,20 @@ def test_failed_migration_rolls_back_schema_change(
         assert version == 0
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("is_read_only", [True, False])
+def test_connect_leaves_a_database_of_a_newer_version_alone(
+    tmp_path: Path, is_read_only: bool
+) -> None:
+    db_path = tmp_path / "index.sqlite"
+    connect(db_path).close()
+    raw = sqlite3.connect(db_path)
+    raw.execute("PRAGMA user_version = 9999")
+    raw.close()
+    before = db_path.read_bytes()
+
+    with pytest.raises(IndexDbVersionError, match=r"schema v9999.*update pymcap-cli"):
+        connect(db_path, read_only=is_read_only)
+
+    assert db_path.read_bytes() == before

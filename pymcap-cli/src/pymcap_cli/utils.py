@@ -591,3 +591,12 @@ def output_overwrites_input(input_path: str, output: Path) -> bool:
         return input_file.samefile(output)
     except FileNotFoundError:
         return False
+
+
+def is_utf8_path(path: str) -> bool:
+    """Whether a path can be stored as text; Linux allows file names with any bytes."""
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        return False
+    return True

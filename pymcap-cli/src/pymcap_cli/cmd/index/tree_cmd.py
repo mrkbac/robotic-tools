@@ -14,13 +14,13 @@ from pymcap_cli.cmd._cli_options import IndexDbOption, IndexFolderOption, IndexM
 from pymcap_cli.cmd.index._helpers import (
     _format_count,
     _path_prefix_predicate,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     _safe_duration_ns,
     console,
 )
 from pymcap_cli.index import SANE_EPOCH_NS
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 from pymcap_cli.utils import bytes_to_human
 
 _TreeRow = tuple[
@@ -386,8 +386,8 @@ def tree_cmd(
             ).fetchall()
             channel_masks = _load_channel_masks(conn)
             csig_to_schema_bit = _load_csig_to_schema_bit(conn)
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     if not rows:

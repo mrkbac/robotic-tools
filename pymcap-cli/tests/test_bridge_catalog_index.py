@@ -1,459 +1,679 @@
-"""Tests for the cached per-recording catalog index."""
+"""Tests for the background index behind the Digitalis catalog."""
 
 from __future__ import annotations
 
-import base64
-import io
-import json
-import subprocess
-import threading
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
+import pymcap_cli.index.scanner as scanner_module
 import pytest
-from mcap_ros2_support_fast.writer import ROS2EncoderFactory
-from PIL import Image
-from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex
-from pymcap_cli.cmd.bridge._sensor_sampling import SensorSample, SensorSampler
-from small_mcap import CompressionType, McapWriter, Schema
+from pymcap_cli.cmd.bridge._catalog import create_catalog
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, RecordingIndexer
+from pymcap_cli.cmd.bridge._catalog_previews import previews_version
+from pymcap_cli.cmd.bridge._library import RecordingLibrary
+from pymcap_cli.index.db import open_db
+from small_mcap import McapWriter
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Mapping
+    from multiprocessing.process import BaseProcess
     from pathlib import Path
 
-    from pymcap_cli.cmd.bridge._library import JsonValue
+    from pymcap_cli.index.derived import JsonValue
 
-_TIME = """
-================================================================================
-MSG: std_msgs/Header
-builtin_interfaces/Time stamp
-string frame_id
-================================================================================
-MSG: builtin_interfaces/Time
-int32 sec
-uint32 nanosec
-"""
-_NAVSATFIX = (
-    """std_msgs/Header header
-sensor_msgs/NavSatStatus status
-float64 latitude
-float64 longitude
-float64 altitude
-float64[9] position_covariance
-uint8 position_covariance_type
-================================================================================
-MSG: sensor_msgs/NavSatStatus
-int8 status
-uint16 service
-"""
-    + _TIME
-)
-_COMPRESSED_IMAGE = "std_msgs/Header header\nstring format\nuint8[] data\n" + _TIME
 _START_NS = 1_700_000_000_000_000_000
-_SECOND_NS = 1_000_000_000
+_VERSION = 12
 
 
-def _jpeg(width: int, height: int) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), (200, 30, 30)).save(buf, format="JPEG")
-    return buf.getvalue()
-
-
-def _write_recording(path: Path, duration_s: int) -> None:
-    """GPS at 1 Hz (every 5th fix unusable), cameras at 2 Hz, 2 Hz and 0.1 Hz."""
+def _write(
+    path: Path,
+    *,
+    topic: str = "/LIDAR_TOP",
+    start_ns: int = _START_NS,
+    payload: bytes = b"payload",
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    schemas = {
-        1: Schema(
-            id=1, name="sensor_msgs/msg/NavSatFix", encoding="ros2msg", data=_NAVSATFIX.encode()
-        ),
-        2: Schema(
-            id=2,
-            name="sensor_msgs/msg/CompressedImage",
-            encoding="ros2msg",
-            data=_COMPRESSED_IMAGE.encode(),
-        ),
+    with path.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start()
+        writer.add_schema(1, "example/Raw", "text", b"bytes data")
+        writer.add_channel(1, topic, "raw", 1)
+        writer.add_message(1, start_ns, payload, publish_time=start_ns)
+        writer.finish()
+    return path
+
+
+@pytest.fixture
+def made(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The names of the recordings that previews were made of, instead of making them."""
+    names: list[str] = []
+
+    def make_previews(
+        path: Path, fingerprint: str, version: int, store: Path, *, verify: Callable[[], None]
+    ) -> dict[str, JsonValue]:
+        names.append(path.name)
+        if "broken" in path.name:
+            raise ValueError("no chunks")
+        verify()
+        frames = catalog_index_module.previews_file(store, fingerprint, version)
+        frames.parent.mkdir(parents=True, exist_ok=True)
+        frames.touch()
+        return {"list": {"thumbnail": f"{path.name}-{version}.jpg"}, "details": {}}
+
+    monkeypatch.setattr(catalog_index_module, "make_previews", make_previews)
+    monkeypatch.setattr(catalog_index_module, "previews_version", lambda: _VERSION)
+    return names
+
+
+def _index(
+    library: RecordingLibrary,
+    tmp_path: Path,
+    *,
+    version: int = _VERSION,
+    settle_s: float = 0,
+    create_executor: Callable[[], Executor] = lambda: ThreadPoolExecutor(1),
+) -> None:
+    db_path = tmp_path / "store" / "index.sqlite"
+    RecordingIndexer(library, db_path, version, create_executor, settle_s=settle_s).run(
+        rescan_s=None
+    )
+
+
+def _catalog(library: RecordingLibrary, tmp_path: Path) -> dict[str, JsonValue]:
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    return create_catalog(library, index)
+
+
+def _thumbnails(catalog: Mapping[str, JsonValue]) -> dict[str, str | None]:
+    return {recording["id"]: recording.get("thumbnail") for recording in catalog["recordings"]}
+
+
+def test_recording_indexer_makes_the_newest_recording_first(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    for name, start_ns in (("b", 2), ("a", 3), ("c", 1)):
+        _write(root / f"{name}.mcap", start_ns=_START_NS + start_ns)
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert made == ["a.mcap", "b.mcap", "c.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "a.mcap": "a.mcap-12.jpg",
+        "b.mcap": "b.mcap-12.jpg",
+        "c.mcap": "c.mcap-12.jpg",
     }
-    encoders = ROS2EncoderFactory()
-    frame = _jpeg(480, 240)
-    with path.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=4096, compression=CompressionType.NONE)
-        writer.start(profile="ros2")
-        for schema in schemas.values():
-            writer.add_schema(schema.id, schema.name, schema.encoding, schema.data)
-        writer.add_channel(1, "/gps/fix", "cdr", 1)
-        writer.add_channel(2, "/camera/front", "cdr", 2)
-        writer.add_channel(3, "/camera/rear", "cdr", 2)
-        writer.add_channel(4, "/camera/front/throttled", "cdr", 2)
-        encode_fix = encoders.encoder_for(schemas[1])
-        encode_image = encoders.encoder_for(schemas[2])
-        assert encode_fix is not None
-        assert encode_image is not None
-        for tick in range(duration_s * 2):
-            log_time = _START_NS + tick * _SECOND_NS // 2
-            if tick % 2 == 0:
-                second = tick // 2
-                unusable = second % 5 == 4
-                fix = {
-                    "status": {"status": -1 if unusable else 0, "service": 1},
-                    "latitude": 52.5 + second * 0.0001,
-                    "longitude": 13.4 + second * 0.0001,
-                    "position_covariance": [0.0] * 9,
-                }
-                writer.add_message(1, log_time, bytes(encode_fix(fix)), publish_time=log_time)
-            image = bytes(encode_image({"format": "jpeg", "data": frame}))
-            writer.add_message(2, log_time, image, publish_time=log_time)
-            writer.add_message(3, log_time, image, publish_time=log_time)
-            if tick % 20 == 0:
-                writer.add_message(4, log_time, image, publish_time=log_time)
-        writer.finish()
 
 
-def test_catalog_index_samples_tracks_and_previews(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=60)
-    index = CatalogIndex(tmp_path / "cache")
-
-    assert index.get(recording, "example.mcap") is None
-    index.wait()
-    fields = index.get(recording, "example.mcap")
-
-    assert fields is not None
-    assert fields["topics"] == [
-        {"name": "/camera/front", "schema": "sensor_msgs/msg/CompressedImage", "messages": 120},
-        {
-            "name": "/camera/front/throttled",
-            "schema": "sensor_msgs/msg/CompressedImage",
-            "messages": 6,
-        },
-        {"name": "/camera/rear", "schema": "sensor_msgs/msg/CompressedImage", "messages": 120},
-        {"name": "/gps/fix", "schema": "sensor_msgs/msg/NavSatFix", "messages": 60},
-    ]
-    assert fields["messages"] == 306
-    assert fields["start"] == "2023-11-14T22:13:20.000000000Z"
-    assert fields["end"] == "2023-11-14T22:14:19.500000000Z"
-
-    [track] = fields["tracks"]
-    assert track["topic"] == "/gps/fix"
-    assert 20 <= len(track["points"]) <= 30
-    valid = {(round(13.4 + s * 0.0001, 5), round(52.5 + s * 0.0001, 5)) for s in range(60)}
-    unusable = {(round(13.4 + s * 0.0001, 5), round(52.5 + s * 0.0001, 5)) for s in range(4, 60, 5)}
-    assert {tuple(point) for point in track["points"]} <= valid - unusable
-
-    previews = fields["previews"]
-    assert [preview["topic"] for preview in previews] == ["/camera/front", "/camera/rear"]
-    frames = previews[0]["frames"]
-    assert 20 <= len(frames) <= 30
-    offsets = [frame["offset"] for frame in frames]
-    assert offsets == sorted(offsets)
-    assert 0 <= offsets[0] < 3
-    assert offsets[-1] <= 59.5
-    assert fields["thumbnail"] == frames[len(frames) // 4]["url"]
-    jpeg = (tmp_path / "cache" / frames[0]["url"].removeprefix("previews/")).read_bytes()
-    assert Image.open(io.BytesIO(jpeg)).size == (240, 120)
-
-
-def test_catalog_index_cache_hit_does_not_reopen_the_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_recording_indexer_keeps_previews_of_a_moved_recording(
+    tmp_path: Path, made: list[str]
 ) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=20)
-    first = CatalogIndex(tmp_path / "cache")
-    first.get(recording, "example.mcap")
-    first.wait()
-    expected = first.get(recording, "example.mcap")
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    (root / "scene").mkdir()
+    recording.rename(root / "scene" / "moved.mcap")
 
-    def fail_open(*_args, **_kwargs):
-        raise AssertionError("a cache hit must not read the recording")
+    _index(library, tmp_path)
 
-    monkeypatch.setattr(catalog_index_module.McapFile, "open", fail_open)
-
-    assert CatalogIndex(tmp_path / "cache").get(recording, "example.mcap") == expected
-    summary = tmp_path / "cache" / expected["thumbnail"].removeprefix("previews/")
-    assert json.loads((summary.parents[1] / "summary.json").read_text()) == expected
+    assert made == ["example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"scene/moved.mcap": "example.mcap-12.jpg"}
 
 
-def test_catalog_index_reindexes_a_changed_file(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=20)
-    index = CatalogIndex(tmp_path / "cache")
-    index.get(recording, "example.mcap")
-    index.wait()
-
-    _write_recording(recording, duration_s=30)
-
-    assert index.get(recording, "example.mcap") is None
-    index.wait()
-    fields = index.get(recording, "example.mcap")
-    assert fields is not None
-    assert fields["messages"] == 30 + 60 + 60 + 3
-
-
-def test_catalog_index_samples_json_encoded_foxglove_topics(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    frame = base64.b64encode(_jpeg(320, 240)).decode()
-    with recording.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=2048, compression=CompressionType.NONE)
-        writer.start()
-        writer.add_schema(1, "foxglove.LocationFix", "jsonschema", b"{}")
-        writer.add_schema(2, "foxglove.CompressedImage", "jsonschema", b"{}")
-        writer.add_channel(1, "/gps/fix", "json", 1)
-        writer.add_channel(2, "/camera/front", "json", 2)
-        for second in range(20):
-            log_time = _START_NS + second * _SECOND_NS
-            fix = {"latitude": 48.1 + second * 0.001, "longitude": 11.5, "altitude": 500.0}
-            image = {"format": "jpeg", "data": frame}
-            writer.add_message(1, log_time, json.dumps(fix).encode(), publish_time=log_time)
-            writer.add_message(2, log_time, json.dumps(image).encode(), publish_time=log_time)
-        writer.finish()
-    index = CatalogIndex(tmp_path / "cache")
-    index.get(recording, "example.mcap")
-    index.wait()
-
-    fields = index.get(recording, "example.mcap")
-
-    assert fields is not None
-    [track] = fields["tracks"]
-    assert track["points"][0] == [11.5, 48.1]
-    assert len(track["points"]) >= 8
-    [preview] = fields["previews"]
-    assert preview["topic"] == "/camera/front"
-    jpeg = (tmp_path / "cache" / preview["frames"][0]["url"].removeprefix("previews/")).read_bytes()
-    assert Image.open(io.BytesIO(jpeg)).size == (240, 180)
-
-
-def test_catalog_index_without_pillow_keeps_topics_and_tracks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_recording_indexer_indexes_a_changed_recording_again(
+    tmp_path: Path, made: list[str]
 ) -> None:
-    monkeypatch.setattr(catalog_index_module, "has_pillow", lambda: False)
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=20)
-    index = CatalogIndex(tmp_path / "cache")
-    index.get(recording, "example.mcap")
-    index.wait()
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap", topic="/LIDAR_TOP")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
 
-    fields = index.get(recording, "example.mcap")
+    _write(recording, topic="/CAM_FRONT_LEFT")
+    outdated = _catalog(library, tmp_path)
+    _index(library, tmp_path)
 
-    assert fields is not None
-    assert fields["messages"] == 20 + 40 + 40 + 2
-    assert [track["topic"] for track in fields["tracks"]] == ["/gps/fix"]
-    assert "previews" not in fields
-    assert "thumbnail" not in fields
-
-
-def _png(width: int, height: int) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), (200, 30, 30)).save(buf, format="PNG")
-    return buf.getvalue()
+    assert "topicSet" not in outdated["recordings"][0]
+    assert outdated["topicSets"] == []
+    assert outdated["indexing"] == {"done": 0, "total": 1}
+    assert made == ["example.mcap", "example.mcap"]
+    [topics] = _catalog(library, tmp_path)["topicSets"]
+    assert [topic["name"] for topic in topics] == ["/CAM_FRONT_LEFT"]
 
 
-def _write_images(path: Path, images: dict[str, list[tuple[int, bytes]]], empty: list[str]) -> None:
-    """JSON images per topic as (log time, data), and channels without any message."""
-    with path.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
-        writer.start()
-        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
-        for channel_id, topic in enumerate([*images, *empty], start=1):
-            writer.add_channel(channel_id, topic, "json", 1)
-        for channel_id, messages in enumerate(images.values(), start=1):
-            for log_time, data in messages:
-                message = json.dumps({"format": "", "data": base64.b64encode(data).decode()})
-                writer.add_message(channel_id, log_time, message.encode(), publish_time=log_time)
-        writer.finish()
-
-
-def _index(recording: Path, cache_dir: Path) -> dict[str, JsonValue]:
-    index = CatalogIndex(cache_dir)
-    index.get(recording, "example.mcap")
-    index.wait()
-    fields = index.get(recording, "example.mcap")
-    assert fields is not None
-    return fields
-
-
-def test_catalog_index_leaves_out_damaged_frames_only(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    frames = [_png(4, 2)] * 20
-    frames[0] = b"damaged"
-    frames[4] = _png(1, 2000)  # too tall for a JPEG once scaled
-    messages = [(_START_NS + i * _SECOND_NS, frame) for i, frame in enumerate(frames)]
-    _write_images(recording, {"/CAM_FRONT": messages}, [])
-
-    [preview] = _index(recording, tmp_path / "cache")["previews"]
-
-    # Ten samples over 19 s; those at 0 and 4 s are the damaged ones.
-    assert [frame["offset"] for frame in preview["frames"]] == [2, 6, 8, 10, 12, 14, 16, 18]
-
-
-def test_catalog_index_spreads_previews_despite_a_message_at_time_zero(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(21)]
-    _write_images(recording, {"/CAM_FRONT": [(0, _png(4, 2)), *messages]}, [])
-
-    [preview] = _index(recording, tmp_path / "cache")["previews"]
-
-    assert [frame["offset"] for frame in preview["frames"]] == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
-
-
-def test_catalog_index_prefers_cameras_with_messages(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    messages = [(_START_NS + i * _SECOND_NS, _png(4, 2)) for i in range(4)]
-    _write_images(recording, {"/CAM_FRONT": messages}, ["/CAM_BACK", "/CAM_BACK_LEFT"])
-
-    previews = _index(recording, tmp_path / "cache")["previews"]
-
-    assert [preview["topic"] for preview in previews] == ["/CAM_FRONT"]
-
-
-def test_catalog_index_ignores_images_on_a_gps_topic(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    image = json.dumps({"format": "", "data": base64.b64encode(_png(4, 2)).decode()}).encode()
-    with recording.open("wb") as stream:
-        writer = McapWriter(stream, chunk_size=64, compression=CompressionType.NONE)
-        writer.start()
-        writer.add_schema(1, "foxglove.CompressedImage", "jsonschema", b"{}")
-        writer.add_schema(2, "foxglove.LocationFix", "jsonschema", b"{}")
-        writer.add_channel(1, "/CAM_FRONT", "json", 1)
-        writer.add_channel(2, "/CAM_BACK", "json", 1)
-        writer.add_channel(3, "/mixed", "json", 1)
-        writer.add_channel(4, "/mixed", "json", 2)
-        for second in range(20):
-            log_time = _START_NS + second * _SECOND_NS
-            writer.add_message(1, log_time, image, publish_time=log_time)
-            writer.add_message(2, log_time, image, publish_time=log_time)
-            fix = b'{"latitude": 1, "longitude": 1}'
-            is_fix = second < 2
-            writer.add_message(
-                4 if is_fix else 3, log_time, fix if is_fix else image, publish_time=log_time
-            )
-        writer.finish()
-
-    fields = _index(recording, tmp_path / "cache")
-
-    assert [preview["topic"] for preview in fields["previews"]] == ["/CAM_BACK", "/CAM_FRONT"]
-    assert fields["tracks"] == [{"topic": "/mixed", "points": [[1.0, 1.0]]}]
-
-
-def _write_video_recording(path: Path) -> None:
-    """A 10 s H.264 stream at 10 Hz with a keyframe every second, next to a raw camera."""
-    stream = subprocess.run(
-        [
-            *("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=320x160:r=10:d=10"),
-            *("-c:v", "libx264", "-g", "10", "-bf", "0", "-x264-params", "aud=1:repeat-headers=1"),
-            *("-f", "h264", "-"),
-        ],
-        check=True,
-        capture_output=True,
-    ).stdout
-    delimiter = b"\x00\x00\x00\x01\x09"
-    packets = [delimiter + packet for packet in stream.split(delimiter)[1:]]
-    assert len(packets) == 100
-    with path.open("wb") as file:
-        writer = McapWriter(file, chunk_size=2048, compression=CompressionType.NONE)
-        writer.start()
-        writer.add_schema(1, "foxglove.CompressedVideo", "jsonschema", b"{}")
-        writer.add_schema(2, "foxglove.RawImage", "jsonschema", b"{}")
-        writer.add_channel(1, "/CAM_FRONT/video", "json", 1)
-        writer.add_channel(2, "/CAM_BACK/image_raw", "json", 2)
-        for index, packet in enumerate(packets):
-            log_time = _START_NS + index * _SECOND_NS // 10
-            video = {"format": "h264", "data": base64.b64encode(packet).decode()}
-            writer.add_message(1, log_time, json.dumps(video).encode(), publish_time=log_time)
-            raw = {
-                "width": 2,
-                "height": 1,
-                "encoding": "rgb8",
-                "step": 6,
-                "data": base64.b64encode(b"\x00\x00\xff" * 2).decode(),
-            }
-            writer.add_message(2, log_time, json.dumps(raw).encode(), publish_time=log_time)
-        writer.finish()
-
-
-def test_catalog_index_previews_video_keyframes_and_raw_images(tmp_path: Path) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_video_recording(recording)
-    index = CatalogIndex(tmp_path / "cache")
-    index.get(recording, "example.mcap")
-    index.wait()
-
-    fields = index.get(recording, "example.mcap")
-
-    assert fields is not None
-    video, raw = fields["previews"]
-    assert video["topic"] == "/CAM_FRONT/video"
-    assert [frame["offset"] for frame in video["frames"]] == [0, 2, 3, 4, 5, 7, 8, 9]
-    assert raw["topic"] == "/CAM_BACK/image_raw"
-    assert len(raw["frames"]) == 8
-    for preview, expected in ((video, (254, 0, 0)), (raw, (0, 0, 254))):
-        url = preview["frames"][-1]["url"].removeprefix("previews/")
-        pixel = Image.open(tmp_path / "cache" / url).convert("RGB").getpixel((1, 0))
-        assert pixel == pytest.approx(expected, abs=6)
-
-
-def test_catalog_index_without_ffmpeg_leaves_video_out_until_it_is_there(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_recording_indexer_makes_previews_again_for_a_newer_version_only(
+    tmp_path: Path, made: list[str]
 ) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_video_recording(recording)
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
 
-    def previewed_topics() -> list[str]:
-        index = CatalogIndex(tmp_path / "cache")
-        index.get(recording, "example.mcap")
-        index.wait()
-        fields = index.get(recording, "example.mcap")
-        assert fields is not None
-        return [preview["topic"] for preview in fields["previews"]]
+    for version in (11, 12, 11):
+        _index(library, tmp_path, version=version)
+
+    assert len(made) == 2
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
+
+
+def test_recording_indexer_makes_deleted_previews_again(tmp_path: Path, made: list[str]) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+
+    shutil.rmtree(tmp_path / "store" / "previews")
+    _index(library, tmp_path)
+
+    assert len(made) == 2
+
+
+def test_recording_indexer_retries_a_failed_recording_after_a_restart(
+    tmp_path: Path, made: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "broken.mcap", start_ns=_START_NS + 1)
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+    catalog = _catalog(library, tmp_path)
+    _index(library, tmp_path)
+
+    assert _thumbnails(catalog) == {"broken.mcap": None, "example.mcap": "example.mcap-12.jpg"}
+    assert catalog["recordings"][0]["messages"] == 1
+    assert "indexing" not in catalog
+    assert made == ["broken.mcap", "example.mcap", "broken.mcap"]
+    assert "Catalog index failed broken.mcap: no chunks" in capsys.readouterr().out
+
+
+def test_recording_indexer_waits_until_a_recording_is_complete(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path, settle_s=60)
+    assert made == []
+    assert _catalog(library, tmp_path)["indexing"] == {"done": 0, "total": 1}
+
+    a_minute_ago = time.time() - 61
+    os.utime(recording, (a_minute_ago, a_minute_ago))
+    _index(library, tmp_path, settle_s=60)
+    assert made == ["example.mcap"]
+
+
+def test_recording_indexer_reads_only_the_selected_recordings(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    selected = (_write(root / "a" / "example.mcap"), _write(root / "b" / "other.mcap", topic="/b"))
+    _write(root / "a" / "not-selected.mcap", topic="/c")
+
+    _index(RecordingLibrary.from_paths(selected), tmp_path)
+
+    with open_db(tmp_path / "store" / "index.sqlite", read_only=True) as conn:
+        paths = {path for (path,) in conn.execute("SELECT abs_path FROM current_file")}
+    assert paths == {str(path) for path in selected}
+    assert sorted(made) == ["example.mcap", "other.mcap"]
+
+
+@pytest.mark.usefixtures("made")
+def test_recording_indexer_blames_only_the_recording_that_kills_its_worker(
+    tmp_path: Path,
+) -> None:
+    class CrashingExecutor(Executor):
+        """Like a process pool: once a worker dies, everything that runs with it fails."""
+
+        def __init__(self) -> None:
+            self._is_broken = False
+
+        def submit(self, fn: Callable, /, *args, **_kwargs) -> Future:
+            future: Future = Future()
+            self._is_broken |= args[0].label == "killer.mcap"
+            if self._is_broken:
+                future.set_exception(BrokenProcessPool("a worker died"))
+            else:
+                future.set_result(fn(*args))
+            return future
+
+    root = tmp_path / "recordings"
+    _write(root / "killer.mcap", start_ns=_START_NS + 1)
+    _write(root / "a.mcap")
+    _write(root / "b.mcap", topic="/CAM_FRONT")
+    library = RecordingLibrary(root)
+
+    RecordingIndexer(
+        library,
+        tmp_path / "store" / "index.sqlite",
+        _VERSION,
+        CrashingExecutor,
+        cores=3,
+        settle_s=0,
+    ).run(rescan_s=None)
+
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "a.mcap": "a.mcap-12.jpg",
+        "b.mcap": "b.mcap-12.jpg",
+        "killer.mcap": None,
+    }
+
+
+def test_recording_indexer_retries_an_unreadable_recording_after_a_restart(
+    tmp_path: Path, made: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    def fail_read(*_args) -> str:
+        raise OSError("input/output error")
 
     with monkeypatch.context() as patch:
-        patch.setattr(catalog_index_module, "has_video_support", lambda: False)
-        assert previewed_topics() == ["/CAM_BACK/image_raw"]
-        assert "previews of video need ffmpeg" in capsys.readouterr().out
+        patch.setattr(scanner_module, "fingerprint_stream", fail_read)
+        _index(library, tmp_path)
+    assert made == []
 
-    assert previewed_topics() == ["/CAM_FRONT/video", "/CAM_BACK/image_raw"]
+    _index(library, tmp_path)
+
+    assert made == ["example.mcap"]
 
 
-def test_catalog_index_reports_an_unwritable_cache_dir(
+@pytest.mark.usefixtures("made")
+def test_recording_indexer_tells_recordings_with_the_same_summary_apart(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "original.mcap", payload=b"original")
+    _write(root / "blurred.mcap", payload=b"blurred")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "blurred.mcap": "blurred.mcap-12.jpg",
+        "original.mcap": "original.mcap-12.jpg",
+    }
+
+
+def test_recording_indexer_indexes_a_selected_file_with_an_upper_case_suffix(
+    tmp_path: Path, made: list[str]
+) -> None:
+    recording = _write(tmp_path / "recordings" / "EXAMPLE.MCAP")
+
+    _index(RecordingLibrary.from_paths((recording,)), tmp_path)
+
+    assert made == ["EXAMPLE.MCAP"]
+
+
+def test_catalog_index_counts_an_unreadable_recording_as_done(
+    tmp_path: Path, made: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "recordings"
+    root.mkdir()
+    (root / "example.mcap").write_bytes(b"not an MCAP")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+    catalog = _catalog(library, tmp_path)
+
+    assert "without a readable summary: 1" in capsys.readouterr().out
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert "indexing" not in catalog
+    assert made == []
+
+
+def test_catalog_index_deleted_while_serving_still_lists_recordings(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    shutil.rmtree(tmp_path / "store")
+
+    catalog = create_catalog(library, index)
+
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert catalog["indexing"] == {"done": 0, "total": 1}  # it is made again
+
+
+def test_catalog_index_shares_topics_between_requests(tmp_path: Path, made: list[str]) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "first.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    index.read(library.files())
+    _write(root / "second.mcap", start_ns=_START_NS + 1)
+    _index(library, tmp_path)
+
+    listed, _ = index.read(library.files())
+
+    assert made == ["first.mcap", "second.mcap"]
+    assert len({id(recording.topics) for recording in listed.values()}) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems only have valid names")
+def test_recording_indexer_skips_a_name_that_is_not_utf8(
+    tmp_path: Path, made: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    shutil.copy(root / "example.mcap", os.fsencode(root) + b"/\xe9.mcap")
+    (root / "latest.mcap").symlink_to(os.fsdecode(b"\xe9.mcap"))
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert made == ["example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
+    assert "\\udce9.mcap" in caplog.text
+
+
+def test_catalog_index_without_a_writable_folder_still_lists_recordings(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=10)
-    cache_dir = tmp_path / "cache"
-    cache_dir.write_text("not a directory")
-    index = CatalogIndex(cache_dir)
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    (tmp_path / "store").write_text("not a directory")
+    library = RecordingLibrary(root)
 
-    assert index.get(recording, "example.mcap") is None
-    index.wait()
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    index.start(1)
+    catalog = create_catalog(library, index)
+    index.close()
 
     assert "Catalog index failed" in capsys.readouterr().out
-    assert index.get(recording, "example.mcap") is None
-    index.wait()
-    assert capsys.readouterr().out == ""
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert "indexing" not in catalog
 
 
-def test_catalog_index_close_stops_a_running_job(
+@pytest.mark.parametrize(
+    ("has_pillow", "has_video", "hint"),
+    [
+        (False, False, "previews need Pillow"),
+        (True, False, "previews of video need ffmpeg"),
+        (True, True, ""),
+    ],
+)
+def test_catalog_index_names_missing_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    has_pillow: bool,
+    has_video: bool,
+    hint: str,
+) -> None:
+    monkeypatch.setattr(catalog_index_module, "has_pillow", lambda: has_pillow)
+    monkeypatch.setattr(catalog_index_module, "has_video_support", lambda: has_video)
+
+    CatalogIndex(RecordingLibrary(tmp_path), tmp_path / "index.sqlite")
+
+    output = capsys.readouterr().out
+    assert hint in output if hint else output == ""
+
+
+def _wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_catalog_index_process_indexes_until_it_is_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    started = threading.Event()
-    release = threading.Event()
-    original_sample = SensorSampler.sample
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap")
+    a_minute_ago = time.time() - 60
+    os.utime(recording, (a_minute_ago, a_minute_ago))
+    library = RecordingLibrary(root)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
 
-    def blocking_sample(
-        sampler: SensorSampler, count: int, stop: threading.Event
-    ) -> Iterator[SensorSample]:
-        started.set()
-        release.wait(5)
-        return original_sample(sampler, count, stop)
+    def killed_process() -> BaseProcess:
+        _wait_until(lambda: index._process is not None and index._process.is_alive())
+        process = index._process
+        assert process is not None
+        process.kill()
+        return process
 
-    monkeypatch.setattr(SensorSampler, "sample", blocking_sample)
-    recording = tmp_path / "example.mcap"
-    _write_recording(recording, duration_s=20)
-    index = CatalogIndex(tmp_path / "cache")
-    index.get(recording, "example.mcap")
-    assert started.wait(5)
+    index.start(1, restart_s=0)
+    try:
+        killed = killed_process()
+        _wait_until(lambda: index._process is not killed)
+        _wait_until(lambda: "indexing" not in create_catalog(library, index))
+        assert index._process is not None
+        if sys.platform == "linux":
+            assert os.getpriority(os.PRIO_PROCESS, index._process.pid or 0) == 19
+    finally:
+        index.close()
 
-    index.close()
-    release.set()
-    index.wait()
+    [indexed] = create_catalog(library, index)["recordings"]
+    assert indexed["messages"] == 1
+    assert not index._process.is_alive()
+    assert "stopped unexpectedly" in capsys.readouterr().out
 
-    assert list((tmp_path / "cache").iterdir()) == []
-    assert capsys.readouterr().out == ""
+
+def test_recording_indexer_lists_a_recording_with_an_impossible_time(
+    tmp_path: Path, made: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "impossible.mcap", start_ns=2**64 - 1)
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path)
+
+    assert sorted(made) == ["example.mcap", "impossible.mcap"]
+    recordings = _catalog(library, tmp_path)["recordings"]
+    assert [recording["messages"] for recording in recordings] == [1, 1]
+    [impossible] = [r for r in recordings if r["id"] == "impossible.mcap"]
+    assert "start" not in impossible
+    assert "end" not in impossible
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Has a time after 2262, which the index can't hold: {root / 'impossible.mcap'}"
+    ]
+
+
+def test_recording_indexer_lists_the_real_time_from_the_previews(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "impossible.mcap", start_ns=2**64 - 1)
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path, version=previews_version())
+
+    [recording] = _catalog(library, tmp_path)["recordings"]
+    assert recording["start"] == "2554-07-21T23:34:33.709551615Z"
+    assert recording["end"] == "2554-07-21T23:34:33.709551615Z"
+
+
+@pytest.mark.parametrize("is_newer_first", [True, False])
+def test_recording_indexer_keeps_what_a_newer_server_made_meanwhile(
+    tmp_path: Path, made: list[str], is_newer_first: bool
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    class OvertakenExecutor(ThreadPoolExecutor):
+        """The newer server makes and records its previews before the older one records them."""
+
+        def submit(self, *args, **kwargs) -> Future:
+            if is_newer_first:
+                _index(library, tmp_path, version=12)
+                return super().submit(*args, **kwargs)
+            future = super().submit(*args, **kwargs)
+            future.result()
+            [older] = (tmp_path / "store" / "previews").glob("*/11.zip")
+            _index(library, tmp_path, version=12)
+            older.unlink()
+            return future
+
+    _index(library, tmp_path, version=11, create_executor=lambda: OvertakenExecutor(1))
+
+    assert made == ["example.mcap", "example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
+    assert [f.name for f in (tmp_path / "store" / "previews").glob("*/*")] == ["12.zip"]
+
+
+def test_recording_indexer_replaces_a_newer_result_without_its_archive(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path, version=12)
+    [archive] = (tmp_path / "store" / "previews").glob("*/12.zip")
+    archive.unlink()
+
+    _index(library, tmp_path, version=11)
+
+    assert made == ["example.mcap", "example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-11.jpg"}
+
+
+def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "current.mcap", topic="/first")
+    library = RecordingLibrary(root)
+
+    class RotatingExecutor(ThreadPoolExecutor):
+        """Moves the recording away and writes the next one just before the job starts."""
+
+        def submit(self, *args, **kwargs) -> Future:
+            recording.rename(root / "rotated.mcap")
+            _write(recording, topic="/second")
+            return super().submit(*args, **kwargs)
+
+    _index(library, tmp_path, create_executor=lambda: RotatingExecutor(1))
+    assert _thumbnails(_catalog(library, tmp_path)) == {"current.mcap": None, "rotated.mcap": None}
+
+    _index(library, tmp_path)
+    assert _thumbnails(_catalog(library, tmp_path)) == {
+        "current.mcap": "current.mcap-12.jpg",
+        "rotated.mcap": "rotated.mcap-12.jpg",
+    }
+    assert len(made) == 3
+
+
+def test_recording_indexer_starts_over_after_the_database_was_deleted(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "broken.mcap")
+    library = RecordingLibrary(root)
+    store = tmp_path / "store"
+    deletions = iter([store])
+
+    class DeletingExecutor(ThreadPoolExecutor):
+        def shutdown(self, *args, **kwargs) -> None:
+            super().shutdown(*args, **kwargs)
+            for path in deletions:
+                shutil.rmtree(path)
+
+    indexer = RecordingIndexer(
+        library, store / "index.sqlite", _VERSION, lambda: DeletingExecutor(1), settle_s=0
+    )
+    with pytest.raises(FileNotFoundError, match="was deleted"):
+        indexer.run(rescan_s=0.01)
+    indexer.run(rescan_s=None)
+
+    assert made == ["broken.mcap"] * 2
+    assert "indexing" not in _catalog(library, tmp_path)
+
+
+def test_catalog_index_reads_a_new_database_after_the_old_one_was_deleted(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "a.mcap", topic="/CAM_FRONT")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path)
+    index = CatalogIndex(library, tmp_path / "store" / "index.sqlite")
+    create_catalog(library, index)
+
+    shutil.rmtree(tmp_path / "store")
+    recording.unlink()
+    _write(root / "b.mcap", topic="/CAM_BACK")
+    _index(library, tmp_path)
+
+    [topics] = create_catalog(library, index)["topicSets"]
+    assert [topic["name"] for topic in topics] == ["/CAM_BACK"]
+    assert made == ["a.mcap", "b.mcap"]
+
+
+def test_recording_indexer_counts_an_unreadable_file_that_came_back(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    root.mkdir()
+    (root / "example.mcap").write_bytes(b"not an MCAP")
+    library = RecordingLibrary(root)
+    moves = iter(
+        (
+            lambda: (root / "example.mcap").rename(tmp_path / "away"),
+            lambda: (tmp_path / "away").rename(root / "example.mcap"),
+        )
+    )
+    with open_db(tmp_path / "store" / "index.sqlite") as conn:
+        scanner_module.scan(root, conn, pymcap_cli_version="test")
+        for move in moves:
+            move()
+            scanner_module.scan(root, conn, pymcap_cli_version="test")
+
+    assert "indexing" not in _catalog(library, tmp_path)
+    assert made == []
+
+
+def test_recording_indexer_gives_up_on_a_file_that_changes_without_a_new_time(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    recording = _write(root / "example.mcap", payload=b"first")
+    library = RecordingLibrary(root)
+    with open_db(tmp_path / "store" / "index.sqlite") as conn:
+        scanner_module.scan(root, conn, pymcap_cli_version="test")
+    stat = recording.stat()
+    _write(recording, payload=b"other")
+    os.utime(recording, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    indexer = RecordingIndexer(
+        library,
+        tmp_path / "store" / "index.sqlite",
+        _VERSION,
+        lambda: ThreadPoolExecutor(1),
+        settle_s=0,
+    )
+
+    for _ in range(4):
+        indexer.run(rescan_s=None)
+
+    assert made == ["example.mcap"] * 2
+    assert "indexing" not in _catalog(library, tmp_path)
+
+
+def test_catalog_index_of_a_newer_version_still_lists_recordings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    db_path = tmp_path / "store" / "index.sqlite"
+    CatalogIndex(library, db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA user_version = 9999")
+
+    catalog = create_catalog(library, CatalogIndex(library, db_path))
+
+    assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
+    assert "indexing" not in catalog
+    assert "update pymcap-cli" in capsys.readouterr().out

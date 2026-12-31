@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
-import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pytest
 from pymcap_cli.cmd.bridge._catalog import CatalogServer, create_catalog, parse_range
-from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, ns_to_rfc3339
+from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, RecordingIndexer
+from pymcap_cli.cmd.bridge._catalog_previews import ns_to_rfc3339, previews_version
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from small_mcap import McapWriter
 
@@ -42,14 +43,27 @@ def _create_server(tmp_path: Path) -> CatalogServer:
         "/LIDAR_TOP",
         [1_700_000_000_000_000_000, 1_700_000_001_500_000_000],
     )
-    return CatalogServer(RecordingLibrary(root), "127.0.0.1", 0, tmp_path / "cache")
+    return CatalogServer(
+        RecordingLibrary(root), "127.0.0.1", 0, tmp_path / "index.sqlite", index_cores=1
+    )
+
+
+def _index(root: Path, db_path: Path) -> None:
+    RecordingIndexer(
+        RecordingLibrary(root),
+        db_path,
+        previews_version(),
+        lambda: ThreadPoolExecutor(1),
+        settle_s=0,
+    ).run(rescan_s=None)
 
 
 @pytest.fixture
-def server(tmp_path: Path) -> Iterator[CatalogServer]:
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[CatalogServer]:
+    """A server without its indexing process; the recordings are already indexed."""
+    monkeypatch.setattr(CatalogIndex, "start", lambda _self, _cores: None)
     catalog_server = _create_server(tmp_path)
-    _request(catalog_server, "/catalog.json")  # schedules indexing like the startup scan
-    catalog_server.index.wait()
+    _index(tmp_path / "recordings", tmp_path / "index.sqlite")
     yield catalog_server
     catalog_server.shutdown()
     catalog_server.server_close()
@@ -106,19 +120,18 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
     assert json.loads(body) == {
         "version": 1,
         "name": "recordings",
+        "topicSets": [
+            [{"name": "/CAM_FRONT/image_rect_compressed", "schema": "example/Raw"}],
+            [{"name": "/LIDAR_TOP", "schema": "example/Raw"}],
+        ],
         "recordings": [
             {
                 "id": "example.mcap",
                 "name": "example",
                 "source": {"type": "remote-file", "url": "files/example.mcap"},
                 "size": (root / "example.mcap").stat().st_size,
-                "topics": [
-                    {
-                        "name": "/CAM_FRONT/image_rect_compressed",
-                        "schema": "example/Raw",
-                        "messages": 1,
-                    }
-                ],
+                "topicSet": 0,
+                "details": "details/example.mcap",
                 "messages": 1,
                 "start": "1970-01-01T00:00:01.000000005Z",
                 "end": "1970-01-01T00:00:01.000000005Z",
@@ -130,7 +143,8 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
                 "size": (root / "scene" / "run 1" / "example 2.mcap").stat().st_size,
                 "dataset": "scene",
                 "session": "run 1",
-                "topics": [{"name": "/LIDAR_TOP", "schema": "example/Raw", "messages": 2}],
+                "topicSet": 1,
+                "details": "details/scene/run%201/example%202.mcap",
                 "messages": 2,
                 "start": "2023-11-14T22:13:20.000000000Z",
                 "end": "2023-11-14T22:13:21.500000000Z",
@@ -139,35 +153,103 @@ def test_catalog_server_serves_v1_catalog(server: CatalogServer, tmp_path: Path)
     }
 
 
-def test_catalog_server_lists_recordings_while_indexing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_catalog_server_compresses_the_catalog_on_request(server: CatalogServer) -> None:
+    _, plain = _request(server, "/catalog.json")
+    response, body = _request(server, "/catalog.json", headers={"Accept-Encoding": "gzip, br"})
+
+    assert response.getheader("Content-Encoding") == "gzip"
+    assert response.getheader("Vary") == "Accept-Encoding"
+    assert gzip.decompress(body) == plain
+
+
+@pytest.mark.parametrize("accepted", ["identity", "gzip;q=0, identity;q=1", "br, gzip; q=0.0"])
+def test_catalog_server_leaves_the_catalog_uncompressed(
+    server: CatalogServer, accepted: str
 ) -> None:
-    release = threading.Event()
-    index_recording = catalog_index_module.index_recording
+    response, body = _request(server, "/catalog.json", headers={"Accept-Encoding": accepted})
 
-    def slow_index_recording(*args, **kwargs):
-        release.wait(5)
-        return index_recording(*args, **kwargs)
+    assert response.getheader("Content-Encoding") is None
+    assert json.loads(body)["version"] == 1
 
-    monkeypatch.setattr(catalog_index_module, "index_recording", slow_index_recording)
-    catalog_server = _create_server(tmp_path)
-    try:
-        _, body = _request(catalog_server, "/catalog.json")
-        release.set()
-        catalog_server.index.wait()
-        _, indexed_body = _request(catalog_server, "/catalog.json")
-    finally:
-        release.set()
-        catalog_server.shutdown()
-        catalog_server.server_close()
 
-    pending = json.loads(body)["recordings"]
-    assert [recording["id"] for recording in pending] == [
+@pytest.mark.parametrize(
+    ("template", "status"),
+    [("*", 304), ("{strong}", 304), ('"other", W/{strong}', 304), ('"other"', 200)],
+)
+def test_catalog_server_compares_etags_weakly(
+    server: CatalogServer, template: str, status: int
+) -> None:
+    first, _ = _request(server, "/catalog.json")
+    strong = (first.getheader("ETag") or "").removeprefix("W/")
+
+    response, _ = _request(
+        server, "/catalog.json", headers={"If-None-Match": template.format(strong=strong)}
+    )
+
+    assert response.status == status
+
+
+def test_catalog_server_serves_the_details_of_a_recording(server: CatalogServer) -> None:
+    response, body = _request(server, "/details/scene/run%201/example%202.mcap")
+
+    assert response.status == 200
+    assert response.getheader("Access-Control-Allow-Origin") == "*"
+    assert json.loads(body) == {
+        "topics": [{"name": "/LIDAR_TOP", "schema": "example/Raw", "messages": 2}]
+    }
+
+
+def test_catalog_server_has_no_details_of_a_changed_recording(
+    server: CatalogServer, tmp_path: Path
+) -> None:
+    _write_mcap(tmp_path / "recordings" / "example.mcap", "/LIDAR_TOP", [1, 2, 3])
+
+    response, _ = _request(server, "/details/example.mcap")
+
+    assert response.status == 404
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "identity"])
+def test_catalog_server_sends_an_unchanged_catalog_only_once(
+    server: CatalogServer, tmp_path: Path, encoding: str
+) -> None:
+    first, _ = _request(server, "/catalog.json", headers={"Accept-Encoding": "gzip"})
+    etag = first.getheader("ETag")
+    assert etag is not None
+    assert first.getheader("Cache-Control") == "no-cache"
+    headers = {"If-None-Match": etag, "Accept-Encoding": encoding}
+
+    unchanged, body = _request(server, "/catalog.json", headers=headers)
+    (tmp_path / "recordings" / "example.mcap").unlink()
+    changed, _ = _request(server, "/catalog.json", headers=headers)
+
+    assert (unchanged.status, body) == (304, b"")
+    assert unchanged.getheader("Access-Control-Allow-Origin") == "*"
+    assert unchanged.getheader("ETag") == etag
+    assert changed.status == 200
+
+
+def test_catalog_server_lists_recordings_while_indexing(
+    server: CatalogServer, tmp_path: Path
+) -> None:
+    root = tmp_path / "recordings"
+    _write_mcap(root / "new.mcap", "/LIDAR_TOP", [1_700_000_000_000_000_000])
+
+    _, body = _request(server, "/catalog.json")
+    _index(root, tmp_path / "index.sqlite")
+    _, indexed_body = _request(server, "/catalog.json")
+
+    catalog = json.loads(body)
+    assert [recording["id"] for recording in catalog["recordings"]] == [
         "example.mcap",
+        "new.mcap",
         "scene/run 1/example 2.mcap",
     ]
-    assert all("messages" not in recording for recording in pending)
-    assert all("messages" in recording for recording in json.loads(indexed_body)["recordings"])
+    assert ["messages" in recording for recording in catalog["recordings"]] == [True, False, True]
+    assert catalog["indexing"] == {"done": 2, "total": 3}
+    indexed = json.loads(indexed_body)
+    assert all("messages" in recording for recording in indexed["recordings"])
+    assert "indexing" not in indexed
 
 
 def test_catalog_server_relative_url_resolves_to_full_file(
@@ -258,8 +340,14 @@ def test_catalog_server_answers_range_preflight(server: CatalogServer) -> None:
         "/files/../outside.mcap",
         "/files/%2E%2E/outside.mcap",
         "/files/missing.mcap",
+        "/details/../outside.mcap",
+        "/details/missing.mcap",
+        "/details/scene",
         "/previews/../summary.json",
-        "/previews/0123456789abcdef0123456789abcdef/0/000.jpg",
+        "/index.sqlite",
+        "/previews/../index.sqlite",
+        "/previews/0123456789abcdef0123456789abcdef/12/0/0.jpg",
+        f"/previews/0123456789abcdef0123456789abcdef/12/0/{'1' * 300}.jpg",
     ],
 )
 def test_catalog_server_does_not_serve_unknown_paths(
@@ -301,11 +389,10 @@ def test_create_catalog_skips_a_link_to_a_file_with_another_suffix(tmp_path: Pat
     _write_mcap(tmp_path / "example.mcap", "/LIDAR_TOP", [1_700_000_000_000_000_000])
     (tmp_path / "blob").write_bytes(b"")
     (tmp_path / "link.mcap").symlink_to(tmp_path / "blob")
-    index = CatalogIndex(tmp_path / "cache")
+    library = RecordingLibrary(tmp_path)
 
-    catalog = create_catalog(RecordingLibrary(tmp_path), index)
+    catalog = create_catalog(library, CatalogIndex(library, tmp_path / "index.sqlite"))
 
-    index.close()
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]
 
 
@@ -316,9 +403,7 @@ def test_create_catalog_skips_a_recording_deleted_while_serving(tmp_path: Path) 
     _write_mcap(deleted, "/LIDAR_TOP", [1_700_000_000_000_000_000])
     library = RecordingLibrary.from_paths((kept, deleted))
     deleted.unlink()
-    index = CatalogIndex(tmp_path / "cache")
 
-    catalog = create_catalog(library, index)
+    catalog = create_catalog(library, CatalogIndex(library, tmp_path / "index.sqlite"))
 
-    index.close()
     assert [recording["id"] for recording in catalog["recordings"]] == ["example.mcap"]

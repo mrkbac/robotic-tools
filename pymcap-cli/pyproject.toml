@@ -49,6 +49,7 @@ dependencies = [
 all = ["pymcap-cli[video,pointcloud,plot,image,draco,bridge,xxhash]"]
 lite = ["pymcap-cli[image,draco,bridge,xxhash]"]
 bridge = [
+    "pymcap-cli[xxhash]",
     "robo-ws-bridge>=0.14.0",
 ]
 bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]

@@ -7,12 +7,12 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+import stat
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from robo_ws_bridge import (
@@ -49,19 +49,20 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
 )
 from pymcap_cli.cmd.bridge.serve import BridgeServerPlaybackSink
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths, find_bag_splits
+from pymcap_cli.utils import is_utf8_path
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pymcap_cli.cmd.bridge._playback import PlaybackSink, PlaybackTransformPlan
     from pymcap_cli.cmd.bridge._playback_transforms import PlaybackTransformConfig
     from pymcap_cli.core.message_filter import MessageFilterOptions
+    from pymcap_cli.index.derived import JsonValue
 
 _MAX_FILES_PER_SESSION = 32
 _PLAYBACK_STATUS_ID = "playback"
 _PLAYBACK_DEGRADED_STATUS_ID = "playback-degraded"
 _RECOVERY_STATUS_ID = "incomplete-mcap"
-JsonValue: TypeAlias = (
-    str | int | float | bool | None | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
-)
 SessionPreset = Literal["none", "compress", "decompress", "fast", "low"]
 
 
@@ -398,6 +399,16 @@ class RecordingEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class RecordingFile:
+    """``path`` names it below the library's root, ``file`` is where it is."""
+
+    path: str
+    file: str
+    size_bytes: int
+    mtime_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class RecordingDetails:
     start_time_ns: int
     end_time_ns: int
@@ -447,6 +458,8 @@ class RecordingLibrary:
             is_mcap = path.is_file() and path.suffix.lower() == ".mcap"
             if not is_mcap and not splits:
                 raise ValueError(f"MCAP file does not exist: {path}")
+            if not is_utf8_path(str(path)):
+                raise ValueError(f"File name is not valid UTF-8: {str(path)!a}")
             relative = path.relative_to(root).as_posix()
             if relative in selected_paths:
                 raise ValueError(f"duplicate file selection: {path}")
@@ -464,44 +477,103 @@ class RecordingLibrary:
         library._selected = _SelectedRecordings(selected_paths, tuple(entries))
         return library
 
+    def scan_roots(self) -> tuple[Path, ...]:
+        """The folder, or the selected files, which can be anywhere below ``root``."""
+        if self._selected is None:
+            return (self.root,)
+        return tuple(self._selected.paths.values())
+
+    def files(self) -> tuple[RecordingFile, ...]:
+        """The recordings that are one MCAP file, without those deleted since the selection."""
+        if self._selected is None:
+            files, _ = self._discover()
+            return tuple(files[path] for path in sorted(files, key=_natural_path_key))
+        selected: list[RecordingFile] = []
+        for logical_path, path in self._selected.paths.items():
+            with suppress(FileNotFoundError):
+                stats = path.stat()
+                if stat.S_ISREG(stats.st_mode):
+                    selected.append(
+                        RecordingFile(logical_path, str(path), stats.st_size, stats.st_mtime_ns)
+                    )
+        return tuple(selected)
+
+    def find_file(self, logical_path: str) -> RecordingFile | None:
+        try:
+            path = self.resolve([logical_path])[0]
+            stats = path.stat()
+        except (ValueError, OSError):
+            return None
+        if not stat.S_ISREG(stats.st_mode):
+            return None
+        return RecordingFile(logical_path, str(path), stats.st_size, stats.st_mtime_ns)
+
     def recordings(self) -> tuple[RecordingEntry, ...]:
         if self._selected is not None:
             return self._selected.entries
-        entries: dict[str, RecordingEntry] = {}
-        candidates: list[Path] = []
-        for candidate in self.root.rglob("*.mcap"):
-            resolved = candidate.resolve()
-            try:
-                resolved.relative_to(self.root)
-            except ValueError:
-                continue
-            if not resolved.is_file():
-                continue
-            candidates.append(resolved)
-
-        grouped_splits: set[Path] = set()
-        for parent in {candidate.parent for candidate in candidates}:
-            if parent == self.root:
-                continue
-            splits = find_bag_splits(parent)
-            if not splits:
-                continue
-            resolved_splits = {split.resolve() for split in splits}
-            grouped_splits.update(resolved_splits)
-            relative = parent.relative_to(self.root)
-            path = relative.as_posix()
-            entries[path] = RecordingEntry(
-                path=path,
-                size_bytes=sum(split.stat().st_size for split in resolved_splits),
-            )
-
-        for resolved in candidates:
-            if resolved in grouped_splits:
-                continue
-            relative = resolved.relative_to(self.root)
-            path = relative.as_posix()
-            entries[path] = RecordingEntry(path=path, size_bytes=resolved.stat().st_size)
+        files, bags = self._discover()
+        entries = {
+            path: RecordingEntry(path=path, size_bytes=file.size_bytes)
+            for path, file in files.items()
+        }
+        entries.update(
+            (path, RecordingEntry(path=path, size_bytes=size)) for path, size in bags.items()
+        )
         return tuple(entries[path] for path in sorted(entries, key=_natural_path_key))
+
+    def _discover(self) -> tuple[dict[str, RecordingFile], dict[str, int]]:
+        """The MCAP files and the sizes of the rosbag2 directories, by path below the root.
+
+        Works on strings, because ``Path`` takes most of the time in a tree of many recordings.
+        """
+        files: dict[str, RecordingFile] = {}
+        bags: dict[str, int] = {}
+        bag_files: set[str] = set()  # also left out where another folder has a link to them
+        root = str(self.root)
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        directories = [root]
+        while directories:
+            directory = directories.pop()
+            found: dict[str, os.stat_result] = {}
+            has_splits = False
+            bag_name = directory.rpartition(os.sep)[2]
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            directories.append(entry.path)
+                            continue
+                        if not entry.name.lower().endswith(".mcap"):
+                            continue
+                        with suppress(OSError):  # deleted meanwhile, or a dangling link
+                            path = entry.path
+                            stats = entry.stat()
+                            if entry.is_symlink():
+                                path = os.path.realpath(path)
+                                if not (path.startswith(prefix) and path.lower().endswith(".mcap")):
+                                    continue
+                            if stat.S_ISREG(stats.st_mode) and is_utf8_path(path):
+                                found[path] = stats
+                                has_splits |= entry.name.startswith(bag_name)
+            except OSError:
+                continue  # deleted meanwhile, or not readable
+            if has_splits and directory != root:
+                splits: list[Path] = []
+                with suppress(ValueError):  # two files for one split, listed as they are
+                    splits = find_bag_splits(Path(directory))
+                in_bag = {str(split.resolve()) for split in splits} & found.keys()
+                if in_bag:
+                    bag_files |= in_bag
+                    size = sum(found[path].st_size for path in in_bag)
+                    bags[_logical_path(directory, prefix)] = size
+            for path, stats in found.items():
+                logical_path = _logical_path(path, prefix)
+                files[logical_path] = RecordingFile(
+                    logical_path, path, stats.st_size, stats.st_mtime_ns
+                )
+        for path in bag_files:
+            files.pop(_logical_path(path, prefix), None)
+        return files, bags
 
     def recording_details(
         self,
@@ -1177,6 +1249,10 @@ def _response(status: int, content_type: str, body: str) -> Response:
 
 def _json_response(status: int, body: Mapping[str, JsonValue]) -> Response:
     return _response(status, "application/json; charset=utf-8", json.dumps(body))
+
+
+def _logical_path(path: str, prefix: str) -> str:
+    return path[len(prefix) :].replace(os.sep, "/")
 
 
 def _natural_path_key(value: str) -> tuple[tuple[tuple[int, str, int], ...], str]:
