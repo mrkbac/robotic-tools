@@ -16,6 +16,7 @@ import pymcap_cli.index.scanner as scanner_module
 import pytest
 from pymcap_cli.cmd.bridge._catalog import create_catalog
 from pymcap_cli.cmd.bridge._catalog_index import CatalogIndex, RecordingIndexer
+from pymcap_cli.cmd.bridge._catalog_previews import previews_version
 from pymcap_cli.cmd.bridge._library import RecordingLibrary
 from pymcap_cli.index.db import open_db
 from small_mcap import McapWriter
@@ -462,7 +463,7 @@ def test_catalog_index_process_indexes_until_it_is_closed(
 
 
 def test_recording_indexer_lists_a_recording_with_an_impossible_time(
-    tmp_path: Path, made: list[str]
+    tmp_path: Path, made: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     root = tmp_path / "recordings"
     _write(root / "impossible.mcap", start_ns=2**64 - 1)
@@ -477,6 +478,45 @@ def test_recording_indexer_lists_a_recording_with_an_impossible_time(
     [impossible] = [r for r in recordings if r["id"] == "impossible.mcap"]
     assert "start" not in impossible
     assert "end" not in impossible
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Has a time after 2262, which the index can't hold: {root / 'impossible.mcap'}"
+    ]
+
+
+def test_recording_indexer_lists_the_real_time_from_the_previews(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "impossible.mcap", start_ns=2**64 - 1)
+    library = RecordingLibrary(root)
+
+    _index(library, tmp_path, version=previews_version())
+
+    [recording] = _catalog(library, tmp_path)["recordings"]
+    assert recording["start"] == "2554-07-21T23:34:33.709551615Z"
+    assert recording["end"] == "2554-07-21T23:34:33.709551615Z"
+
+
+def test_recording_indexer_keeps_what_a_newer_server_made_meanwhile(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+
+    class OvertakenExecutor(ThreadPoolExecutor):
+        """The newer server replaces and records the previews before the older one records them."""
+
+        def submit(self, *args, **kwargs) -> Future:
+            future = super().submit(*args, **kwargs)
+            future.result()
+            [older] = (tmp_path / "store" / "previews").glob("*/11.zip")
+            _index(library, tmp_path, version=12)
+            older.unlink()
+            return future
+
+    _index(library, tmp_path, version=11, create_executor=lambda: OvertakenExecutor(1))
+
+    assert made == ["example.mcap", "example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
 
 
 def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(

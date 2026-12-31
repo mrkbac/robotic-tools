@@ -70,6 +70,20 @@ def test_lookup_files_returns_the_state_of_one_kind(tmp_path: Path) -> None:
         assert lookup_files(conn, paths, "other")[str(recording)].derived is None
 
 
+def test_record_derived_keeps_the_result_of_a_newer_version_when_an_older_one_fails(
+    tmp_path: Path,
+) -> None:
+    with open_db(tmp_path / "index.sqlite") as conn:
+        record_derived(conn, "0a", "previews", 12, {"list": {"thumbnail": "12.jpg"}})
+        record_derived(conn, "0a", "previews", 11, ValueError("no chunks"))
+        kept = load_derived_fields(conn, ["0a"], "previews", "list")
+        record_derived(conn, "0a", "previews", 12, ValueError("no chunks"))
+        failed = load_derived_fields(conn, ["0a"], "previews", "list")
+
+    assert kept == {"0a": {"thumbnail": "12.jpg"}}
+    assert failed == {}
+
+
 def test_load_summaries_merges_channels_and_leaves_out_unset_clocks(tmp_path: Path) -> None:
     _write(tmp_path / "example.mcap", [5, 1_700_000_000_000_000_000, 1_700_000_002_000_000_000])
     with open_db(tmp_path / "index.sqlite") as conn:

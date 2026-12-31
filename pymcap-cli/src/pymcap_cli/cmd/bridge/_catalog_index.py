@@ -292,7 +292,17 @@ class _Stage:
             )
             return
         outcome = future.result()
-        record_derived(conn, job.fingerprint, self._kind, self._version, outcome.fields)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Else a newer version replaced it, and its result has to stay. That one records only
+            # after removing the file, so it can't come between these two lines.
+            if self._find_existing({job.fingerprint: self._version}):
+                record_derived(conn, job.fingerprint, self._kind, self._version, outcome.fields)
+        except IndexPausedError as exc:
+            self._pause(str(exc))
+            return
+        finally:
+            conn.execute("COMMIT")
         self._done += 1
         total = self._done + len(self.running) + len(self._jobs)
         console.print(
@@ -362,6 +372,10 @@ class RecordingIndexer:
             except (ImportError, *_INDEX_ERRORS) as exc:
                 raise IndexPausedError(f"{type(exc).__name__}: {exc}") from exc
 
+        def find_embedded(versions: Mapping[str, int]) -> set[str]:
+            made = list_embedded()
+            return {fp for fp, version in versions.items() if made.get(fp, -1) >= version}
+
         # In this order: a stage starts nothing while an earlier one has something to do.
         self._stages = [
             _Stage(
@@ -390,7 +404,7 @@ class RecordingIndexer:
                         threads=cores,
                     ),
                     list_embedded,
-                    lambda versions: list_embedded().keys() & versions.keys(),
+                    find_embedded,
                     remove_vectors,
                     create_executor,
                     workers=1,  # the model uses all the cores by itself
