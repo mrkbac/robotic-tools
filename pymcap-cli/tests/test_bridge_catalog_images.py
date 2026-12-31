@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import numpy as np
+import pymcap_cli.cmd.bridge._catalog as catalog_module
 import pymcap_cli.cmd.bridge._catalog_images as images_module
 import pymcap_cli.cmd.bridge._catalog_index as catalog_index_module
 import pytest
@@ -251,9 +252,10 @@ def test_catalog_server_search_rejects_huge_bodies(server: CatalogServer, length
 
 
 def test_catalog_server_search_links_another_picture_after_a_file_is_replaced(
-    server: CatalogServer, tmp_path: Path
+    server: CatalogServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Browsers keep the pictures, and the topic and time stay the same."""
+    monkeypatch.setattr(catalog_module, "_LISTING_AGE_S", -1)
 
     def blue_hit() -> dict[str, str]:
         _, body = _get(server, "/search?q=blue&limit=5")
