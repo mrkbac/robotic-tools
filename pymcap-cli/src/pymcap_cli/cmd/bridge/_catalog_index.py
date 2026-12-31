@@ -57,6 +57,7 @@ from pymcap_cli.index.derived import (
     forget_derived,
     load_derived_fields,
     load_derived_fingerprints,
+    load_derived_version,
     load_summaries,
     load_topic_counts,
     lookup_files,
@@ -156,13 +157,15 @@ class _Stage:
         list_made: Callable[[], Mapping[str, int]],
         find_existing: Callable[[Mapping[str, int]], set[str]],
         remove: Callable[[str], None],
+        discard: Callable[[str], None],
         create_executor: Callable[[], Executor],
         *,
         workers: int,
     ) -> None:
         """``list_made`` returns the version made for each fingerprint, if the results know it
         themselves. ``find_existing`` gets the version recorded for each, and returns the
-        fingerprints whose files are still there. ``remove`` deletes what was made for one.
+        fingerprints whose files are still there. ``remove`` deletes what was made for one,
+        and ``discard`` only what this version made, next to the result of a newer one.
         """
         self.running: dict[Future[_Outcome], _Job] = {}
         self._kind = kind
@@ -172,6 +175,7 @@ class _Stage:
         self._list_made = list_made
         self._find_existing = find_existing
         self._remove = remove
+        self._discard = discard
         self._create_executor = create_executor
         self._workers = workers
         self._executor: Executor | None = None
@@ -294,9 +298,12 @@ class _Stage:
         outcome = future.result()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # Else a newer version replaced it, and its result has to stay. That one records only
-            # after removing the file, so it can't come between these two lines.
-            if self._find_existing({job.fingerprint: self._version}):
+            # The result of a newer version stays. If that one isn't recorded yet, it has replaced
+            # this one or will record later, because it waits for this transaction.
+            made = load_derived_version(conn, job.fingerprint, self._kind) or 0
+            if made > self._version and self._find_existing({job.fingerprint: made}):
+                self._discard(job.fingerprint)
+            elif self._find_existing({job.fingerprint: self._version}):
                 record_derived(conn, job.fingerprint, self._kind, self._version, outcome.fields)
         except IndexPausedError as exc:
             self._pause(str(exc))
@@ -357,6 +364,10 @@ class RecordingIndexer:
             with suppress(FileNotFoundError):
                 shutil.rmtree(store / "previews" / fingerprint)
 
+        def discard_previews(fingerprint: str) -> None:
+            with suppress(OSError):
+                previews_file(store, fingerprint, version).unlink()
+
         def remove_vectors(fingerprint: str) -> None:
             from pymcap_cli.cmd.bridge._catalog_images import open_vector_store  # noqa: PLC0415
 
@@ -386,6 +397,7 @@ class RecordingIndexer:
                 dict,
                 find_existing_previews,
                 remove_previews,
+                discard_previews,
                 create_executor,
                 workers=cores,
             )
@@ -406,6 +418,7 @@ class RecordingIndexer:
                     list_embedded,
                     find_embedded,
                     remove_vectors,
+                    lambda _: None,  # the store keeps one version of a recording
                     create_executor,
                     workers=1,  # the model uses all the cores by itself
                 )

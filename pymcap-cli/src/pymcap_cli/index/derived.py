@@ -196,6 +196,15 @@ def record_derived(
     )
 
 
+def load_derived_version(conn: sqlite3.Connection, fingerprint: str, kind: str) -> int | None:
+    """The version of the saved result, or None without one or when it is an error."""
+    row = conn.execute(
+        "SELECT version FROM derived WHERE file_fingerprint = ? AND kind = ? AND error IS NULL",
+        (fingerprint, kind),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def load_derived_fields(
     conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str, part: str
 ) -> dict[str, dict[str, JsonValue]]:
