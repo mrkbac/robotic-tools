@@ -50,7 +50,8 @@ mcap-ros2-support-fast, ros-parser, and pointcloud2 have no changes for users.
   it without the extras' names.
 - **Breaking:** the PyAV backend is gone, and with it `--backend pyav`,
   `--video-backend pyav`, `--mode pyav`, and `backend=pyav` in topic options. Use
-  `auto`, `ffmpeg-cli`, or `gstreamer`. Video work now always uses an `ffmpeg` or
+  `auto`, `ffmpeg-cli`, or `gstreamer`. `video --mode` only takes `auto` and `ffmpeg-cli`,
+  no longer `gstreamer`. Video work now always uses an `ffmpeg` or
   GStreamer you can choose yourself, including its hardware encoders. Without
   `ffmpeg` on `PATH`, the `video` extra downloads a portable one on first use, on
   Linux and macOS (x86_64, arm64) and Windows (x86_64); elsewhere, install `ffmpeg`.
@@ -64,6 +65,8 @@ mcap-ros2-support-fast, ros-parser, and pointcloud2 have no changes for users.
   between two keyframes or contains a damaged video packet, and report how many
   packets gave no image. With `ffmpeg-cli`, `rosdecompress` is also several times
   faster.
+- 16-bit PNG images are scaled to 8 bits for video. The `ffmpeg-cli` backend could turn
+  them almost white.
 - `bridge proxy` with `ffmpeg-cli` sent every video frame several frames late and
   with the timestamp of a later one.
 - `video` keeps the recorded time between frames with every encoder, and only
@@ -109,6 +112,8 @@ mcap-ros2-support-fast, ros-parser, and pointcloud2 have no changes for users.
 - The Digitalis catalog of `bridge serve` now lists ROS 2 bags, which it left out. A bag that is
   split into several files is one recording, with one timeline, previews, and GPS track, and
   the current Digitalis web app opens all of its files together.
+- ROS 2 bags with characters like `[1]` in their name are now read. Their split files were
+  not found.
 - Two files for the same split of a ROS 2 bag no longer break the list of recordings in
   `bridge serve`. They are listed one by one.
 - `bridge serve` and `bridge play` now play recordings with protobuf, FlatBuffers, and Cap'n Proto
