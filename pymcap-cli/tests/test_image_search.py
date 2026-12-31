@@ -57,6 +57,7 @@ def _put(
     step_ns: int = 60 * SECOND,
     topic: str = "/CAM_FRONT",
     space: VectorSpace = SIGLIP2_B32,
+    version: int = 1,
 ) -> None:
     model = _FakeModel()
     model.space = space
@@ -65,7 +66,7 @@ def _put(
         image = _picture(index)
         model.vectors[id(image)] = vector
         frames.append(CameraFrame(topic, index * step_ns, image))
-    store.put(fingerprint, embed_frames(frames, model), 1)
+    store.put(fingerprint, embed_frames(frames, model), version)
 
 
 @pytest.fixture
@@ -302,6 +303,21 @@ def test_image_index_refresh_notices_a_file_that_was_made_again(tmp_path: Path) 
     index.refresh()
 
     assert [hit.fingerprint for hit in index.search_image(new[0, 0], 5)] == ["scene-0103"]
+
+
+def test_vector_store_put_keeps_the_vectors_of_a_newer_version(store: VectorStore) -> None:
+    newer, older = _vectors(1, (2, CROPS)), _vectors(2, (1, CROPS))
+    _put(store, "scene-0061", newer, version=2)
+
+    _put(store, "scene-0061", older, version=1)
+
+    assert store.versions() == {"scene-0061": 2}
+    assert len(ImageIndex(store).search_image(newer[0, 0], 10)) == 2
+
+    _put(store, "scene-0061", older, version=3)
+
+    assert store.versions() == {"scene-0061": 3}
+    assert len(ImageIndex(store).search_image(newer[0, 0], 10)) == 1
 
 
 def test_vector_store_leaves_the_file_of_a_newer_version_alone(tmp_path: Path) -> None:
