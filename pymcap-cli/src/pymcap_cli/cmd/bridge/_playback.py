@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import math
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -25,6 +24,7 @@ from small_mcap import (
 )
 
 from pymcap_cli.cmd.bridge._live_status import show_live_status
+from pymcap_cli.cmd.bridge._schema_text import schema_data_to_text
 from pymcap_cli.cmd.bridge._shared import console
 from pymcap_cli.core.input_handler import open_input
 from pymcap_cli.core.rosbag2_layout import expand_bag_paths
@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 _SETTLE_SECONDS = 1.0
 _MAX_PLAYBACK_LAG_SECONDS = 0.1
 _STRESSED_FRAME_INTERVAL_SECONDS = 0.25
-_BINARY_SCHEMA_ENCODINGS = frozenset({"protobuf", "flatbuffer", "capnproto"})
 # Schemas whose messages stand alone: dropping a late or superseded frame is
 # safe because the next message fully replaces it. Video streams are absent on
 # purpose — every encoded packet must reach the decoder.
@@ -342,17 +341,12 @@ class PlaybackTransformPlan(Protocol):
 
 
 def _playback_channel(schema: Schema | None, channel: Channel) -> PlaybackChannel:
-    if schema is None:
-        schema_text = ""
-    elif schema.encoding in _BINARY_SCHEMA_ENCODINGS:
-        schema_text = base64.b64encode(schema.data).decode("ascii")
-    else:
-        try:
-            schema_text = schema.data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise PlaybackError(
-                f"Schema for topic {channel.topic!r} is not UTF-8 and cannot be advertised"
-            ) from exc
+    try:
+        schema_text = "" if schema is None else schema_data_to_text(schema.encoding, schema.data)
+    except UnicodeDecodeError as exc:
+        raise PlaybackError(
+            f"Schema for topic {channel.topic!r} is not UTF-8 and cannot be advertised"
+        ) from exc
     return PlaybackChannel(
         topic=channel.topic,
         message_encoding=channel.message_encoding,

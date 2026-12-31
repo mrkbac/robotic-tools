@@ -37,6 +37,7 @@ from pymcap_cli.cmd._cli_options import (
     TopicOption,
 )
 from pymcap_cli.cmd.bridge._live_status import show_live_status
+from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data
 from pymcap_cli.cmd.bridge._shared import (
     ChannelSubscriptionManager,
     console,
@@ -64,7 +65,7 @@ class _RecorderChannelKey:
     topic: str
     schema_name: str
     schema_encoding: str
-    schema_data: bytes
+    schema_text: str
     message_encoding: str
 
 
@@ -86,7 +87,7 @@ class BridgeRecorder:
     selector: TopicSelector
     message_limit: int | None = None
     done_event: asyncio.Event | None = None
-    schema_ids: dict[tuple[str, str, bytes], int] = field(default_factory=dict)
+    schema_ids: dict[tuple[str, str, str], int] = field(default_factory=dict)
     channel_ids: dict[_RecorderChannelKey, int] = field(default_factory=dict)
     message_counts: dict[str, int] = field(default_factory=dict)
     payload_bytes: int = 0
@@ -99,11 +100,11 @@ class BridgeRecorder:
 
     def schema_id_for(self, channel: ChannelInfo) -> int:
         schema_name = channel.get("schemaName", "")
-        schema_data = channel.get("schema", "").encode("utf-8")
+        schema_text = channel.get("schema", "")
         schema_encoding = channel.get("schemaEncoding", "")
-        if not schema_name and not schema_data:
+        if not schema_name and not schema_text:
             return 0
-        key = (schema_name, schema_encoding, schema_data)
+        key = (schema_name, schema_encoding, schema_text)
         existing = self.schema_ids.get(key)
         if existing is not None:
             return existing
@@ -114,7 +115,7 @@ class BridgeRecorder:
             schema_id=schema_id,
             name=schema_name,
             encoding=schema_encoding,
-            data=schema_data,
+            data=channel_to_schema_data(channel),
         )
         return schema_id
 
@@ -123,7 +124,7 @@ class BridgeRecorder:
             topic=channel["topic"],
             schema_name=channel.get("schemaName", ""),
             schema_encoding=channel.get("schemaEncoding", ""),
-            schema_data=channel.get("schema", "").encode("utf-8"),
+            schema_text=channel.get("schema", ""),
             message_encoding=channel["encoding"],
         )
         existing = self.channel_ids.get(key)

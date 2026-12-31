@@ -20,6 +20,8 @@ from mcap_ros2_support_fast.writer import ROS2EncoderFactory
 from robo_ws_bridge.ws_types import ChannelInfo
 from small_mcap import Schema
 
+from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data
+
 MESSAGE_ENCODING = "cdr"
 SCHEMA_ENCODING = "ros2msg"
 
@@ -181,5 +183,5 @@ def schema_from_channel(channel: ChannelInfo) -> Schema:
         id=channel["id"],
         name=channel.get("schemaName", ""),
         encoding=channel.get("schemaEncoding", SCHEMA_ENCODING),
-        data=channel.get("schema", "").encode(),
+        data=channel_to_schema_data(channel),
     )

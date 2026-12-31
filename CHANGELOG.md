@@ -108,6 +108,8 @@ User-facing notes for releases.
   `bridge serve`. They are listed one by one.
 - `bridge serve` and `bridge play` now play recordings with protobuf, FlatBuffers, and Cap'n Proto
   topics. They failed with "Schema for topic ... is not UTF-8".
+- `bridge record` stores binary schemas such as protobuf as they are. It stored the base64
+  text that the server sends, which made those topics unreadable.
 
 ### robo-ws-bridge
 
