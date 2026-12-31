@@ -20,6 +20,7 @@ from pymcap_cli.index.migrations import _discover, apply_pending
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+SQLITE_MAX_INT = 2**63 - 1
 CURRENT_SCHEMA_VERSION = max((v for v, _, _ in _discover()), default=0)
 
 # Migration 0007 creates STRICT tables; SQLite 3.37 (2021-11-27) is the first
@@ -27,17 +28,24 @@ CURRENT_SCHEMA_VERSION = max((v for v, _, _ in _discover()), default=0)
 # because ``index_cmd`` imports this module during CLI startup, and a stray
 # ``RuntimeError`` would take out unrelated commands.
 _MIN_SQLITE_VERSION = (3, 37, 0)
+_LOCK_TIMEOUT_S = 30.0
 
 
-class IndexDbNeedsMigrationError(RuntimeError):
-    """Raised when a read-only open sees an older on-disk schema."""
+class IndexDbVersionError(RuntimeError):
+    """Raised for a database from a newer pymcap-cli, or read-only for one that needs migrating."""
 
     def __init__(self, db_path: Path, current_version: int, expected_version: int) -> None:
         self.db_path = db_path
         self.current_version = current_version
         self.expected_version = expected_version
+        hint = (
+            "it is from a newer pymcap-cli: update pymcap-cli or use another --db"
+            if current_version > expected_version
+            else f"run `pymcap-cli index migrate --db {db_path}`"
+        )
         super().__init__(
-            f"index DB at {db_path} is schema v{current_version}; expected v{expected_version}"
+            f"index DB at {db_path} is schema v{current_version}, "
+            f"this pymcap-cli expects v{expected_version}; {hint}"
         )
 
 
@@ -58,8 +66,10 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         )
     if not read_only:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        if db_path.exists():
+            _refuse_newer(db_path, _schema_version(db_path))
+        conn = sqlite3.connect(db_path, isolation_level=None, timeout=_LOCK_TIMEOUT_S)
+        _enable_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         apply_pending(conn)
@@ -68,8 +78,9 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if not db_path.exists():
         raise FileNotFoundError(db_path)
     on_disk_version = _schema_version(db_path)
+    _refuse_newer(db_path, on_disk_version)
     if on_disk_version < CURRENT_SCHEMA_VERSION:
-        raise IndexDbNeedsMigrationError(db_path, on_disk_version, CURRENT_SCHEMA_VERSION)
+        raise IndexDbVersionError(db_path, on_disk_version, CURRENT_SCHEMA_VERSION)
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=30.0)
     # Read-side tuning. SQLite's defaults (2 MiB page cache, no mmap) are
@@ -82,6 +93,25 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA mmap_size=268435456")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL; SQLite doesn't wait for other processes here, unlike everywhere else."""
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+        else:
+            return
+
+
+def _refuse_newer(db_path: Path, version: int) -> None:
+    if version > CURRENT_SCHEMA_VERSION:
+        raise IndexDbVersionError(db_path, version, CURRENT_SCHEMA_VERSION)
 
 
 def _schema_version(db_path: Path) -> int:

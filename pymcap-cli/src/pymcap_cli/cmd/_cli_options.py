@@ -212,6 +212,18 @@ ServerPortOption = Annotated[
     int,
     Parameter(name=["-p", "--port"], group=SERVER_GROUP, help="TCP port to listen on."),
 ]
+IndexCoresOption = Annotated[
+    int | None,
+    Parameter(
+        name=["--index-cores"],
+        validator=validators.Number(gte=1),
+        group=SERVER_GROUP,
+        help=(
+            "Cores that indexing the recordings in the background may use. It always gives "
+            "way to other programs. Default: half of the cores."
+        ),
+    ),
+]
 WebTransportOption = Annotated[
     bool,
     Parameter(

@@ -2852,14 +2852,17 @@ all = [
 ]
 bridge = [
     { name = "robo-ws-bridge" },
+    { name = "xxhash" },
 ]
 bridge-codecs = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
     { name = "robo-ws-bridge" },
+    { name = "xxhash" },
 ]
 bridge-proxy = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
     { name = "robo-ws-bridge" },
+    { name = "xxhash" },
 ]
 draco = [
     { name = "mcap-codec-support", extra = ["draco"] },
@@ -2897,6 +2900,7 @@ video = [
 ]
 webtransport = [
     { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "xxhash" },
 ]
 xxhash = [
     { name = "xxhash" },
@@ -2922,6 +2926,7 @@ requires-dist = [
     { name = "pymcap-cli", extras = ["image"], marker = "extra == 'image-search'" },
     { name = "pymcap-cli", extras = ["image", "draco", "bridge", "xxhash"], marker = "extra == 'lite'" },
     { name = "pymcap-cli", extras = ["video", "pointcloud", "plot", "image", "draco", "bridge", "xxhash"], marker = "extra == 'all'" },
+    { name = "pymcap-cli", extras = ["xxhash"], marker = "extra == 'bridge'" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=14.1.0" },
     { name = "robo-ws-bridge", marker = "extra == 'bridge'", editable = "robo-ws-bridge" },

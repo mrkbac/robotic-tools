@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 from rich.console import Console
+from rich.markup import escape
 
 from pymcap_cli.display.display_utils import ChannelTableData, _text_to_color
 from pymcap_cli.index import SANE_EPOCH_NS
 from pymcap_cli.index.db import (
     CURRENT_SCHEMA_VERSION,
-    IndexDbNeedsMigrationError,
+    IndexDbVersionError,
     default_db_path,
 )
 from pymcap_cli.utils import bytes_to_human, parse_time_arg
@@ -247,13 +248,8 @@ def _resolve_db(db: Path | None) -> Path:
     return (db or default_db_path()).expanduser()
 
 
-def _print_db_needs_migration(exc: IndexDbNeedsMigrationError) -> None:
-    console.print(
-        "[red]Error:[/] "
-        f"index DB at {exc.db_path} is schema v{exc.current_version}; "
-        f"this pymcap-cli expects v{exc.expected_version}. "
-        f"Run `pymcap-cli index scan <path> --db {exc.db_path}` to migrate it."
-    )
+def _print_db_version_error(exc: IndexDbVersionError) -> None:
+    console.print(f"[red]Error:[/] {escape(str(exc))}")
 
 
 def _path_prefix_bounds(resolved: str) -> tuple[str, str]:

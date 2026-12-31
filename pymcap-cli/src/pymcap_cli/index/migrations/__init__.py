@@ -69,6 +69,9 @@ def apply_pending(conn: sqlite3.Connection) -> None:
             if version <= current:
                 continue
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= version:
+                conn.execute("ROLLBACK")  # another process was faster
+                continue
             try:
                 apply(conn)
                 _ensure_transaction_active(conn, version)

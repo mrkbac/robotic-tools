@@ -66,11 +66,37 @@ User-facing notes for releases.
   error when two images are more than a day apart.
 - New installs no longer get Cyclopts 5, which we don't test with. It changed the exit
   code for wrong options from 1 to 2 on Python 3.11 and newer.
+- `bridge serve` now opens the recordings in [Digitalis](https://digitalis.marko.im/)
+  instead of the launcher page for Foxglove, which stays available at the printed address.
+  The launcher still opens with a `--preset`, a message filter such as `--topic`, `--speed`,
+  `--no-loop`, a `--host` with one address other than localhost, or only split ROS 2 bags.
+- `bridge serve` now indexes the recordings for the Digitalis catalog in a process of its own.
+  It gives way to other programs and uses at most half of the cores, or `--index-cores`.
+  New recordings are picked up within about a minute, a moved or copied one keeps its previews,
+  and topics and times are there long before all previews are made. While 5,000 recordings are
+  being indexed, the catalog loads in under a second instead of 10. `--db` chooses where the
+  database and the preview images are.
+- `bridge serve` and `pymcap-cli index` now share one database, so the first start indexes
+  every recording again, and `index` commands may ask for `pymcap-cli index migrate`. The
+  `bridge` extra includes `xxhash`. A database from a newer pymcap-cli is refused instead of
+  being changed.
+- `index scan` now records a file with a damaged summary as an error and continues, where some
+  damage stopped the whole scan, and waits for another process that writes to the database.
+  It also finds files that end in `.MCAP`.
+- Opening the catalog's own address (`--port` + 1) in a browser leads to it in Digitalis. This
+  also works through an HTTPS proxy such as `tailscale serve`, which other devices need.
+- A link to a file that is not an `.mcap` no longer breaks the catalog of the whole folder.
 - The Digitalis catalog of `bridge serve` now has previews and GPS tracks for ROS 1 and
   protobuf recordings, and previews of video (`CompressedVideo`) and raw images. Before, only
   JPEG or PNG images in ROS 2 and JSON recordings had them. Previews are also spread
   evenly over the recording. Video needs the `video` extra.
   Each recording is indexed once more after the update.
+- The `catalog.json` of `bridge serve` is much smaller, so folders with tens of thousands of
+  recordings work. For 5,000 recordings with two cameras it sends 1 MB instead of more than
+  100 MB. Previews and topics in it need the current Digitalis web app, which loads the
+  details of a recording when it is on screen.
+- Two files for the same split of a ROS 2 bag no longer break the list of recordings in
+  `bridge serve`. They are listed one by one.
 
 ### robo-ws-bridge
 

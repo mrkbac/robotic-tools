@@ -18,7 +18,7 @@ from pymcap_cli.cmd.index._helpers import (
     _format_duration_ns,
     _format_ts_ns,
     _IndexedTopicPayload,
-    _print_db_needs_migration,
+    _print_db_version_error,
     _resolve_db,
     _resolve_target_to_summary_fp,
     _safe_duration_ns,
@@ -29,7 +29,7 @@ from pymcap_cli.cmd.index._helpers import (
 )
 from pymcap_cli.core.qos import parse_qos_profiles
 from pymcap_cli.display.display_utils import _format_parts_with_colors, display_channels_table
-from pymcap_cli.index.db import IndexDbNeedsMigrationError, open_db
+from pymcap_cli.index.db import IndexDbVersionError, open_db
 from pymcap_cli.index.scanner import unpack_distribution_blob
 from pymcap_cli.utils import bytes_to_human
 
@@ -120,8 +120,8 @@ def info_cmd(
                 "ORDER BY se.observed_at_ns DESC LIMIT 10",
                 (abs_path or "",),
             ).fetchall()
-    except IndexDbNeedsMigrationError as exc:
-        _print_db_needs_migration(exc)
+    except IndexDbVersionError as exc:
+        _print_db_version_error(exc)
         return 1
 
     (

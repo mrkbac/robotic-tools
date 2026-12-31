@@ -11,7 +11,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
 
-import platformdirs
 from cyclopts import Parameter
 from robo_ws_bridge import (
     BridgeConnection,
@@ -26,6 +25,8 @@ from pymcap_cli.cmd._cli_options import (
     EarlyBailOption,
     EndTimeOption,
     ExcludeTopicOption,
+    IndexCoresOption,
+    IndexDbOption,
     NoBrowserOption,
     OptionalBackendOption,
     OptionalCodecOption,
@@ -65,7 +66,10 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
 )
 from pymcap_cli.cmd.bridge._shared import console, create_digitalis_url, display_hosts
 from pymcap_cli.cmd.bridge.play import LoopOption, SpeedOption
+from pymcap_cli.core.background_process import default_background_cores
+from pymcap_cli.core.message_filter import MessageFilterOptions
 from pymcap_cli.core.rosbag2_layout import find_bag_splits
+from pymcap_cli.index.db import default_db_path
 from pymcap_cli.log_setup import ERR
 
 _CLOCK_INTERVAL_SECONDS = 1 / 30
@@ -360,14 +364,18 @@ def serve(
     start: StartTimeOption = "",
     end: EndTimeOption = "",
     early_bail: EarlyBailOption = False,
+    index_cores: IndexCoresOption = None,
+    db: IndexDbOption = None,
     no_browser: NoBrowserOption = False,
 ) -> int:
-    """Host MCAP files or a recording directory for Foxglove clients.
+    """Host MCAP files or a recording directory for Digitalis and Foxglove clients.
 
-    Every input opens through the same recording browser. Each Foxglove connection
-    gets an independent playback timeline and accepts repeated ``file=`` query
-    parameters at ``/ws``. A Lichtblick/Digitalis ``catalog.json`` with ranged MCAP
-    downloads is served on the next port (``--port`` + 1).
+    The browser opens the recordings as a catalog in Digitalis, which reads the files
+    directly from the next port (``--port`` + 1). ``--port`` serves a recording browser
+    for Foxglove instead. Each Foxglove connection gets an independent playback timeline
+    and accepts repeated ``file=`` query parameters at ``/ws``. Presets, filters and
+    playback options only apply there, so with one of them that page opens. It also opens
+    when ``--host`` names one address other than localhost.
 
     Examples
     --------
@@ -449,12 +457,14 @@ def serve(
         )
 
         was_stopped = False
+        should_loop = loop  # run_library uses the name for its event loop
 
         catalog_server = CatalogServer(
             library,
             _bind_host(resolved_host),
             port + 1 if 0 < port < 65535 else 0,
-            platformdirs.user_cache_path("pymcap_cli_catalog", version="v1"),
+            (db or default_db_path()).expanduser(),
+            index_cores=index_cores or default_background_cores(),
         )
 
         async def run_library() -> None:
@@ -469,13 +479,9 @@ def serve(
             console.print(
                 f"[green]Serving Digitalis catalog at[/] [bold]{catalog_url}[/]", soft_wrap=True
             )
-            console.print(
-                f"  [bold]{create_digitalis_url({'catalog': catalog_url})}[/]",
-                soft_wrap=True,
-            )
-            console.print(
-                f"  [dim]Index cache: {catalog_server.index.cache_dir}[/]", soft_wrap=True
-            )
+            digitalis_url = create_digitalis_url({"catalog": catalog_url})
+            console.print(f"  [bold]{digitalis_url}[/]", soft_wrap=True)
+            console.print(f"  [dim]Index: {catalog_server.index.db_path}[/]", soft_wrap=True)
             if resolved_host not in {"127.0.0.1", "::1", "localhost"}:
                 console.print(
                     "[yellow]Warning:[/] Foxglove playback sessions and the catalog's file "
@@ -483,7 +489,17 @@ def serve(
                     "protect remote access with a trusted network or reverse proxy."
                 )
             if not no_browser:
-                _launch_url(urls[0])
+                # Only Foxglove sessions convert, filter or pace messages, and play split bags.
+                # Browsers let the Digitalis website read plain http only from this machine.
+                needs_foxglove = (
+                    transform_config is not None
+                    or message_filter != MessageFilterOptions()
+                    or speed != 1.0
+                    or not should_loop
+                    or hosts[0] not in {"localhost", "127.0.0.1", "[::1]"}
+                    or not library.files()
+                )
+                _launch_url(urls[0] if needs_foxglove else digitalis_url)
             stop_requested = asyncio.Event()
             loop = asyncio.get_running_loop()
             installed_signals: list[signal.Signals] = []
