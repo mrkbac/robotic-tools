@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import logging
 from typing import TYPE_CHECKING
 
@@ -22,13 +21,20 @@ def schema_data_to_text(schema_encoding: str, data: bytes) -> str:
     return data.decode("utf-8")
 
 
+def channel_to_schema_encoding(channel: ChannelInfo, default: str = "") -> str:
+    """The schema encoding, which a server may leave out when the message encoding implies it."""
+    message_encoding = channel["encoding"]
+    if not channel.get("schemaEncoding") and message_encoding in _BINARY_SCHEMA_ENCODINGS:
+        return message_encoding
+    return channel.get("schemaEncoding", default)
+
+
 def channel_to_schema_data(channel: ChannelInfo) -> bytes:
     text = channel.get("schema", "")
-    # Without a schema encoding, the message encoding stands for both.
-    encoding = channel.get("schemaEncoding") or channel["encoding"]
+    encoding = channel_to_schema_encoding(channel)
     if encoding in _BINARY_SCHEMA_ENCODINGS:
         try:
             return base64.b64decode(text, validate=True)
-        except binascii.Error:
+        except ValueError:
             logger.warning(f"The {encoding} schema of {channel['topic']} is not base64")
     return text.encode("utf-8")

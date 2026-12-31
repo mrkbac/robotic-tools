@@ -22,7 +22,7 @@ from robo_ws_bridge import ConnectionGraph, WebSocketBridgeClient
 from robo_ws_bridge.ws_types import ChannelInfo, ServerCapabilities, ServerInfoMessage, ServiceInfo
 from small_mcap import DecoderFactoryProtocol, Schema
 
-from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data
+from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data, channel_to_schema_encoding
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -51,7 +51,7 @@ def channel_to_schema(channel: ChannelInfo) -> Schema:
     return Schema(
         id=channel["id"],
         name=channel.get("schemaName", ""),
-        encoding=channel.get("schemaEncoding", ""),
+        encoding=channel_to_schema_encoding(channel),
         data=channel_to_schema_data(channel),
     )
 

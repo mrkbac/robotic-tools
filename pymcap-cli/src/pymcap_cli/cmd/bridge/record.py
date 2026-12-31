@@ -37,7 +37,7 @@ from pymcap_cli.cmd._cli_options import (
     TopicOption,
 )
 from pymcap_cli.cmd.bridge._live_status import show_live_status
-from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data
+from pymcap_cli.cmd.bridge._schema_text import channel_to_schema_data, channel_to_schema_encoding
 from pymcap_cli.cmd.bridge._shared import (
     ChannelSubscriptionManager,
     console,
@@ -101,7 +101,7 @@ class BridgeRecorder:
     def schema_id_for(self, channel: ChannelInfo) -> int:
         schema_name = channel.get("schemaName", "")
         schema_text = channel.get("schema", "")
-        schema_encoding = channel.get("schemaEncoding", "")
+        schema_encoding = channel_to_schema_encoding(channel)
         if not schema_name and not schema_text:
             return 0
         key = (schema_name, schema_encoding, schema_text)
@@ -123,7 +123,7 @@ class BridgeRecorder:
         key = _RecorderChannelKey(
             topic=channel["topic"],
             schema_name=channel.get("schemaName", ""),
-            schema_encoding=channel.get("schemaEncoding", ""),
+            schema_encoding=channel_to_schema_encoding(channel),
             schema_text=channel.get("schema", ""),
             message_encoding=channel["encoding"],
         )
