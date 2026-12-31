@@ -108,7 +108,9 @@ class FakeTailscale:
         (self.folder / "status.json").write_text(json.dumps(status))
 
     def write_config(self, config: dict[str, object]) -> None:
-        (self.folder / "config.json").write_text(json.dumps(config))
+        new = self.folder / "config.new"
+        new.write_text(json.dumps(config))
+        new.rename(self.folder / "config.json")
 
     def served(self) -> dict[str, dict[str, object]] | None:
         """The entry of a `tailscale serve` that still runs."""
@@ -373,10 +375,11 @@ def test_tailscale_serve_keep_running_returns_after_a_tailscale_update(
         tailscale.stopped.touch()
         lost = await _wait_for_output(capsys, "trying again:")
         removed.rename(tailscale.program)
-        await asyncio.sleep(0.3)
+        back = await _wait_for_output(capsys, "Tailscale isn't running")
+        await asyncio.sleep(0.3)  # more attempts, which must not repeat it
         tailscale.write_config(config)
         tailscale.stopped.unlink()
-        back = await _wait_for_output(capsys, message)
+        back += await _wait_for_output(capsys, message)
         task.cancel()
         return lost, back
 
@@ -392,22 +395,31 @@ def test_tailscale_serve_keep_running_returns_after_a_tailscale_update(
     assert tailscale.has_ended()
 
 
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (OSError("No space left on device"), "No space left on device"),
+        (TimeoutError(), "TimeoutError()"),
+    ],
+)
 def test_tailscale_serve_keep_running_tries_again_after_any_error(
     tailscale: FakeTailscale,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    error: Exception,
+    message: str,
 ) -> None:
     monkeypatch.setattr(tailscale_module, "_CHECK_INTERVAL_SECONDS", 0.05)
 
     def fail() -> None:
-        raise OSError("No space left on device")
+        raise error
 
     async def restart(serve: TailscaleServe) -> None:
         serve_again = serve._start
         monkeypatch.setattr(serve, "_start", fail)
         task = asyncio.create_task(serve.keep_running())
         tailscale.stopped.touch()
-        await _wait_for_output(capsys, "trying again: No space left on device\n")
+        await _wait_for_output(capsys, f"trying again: {message}\n")
         tailscale.stopped.unlink()
         monkeypatch.setattr(serve, "_start", serve_again)
         await _wait_for_output(capsys, "Reachable over Tailscale again")

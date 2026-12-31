@@ -260,11 +260,11 @@ class TailscaleServe:
             try:
                 url = await asyncio.to_thread(self._start)
             except Exception as exc:  # noqa: BLE001 - nobody else would try again
-                if str(exc) != last_problem:
-                    last_problem = str(exc)
+                problem = str(exc) or repr(exc)
+                if problem != last_problem:
+                    last_problem = problem
                     console.print(
-                        "[yellow]Not reachable over Tailscale, trying again:[/] "
-                        f"{escape(last_problem or repr(exc))}",
+                        f"[yellow]Not reachable over Tailscale, trying again:[/] {escape(problem)}",
                         soft_wrap=True,
                     )
                 continue
