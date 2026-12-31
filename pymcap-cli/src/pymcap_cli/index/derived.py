@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
+from pymcap_cli.index.db import SQLITE_MAX_INT
+
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Iterable
@@ -60,8 +62,8 @@ class ContentSummary:
 
     topics: tuple[TopicSchema, ...]
     message_count: int
-    start_time_ns: int
-    end_time_ns: int
+    start_time_ns: int | None
+    end_time_ns: int | None
 
 
 def lookup_files(
@@ -91,15 +93,18 @@ def lookup_files(
 def load_summaries(
     conn: sqlite3.Connection, content_ids: Iterable[int]
 ) -> dict[int, ContentSummary]:
-    """Topics and times of recordings; times before 2000 are left out where there are others."""
+    """Topics and times of recordings; times before 2000 are left out where there are others.
+
+    A time that was too large for the database is None.
+    """
     ids = (json.dumps(list(content_ids)),)
     topics = _load_topic_sets(conn, ids)
     rows = conn.execute(
         """SELECT id, message_count,
-                  COALESCE(sane_message_start_time_ns, message_start_time_ns),
-                  COALESCE(sane_message_end_time_ns, message_end_time_ns)
+                  NULLIF(COALESCE(sane_message_start_time_ns, message_start_time_ns), ?),
+                  NULLIF(COALESCE(sane_message_end_time_ns, message_end_time_ns), ?)
              FROM content WHERE id IN (SELECT value FROM json_each(?))""",
-        ids,
+        (SQLITE_MAX_INT, SQLITE_MAX_INT, *ids),
     )
     return {
         content_id: ContentSummary(topics.get(content_id, ()), count, start, end)

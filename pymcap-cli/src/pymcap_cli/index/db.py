@@ -20,6 +20,7 @@ from pymcap_cli.index.migrations import _discover, apply_pending
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+SQLITE_MAX_INT = 2**63 - 1
 CURRENT_SCHEMA_VERSION = max((v for v, _, _ in _discover()), default=0)
 
 # Migration 0007 creates STRICT tables; SQLite 3.37 (2021-11-27) is the first

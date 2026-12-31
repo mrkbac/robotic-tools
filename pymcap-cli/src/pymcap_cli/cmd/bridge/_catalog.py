@@ -106,6 +106,15 @@ def parse_range(header: str, size: int) -> tuple[int, int] | None:
     return start, end
 
 
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """Whether the header names gzip, and not with a quality of zero."""
+    for item in accept_encoding.lower().split(","):
+        encoding, _, quality = item.replace(" ", "").partition(";q=")
+        if encoding == "gzip":
+            return quality.strip("0.") != "" or not quality
+    return False
+
+
 class _CatalogHandler(BaseHTTPRequestHandler):
     def __init__(
         self,
@@ -186,18 +195,19 @@ class _CatalogHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, body: dict[str, JsonValue], *, send_body: bool) -> None:
         payload = json.dumps(body, separators=(",", ":")).encode()
-        # Weak, because it is the same for the compressed form.
-        etag = f'W/"{hashlib.blake2b(payload, digest_size=16).hexdigest()}"'
-        is_known = etag in self.headers.get("If-None-Match", "")
+        tag = f'"{hashlib.blake2b(payload, digest_size=16).hexdigest()}"'
+        known = self.headers.get("If-None-Match", "")
+        is_known = tag in known or known.strip() == "*"
         self.send_response(HTTPStatus.NOT_MODIFIED if is_known else HTTPStatus.OK)
         self.send_header("Vary", "Accept-Encoding")
-        self.send_header("ETag", etag)
+        # Weak, because it is the same for the compressed form.
+        self.send_header("ETag", f"W/{tag}")
         # Browsers keep it, and ask each time whether it changed.
         self.send_header("Cache-Control", "no-cache")
         if is_known:
             self.end_headers()
             return
-        if "gzip" in self.headers.get("Accept-Encoding", ""):
+        if _accepts_gzip(self.headers.get("Accept-Encoding", "")):
             payload = gzip.compress(payload, compresslevel=1)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/json; charset=utf-8")

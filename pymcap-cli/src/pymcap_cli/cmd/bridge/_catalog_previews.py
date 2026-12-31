@@ -24,6 +24,8 @@ from pymcap_cli.exporters.frame_image import decode_camera_image, has_video_supp
 from pymcap_cli.exporters.image_exporter import has_pillow, image_to_jpeg_thumbnail
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pymcap_cli.index.derived import JsonValue
 
 MAX_IMAGE_TOPICS = 2
@@ -226,8 +228,13 @@ def remove_stale_previews(store: Path) -> None:
                 tmp_file.unlink()
 
 
-def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> dict[str, JsonValue]:
-    """Catalog fields from the messages of one MCAP; the frames are written below ``store``."""
+def make_previews(
+    path: Path, fingerprint: str, version: int, store: Path, *, verify: Callable[[], None]
+) -> dict[str, JsonValue]:
+    """Catalog fields from the messages of one MCAP; the frames are written below ``store``.
+
+    ``verify`` runs before the frames are published and raises when they must not be.
+    """
     out_file = previews_file(store, fingerprint, version)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f"{version}.tmp-", dir=out_file.parent)
@@ -244,15 +251,17 @@ def make_previews(path: Path, fingerprint: str, version: int, store: Path) -> di
                 url_prefix = f"previews/{fingerprint}/{version}"
                 has_previews = version % 10 > 0
                 fields = _sample(recording, frames, url_prefix, bounds, has_previews=has_previews)
-        for old in out_file.parent.glob("*.zip"):
-            if old != out_file:
-                with suppress(OSError):
-                    old.unlink()
+        verify()
         try:
             tmp_file.replace(out_file)
         except PermissionError:
             if not out_file.is_file():  # else it is being read, which Windows doesn't allow
                 raise
+        for other in out_file.parent.glob("*.zip"):
+            # A newer one is from another server on the same store, which has more tools.
+            if int(other.stem) < version:
+                with suppress(OSError):
+                    other.unlink()
     finally:
         tmp_file.unlink(missing_ok=True)
     return fields

@@ -162,6 +162,33 @@ def test_catalog_server_compresses_the_catalog_on_request(server: CatalogServer)
     assert gzip.decompress(body) == plain
 
 
+@pytest.mark.parametrize("accepted", ["identity", "gzip;q=0, identity;q=1", "br, gzip; q=0.0"])
+def test_catalog_server_leaves_the_catalog_uncompressed(
+    server: CatalogServer, accepted: str
+) -> None:
+    response, body = _request(server, "/catalog.json", headers={"Accept-Encoding": accepted})
+
+    assert response.getheader("Content-Encoding") is None
+    assert json.loads(body)["version"] == 1
+
+
+@pytest.mark.parametrize(
+    ("template", "status"),
+    [("*", 304), ("{strong}", 304), ('"other", W/{strong}', 304), ('"other"', 200)],
+)
+def test_catalog_server_compares_etags_weakly(
+    server: CatalogServer, template: str, status: int
+) -> None:
+    first, _ = _request(server, "/catalog.json")
+    strong = (first.getheader("ETag") or "").removeprefix("W/")
+
+    response, _ = _request(
+        server, "/catalog.json", headers={"If-None-Match": template.format(strong=strong)}
+    )
+
+    assert response.status == status
+
+
 def test_catalog_server_serves_the_details_of_a_recording(server: CatalogServer) -> None:
     response, body = _request(server, "/details/scene/run%201/example%202.mcap")
 

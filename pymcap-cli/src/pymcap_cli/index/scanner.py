@@ -51,7 +51,12 @@ from small_mcap import (
 )
 
 from pymcap_cli.index import SANE_EPOCH_NS
-from pymcap_cli.index.db import finish_session, intern_file_path, start_session
+from pymcap_cli.index.db import (
+    SQLITE_MAX_INT,
+    finish_session,
+    intern_file_path,
+    start_session,
+)
 from pymcap_cli.index.fingerprint import fingerprint_stream
 from pymcap_cli.index.summary_fingerprint import compute_schema_hash_map, summary_fingerprint
 from pymcap_cli.types.info_data import collect_channel_metrics
@@ -192,7 +197,6 @@ class _ScanResult:
     error_message: str | None = None
 
 
-_SQLITE_MAX_INT = 2**63 - 1
 _DEFAULT_WALKER_WORKERS = 8
 _WALKER_PROBE_DIRECTORIES = 2
 _SLOW_DIRECTORY_SCAN_NS = 250_000
@@ -549,7 +553,7 @@ def _limit_time(timestamp_ns: int) -> int: ...
 def _limit_time(timestamp_ns: int | None) -> int | None: ...
 def _limit_time(timestamp_ns: int | None) -> int | None:
     """SQLite has no room for times after 2262, such as -1 written as unsigned."""
-    return None if timestamp_ns is None else min(timestamp_ns, _SQLITE_MAX_INT)
+    return None if timestamp_ns is None else min(timestamp_ns, SQLITE_MAX_INT)
 
 
 def _check_range(content: _ContentRow) -> None:
@@ -561,7 +565,7 @@ def _check_range(content: _ContentRow) -> None:
         *(channel.message_count for channel in content.channels),
         *(channel.uncompressed_size_bytes for channel in content.channels),
     ]
-    if any(number is not None and number > _SQLITE_MAX_INT for number in numbers):
+    if any(number is not None and number > SQLITE_MAX_INT for number in numbers):
         raise McapError("MCAP summary has a count or size that is out of range")
 
 
@@ -776,7 +780,7 @@ def _record_observation(
             file_path_id,
             inp.size_bytes,
             inp.mtime_ns,
-            inp.inode if inp.inode <= _SQLITE_MAX_INT else None,  # such as from mergerfs
+            inp.inode if inp.inode <= SQLITE_MAX_INT else None,  # such as from mergerfs
             file_fp,
             content_id,
             session_id,

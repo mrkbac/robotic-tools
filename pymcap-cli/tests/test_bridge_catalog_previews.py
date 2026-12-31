@@ -115,7 +115,7 @@ def _write_recording(path: Path, duration_s: int) -> None:
 
 
 def _make(recording: Path, store: Path) -> dict[str, JsonValue]:
-    return make_previews(recording, "0a", previews_version(), store)
+    return make_previews(recording, "0a", previews_version(), store, verify=lambda: None)
 
 
 def _frame(store: Path, url: str) -> bytes | None:
@@ -404,6 +404,31 @@ def test_make_previews_replaces_older_ones_but_not_those_in_the_making(tmp_path:
         "12.tmp-new",
         f"{previews_version()}.zip",
     }
+
+
+def test_make_previews_keeps_newer_ones_of_another_server(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    _write_images(recording, {"/CAM_FRONT": [(_START_NS, _png(4, 2))]}, [])
+    newer = tmp_path / "previews" / "0a" / f"{previews_version() + 1}.zip"
+    newer.parent.mkdir(parents=True)
+    newer.touch()
+
+    _make(recording, tmp_path)
+
+    assert newer.exists()
+
+
+def test_make_previews_publishes_nothing_of_a_changed_recording(tmp_path: Path) -> None:
+    recording = tmp_path / "example.mcap"
+    _write_images(recording, {"/CAM_FRONT": [(_START_NS, _png(4, 2))]}, [])
+
+    def verify() -> None:
+        raise ValueError("changed")
+
+    with pytest.raises(ValueError, match="changed"):
+        make_previews(recording, "0a", previews_version(), tmp_path, verify=verify)
+
+    assert list((tmp_path / "previews" / "0a").iterdir()) == []
 
 
 def test_make_previews_leaves_nothing_behind_when_it_fails(tmp_path: Path) -> None:

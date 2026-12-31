@@ -86,11 +86,14 @@ class _RecordingChangedError(Exception):
 
 def _run_job(job: _Job, version: int, store: Path) -> tuple[dict[str, JsonValue], float]:
     started = time.monotonic()
-    fields = make_previews(job.path, job.fingerprint, version, store)
-    with job.path.open("rb") as stream:
-        fingerprint = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
-    if fingerprint != job.fingerprint:
-        raise _RecordingChangedError("the file changed while it was indexed")
+
+    def verify() -> None:
+        with job.path.open("rb") as stream:
+            fingerprint = fingerprint_stream(stream, os.fstat(stream.fileno()).st_size)
+        if fingerprint != job.fingerprint:
+            raise _RecordingChangedError("the file changed while it was indexed")
+
+    fields = make_previews(job.path, job.fingerprint, version, store, verify=verify)
     return fields, time.monotonic() - started
 
 
@@ -433,8 +436,10 @@ class CatalogIndex:
             summary = summaries[file.content.id]
             fields: dict[str, JsonValue] = {"messages": summary.message_count}
             if summary.message_count:
-                fields["start"] = ns_to_rfc3339(summary.start_time_ns)
-                fields["end"] = ns_to_rfc3339(summary.end_time_ns)
+                if summary.start_time_ns is not None:
+                    fields["start"] = ns_to_rfc3339(summary.start_time_ns)
+                if summary.end_time_ns is not None:
+                    fields["end"] = ns_to_rfc3339(summary.end_time_ns)
             fields.update(previews.get(file.fingerprint, {}))
             topics = topic_sets.setdefault(summary.topics, summary.topics)
             listed[path] = _CachedRecording(file, ListedRecording(fields, topics))

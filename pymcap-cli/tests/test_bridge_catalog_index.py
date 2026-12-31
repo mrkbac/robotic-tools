@@ -55,11 +55,12 @@ def made(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     names: list[str] = []
 
     def make_previews(
-        path: Path, fingerprint: str, version: int, store: Path
+        path: Path, fingerprint: str, version: int, store: Path, *, verify: Callable[[], None]
     ) -> dict[str, JsonValue]:
         names.append(path.name)
         if "broken" in path.name:
             raise ValueError("no chunks")
+        verify()
         frames = catalog_index_module.previews_file(store, fingerprint, version)
         frames.parent.mkdir(parents=True, exist_ok=True)
         frames.touch()
@@ -473,6 +474,9 @@ def test_recording_indexer_lists_a_recording_with_an_impossible_time(
     assert sorted(made) == ["example.mcap", "impossible.mcap"]
     recordings = _catalog(library, tmp_path)["recordings"]
     assert [recording["messages"] for recording in recordings] == [1, 1]
+    [impossible] = [r for r in recordings if r["id"] == "impossible.mcap"]
+    assert "start" not in impossible
+    assert "end" not in impossible
 
 
 def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(
