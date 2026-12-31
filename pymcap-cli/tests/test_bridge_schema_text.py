@@ -44,6 +44,20 @@ def test_channel_to_schema_data(
     assert schema_data_to_text(schema_encoding or message_encoding, data) == text
 
 
+@pytest.mark.parametrize(
+    ("schema_encoding", "stored"),
+    [
+        ("protobuf", b"Cv8BCh8="),
+        ("flatbuffer", b"IAAAAEJGQlM="),
+        ("capnproto", b"AAAAAOkAAAA="),
+    ],
+)
+def test_schema_data_to_text_keeps_base64_that_old_recordings_stored(
+    schema_encoding: str, stored: bytes
+) -> None:
+    assert schema_data_to_text(schema_encoding, stored) == stored.decode("ascii")
+
+
 def test_channel_to_schema_keeps_a_missing_text_encoding() -> None:
     channel = _channel("cdr", None, "string data")
 

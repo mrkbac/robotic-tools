@@ -1831,7 +1831,7 @@ def test_bridge_server_sink_sends_recorded_timestamp_and_time(
     ("encoding", "schema_encoding", "schema_data", "expected"),
     [
         ("protobuf", "protobuf", b"\x0a\xff\x00", "Cv8A"),
-        ("protobuf", "protobuf", b"text", "dGV4dA=="),
+        ("protobuf", "protobuf", b"\x0atext", "CnRleHQ="),
         ("flatbuffer", "flatbuffer", b"\x0a\xff\x00", "Cv8A"),
         ("capnproto", "capnproto", b"\x0a\xff\x00", "Cv8A"),
         ("json", "jsonschema", b"{}", "{}"),
