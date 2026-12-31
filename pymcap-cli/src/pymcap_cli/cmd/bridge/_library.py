@@ -577,7 +577,7 @@ class RecordingLibrary:
                         bag, f"{bag}/{split.name}", path, stats.st_size, stats.st_mtime_ns
                     )
                     for split in splits
-                    if (stats := found.get(path := str(split.resolve()))) is not None
+                    if (stats := found.get(path := os.path.realpath(split))) is not None
                 )
                 if in_bag:
                     bag_files.update(file.file for file in in_bag)
@@ -1279,7 +1279,7 @@ def _read_recording(recording: str, path: Path, folder: Path) -> tuple[Recording
     splits: list[Path] = []
     with suppress(ValueError):  # by now it has two files for one split
         splits = find_bag_splits(path)
-    files = {f"{recording}/{split.name}": split.resolve() for split in splits}
+    files = {f"{recording}/{split.name}": Path(os.path.realpath(split)) for split in splits}
     return _read_files(
         recording, {name: file for name, file in files.items() if file.is_relative_to(folder)}
     )
@@ -1290,7 +1290,7 @@ def _read_files(recording: str, files: dict[str, Path]) -> tuple[RecordingFile, 
     for logical_path, file in files.items():
         if file.suffix.lower() != ".mcap":
             continue  # the target of a link
-        with suppress(FileNotFoundError):
+        with suppress(OSError):  # deleted meanwhile, or a link to itself
             stats = file.stat()
             if stat.S_ISREG(stats.st_mode):
                 found.append(

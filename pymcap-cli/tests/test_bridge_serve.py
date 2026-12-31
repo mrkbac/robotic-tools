@@ -307,6 +307,21 @@ def test_serve_launches_digitalis_for_a_split_bag(
     ]
 
 
+def test_serve_launches_foxglove_for_a_bag_that_the_catalog_leaves_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "stored.mcap").write_bytes(b"not opened during startup")
+    bag = tmp_path / "scene"
+    bag.mkdir()
+    (bag / "scene_0.mcap").symlink_to(tmp_path / "stored.mcap")
+    launched: list[str] = []
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(serve_module, "_launch_url", launched.append)
+
+    assert serve_module.serve([str(bag)], port=9090) == 0
+    assert launched == ["http://127.0.0.1:9090/"]
+
+
 def test_is_graphical_session_requires_display_on_linux(monkeypatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.delenv("DISPLAY", raising=False)

@@ -428,12 +428,14 @@ def test_recording_library_never_follows_a_link_of_a_bag_to_the_outside(
     (bag / "scene_2.mcap").symlink_to(bag / "notes.txt")
 
     library = RecordingLibrary.from_paths((bag,)) if is_selected else RecordingLibrary(bag.parent)
+    (bag / "scene_3.mcap").symlink_to(bag / "scene_3.mcap")
 
     expected = (_recording_file(bag.parent, "scene", "scene/scene_0.mcap"),)
     assert library.files() == expected
     assert library.find_recording("scene") == expected
     assert library.find_file("scene/scene_1.mcap") is None
     assert library.find_file("scene/scene_2.mcap") is None
+    assert library.find_file("scene/scene_3.mcap") is None
 
 
 def test_recording_library_files_leaves_out_a_selected_bag_that_changed(tmp_path: Path) -> None:

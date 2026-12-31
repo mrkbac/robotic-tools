@@ -63,6 +63,9 @@ class MergedDetails(TypedDict, total=False):
     previews: list[MergedPreview]
 
 
+_DETAIL_POINTS = 2000
+
+
 @dataclass(frozen=True, slots=True)
 class _TimeRange:
     start_ns: int
@@ -114,12 +117,14 @@ def merge_counts(
     return {topic: counts.get(topic.topic) for topic in merge_topics(parts)}
 
 
-def _merge_tracks(parts: Iterable[Sequence[Track]]) -> list[Track]:
+def _merge_tracks(parts: Iterable[Sequence[Track]], count: int) -> list[Track]:
     points: dict[str, list[list[float]]] = {}
     for tracks in parts:
         for track in tracks:
             points.setdefault(track["topic"], []).extend(track["points"])
-    return [{"topic": topic, "points": points[topic]} for topic in sorted(points)]
+    return [
+        {"topic": topic, "points": shorten_track(points[topic], count)} for topic in sorted(points)
+    ]
 
 
 def merge_listed(parts: Sequence[ListedFields]) -> ListedFields:
@@ -127,11 +132,8 @@ def merge_listed(parts: Sequence[ListedFields]) -> ListedFields:
     if times := [times for times in _read_times(parts) if times is not None]:
         merged["start"] = ns_to_rfc3339(min(part.start_ns for part in times))
         merged["end"] = ns_to_rfc3339(max(part.end_ns for part in times))
-    if tracks := _merge_tracks(part.get("tracks", []) for part in parts):
-        merged["tracks"] = [
-            {"topic": track["topic"], "points": shorten_track(track["points"], LIST_POINTS)}
-            for track in tracks
-        ]
+    if tracks := _merge_tracks((part.get("tracks", []) for part in parts), LIST_POINTS):
+        merged["tracks"] = tracks
     if thumbnails := [part["thumbnail"] for part in parts if "thumbnail" in part]:
         merged["thumbnail"] = thumbnails[len(thumbnails) // 4]
     return merged
@@ -140,7 +142,7 @@ def merge_listed(parts: Sequence[ListedFields]) -> ListedFields:
 def merge_details(parts: Sequence[tuple[ListedFields, DetailFields]]) -> MergedDetails:
     """Tracks and previews on one timeline, with as many frames as one long file would have."""
     merged: MergedDetails = {}
-    if tracks := _merge_tracks(details.get("tracks", []) for _, details in parts):
+    if tracks := _merge_tracks((details.get("tracks", []) for _, details in parts), _DETAIL_POINTS):
         merged["tracks"] = tracks
     timed = [
         (times, details)

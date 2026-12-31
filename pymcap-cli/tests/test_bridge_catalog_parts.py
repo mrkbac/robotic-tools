@@ -166,3 +166,16 @@ def test_merge_ignores_the_time_of_a_file_from_before_the_clock_was_set() -> Non
     assert merged["frames"] == [{"offset": 1, "url": "drive/0.jpg"}]
     # Without a better one, that time is all there is.
     assert merge_listed([boot, boot]) == {**boot, "messages": 8}
+
+
+def test_merge_details_limits_the_track_of_many_files() -> None:
+    points = [[part + i / 100, i % 2] for part in range(50) for i in range(100)]
+    parts = [
+        ({}, {"tracks": [{"topic": "/gps/fix", "points": points[start : start + 100]}]})
+        for start in range(0, 5000, 100)
+    ]
+
+    (track,) = merge_details(parts)["tracks"]
+
+    assert len(track["points"]) == 2000
+    assert (track["points"][0], track["points"][-1]) == ([0.0, 0], [49.99, 1])
