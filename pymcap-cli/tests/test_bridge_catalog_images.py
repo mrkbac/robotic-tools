@@ -510,6 +510,7 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
             ("/CAM_BACK", 2),
             ("/CAM_BACK/left", 2),
             ("/CAM_BACK/right", 1),
+            ("/CAM_BACK/compressed", 2),
         ]
         for channel_id, (topic, schema_id) in enumerate(topics, 1):
             writer.add_channel(channel_id, topic, "json", schema_id)
@@ -519,6 +520,7 @@ def test_searchable_topics_leave_out_raw_copies(tmp_path: Path) -> None:
     with McapFile.open(recording) as opened:
         assert sorted(images_module._searchable_topics(opened)) == [
             "/CAM_BACK",
+            "/CAM_BACK/compressed",
             "/CAM_BACK/left",
             "/CAM_BACK/right",
             "/CAM_FRONT/compressed",

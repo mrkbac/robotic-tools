@@ -126,7 +126,9 @@ def _searchable_topics(recording: McapFile) -> list[str]:
     topics = camera_topics(recording)
     # Other topics below a raw one may be other cameras.
     copied = {
-        base for base, _, name in (topic.rpartition("/") for topic in topics) if name in _TRANSPORTS
+        base
+        for base, _, name in (topic.rpartition("/") for topic in topics if topic not in raw)
+        if name in _TRANSPORTS
     }
     return [topic for topic in topics if topic not in raw or topic not in copied]
 
