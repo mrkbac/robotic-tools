@@ -42,6 +42,7 @@ binary and web stacks remain optional:
 | `pointcloud` | PCD export and CloudINI processing | Native CloudINI codec |
 | `draco` | Draco point-cloud processing | DracoPy and NumPy binary wheels |
 | `image` | Image export | Pillow is only needed by image workflows |
+| `image-search` | Finding recordings by what their cameras show, in `bridge serve` | ONNX Runtime, and a model of 450 MB, or 700 MB with a GPU, that is downloaded on first use. Not in `all` |
 | `plot` | Interactive and static plots | Plotly and Kaleido |
 | `xxhash` | Stable index fingerprints | Only index and hashing features require it |
 | `lite` | Image, Draco, bridge, and index features | Compact bundle without video, CloudINI, or plotting |
@@ -1209,6 +1210,37 @@ recording first. It gives way to every other program and uses half of the cores;
 [`pymcap-cli index`](#index--sidecar-catalog), so a restart continues where it stopped, and
 the preview images are in `previews/` next to it, up to about 3 MB per recording with two cameras.
 `--db /data/catalog/index.sqlite` puts both somewhere else, such as on a larger disk.
+
+#### Search by what the cameras show
+
+With the `image-search` extra, the catalog also finds moments from a description such as
+"a bicycle", also in other languages than English:
+
+```bash
+uvx "pymcap-cli[bridge,video,image-search]" bridge serve /data/recordings
+curl "http://localhost:8767/search?q=a+bicycle&limit=5"
+```
+
+Each hit has the recording, the camera topic, the time, and the link of a picture. The
+background process looks at one frame of every camera each 2 seconds, after it has made all the
+previews, and skips frames in which nothing changed. On 4 CPU cores that takes about 4 minutes
+per hour of one camera. An NVIDIA GPU is used if `onnxruntime` supports it, and an Intel
+one with `--with onnxruntime-ep-openvino`. On a Mac, `--with onnxruntime-ep-webgpu`
+uses the GPU, which leaves the CPU almost free. A GPU that computes
+wrong results is not used. `--image-search cpu` leaves the GPU alone, and `--image-search off`
+turns all of this off. Things that are in view for less than 2 seconds can be missed.
+
+The model is [SigLIP 2](https://huggingface.co/google/siglip2-base-patch32-256) and runs on
+your machine; no picture leaves it. Its results are in `vectors.sqlite` next to the index, about
+4 KB per frame. The server holds about 0.5 GB in memory per million frames. Previews and search
+results of a recording are deleted 30 days after its last copy is gone.
+
+To search only in some recordings, send a POST with their ids from `catalog.json`:
+
+```bash
+curl http://localhost:8767/search -H "Content-Type: application/json" \
+  -d '{"q": "a bicycle", "limit": 5, "recordings": ["scene-0061.mcap"]}'
+```
 
 The launcher's links contain the raw WebSocket URL. Clicking one opens Foxglove,
 while copying its address produces a connection URL that can be shared or pasted

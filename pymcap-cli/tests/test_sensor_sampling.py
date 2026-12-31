@@ -242,6 +242,33 @@ def test_sensor_sampler_sample_keeps_its_spread_despite_a_wrong_time(
     assert times[-1] >= 1_000_580
 
 
+@pytest.mark.parametrize("chunk_size", [64, 1_000_000])
+def test_sensor_sampler_sample_every_plans_no_more_than_there_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    """Such as when one time is years late, in the only chunk of a recording."""
+    planned: list[int] = []
+
+    def spread(chunks: Sequence[ChunkIndex], count: int, **bounds: int) -> list[int]:
+        planned.append(count)
+        return spread_times(chunks, count, **bounds)
+
+    monkeypatch.setattr(_sensor_sampling, "spread_times", spread)
+    year = 365 * 86_400
+    times_s = [0, 1, 2, 3, 4, year]
+    recording = tmp_path / "recording.mcap"
+    fixes = [
+        (time_s * _SECOND_NS, "/gps/fix", {"latitude": 1.0, "longitude": 2.0}) for time_s in times_s
+    ]
+    _write(recording, fixes, chunk_size)
+
+    with McapFile.open(recording) as opened:
+        samples = list(SensorSampler(opened, ["/gps/fix"]).sample_every(2 * _SECOND_NS))
+
+    assert [sample.log_time_ns // _SECOND_NS for sample in samples] == [0, 2, 4, year]
+    assert all(count <= len(times_s) for count in planned)
+
+
 def test_spread_times_is_even_over_chunks_of_any_length() -> None:
     chunks = [_chunk(0, 9), _chunk(10, 40)]
 
