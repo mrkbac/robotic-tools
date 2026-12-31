@@ -67,7 +67,7 @@ from pymcap_cli.cmd.bridge._playback_transforms import (
     resolve_playback_transform_config,
 )
 from pymcap_cli.cmd.bridge._shared import console, create_digitalis_url, display_hosts
-from pymcap_cli.cmd.bridge._tailscale import TailscaleError, TailscaleServe, print_qr_code
+from pymcap_cli.cmd.bridge._tailscale import TailscaleError, TailscaleServe, print_link
 from pymcap_cli.cmd.bridge.play import LoopOption, SpeedOption
 from pymcap_cli.core.background_process import default_background_cores
 from pymcap_cli.core.message_filter import MessageFilterOptions
@@ -490,13 +490,7 @@ def serve(
             console.print(f"  [bold]{digitalis_url}[/]", soft_wrap=True)
             console.print(f"  [dim]Index: {catalog_server.index.db_path}[/]", soft_wrap=True)
             if tailscale_serve is not None:
-                console.print(
-                    "[green]Every device in your Tailscale network can open the catalog at[/] "
-                    f"[bold]{tailscale_serve.url}[/]",
-                    soft_wrap=True,
-                )
-                if console.is_terminal:
-                    print_qr_code(tailscale_serve.url)
+                print_link(tailscale_serve.url)
             if resolved_host not in {"127.0.0.1", "::1", "localhost"}:
                 console.print(
                     "[yellow]Warning:[/] Foxglove playback sessions and the catalog's file "
@@ -543,8 +537,10 @@ def serve(
                 else:
                     was_stopped = True
             finally:
-                if tailscale_task is not None:
+                if tailscale_serve is not None and tailscale_task is not None:
                     tailscale_task.cancel()
+                    # The event loop waits for a restart that is under way, and this ends it.
+                    tailscale_serve.stop()
                 try:
                     await _stop_library_server(
                         library_server,

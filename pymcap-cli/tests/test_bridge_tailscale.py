@@ -8,15 +8,22 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from typing import TYPE_CHECKING
 
 import pymcap_cli.cmd.bridge._tailscale as tailscale_module
 import pytest
-from pymcap_cli.cmd.bridge._tailscale import TailscaleError, TailscaleServe, print_qr_code
+from pymcap_cli.cmd.bridge._tailscale import (
+    TailscaleError,
+    TailscaleServe,
+    print_link,
+    print_qr_code,
+)
 from rich.console import Console
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 TARGET = "http://127.0.0.1:8767"
@@ -52,6 +59,9 @@ elif args == ["serve", "status", "--json"]:
             pass
     print(json.dumps(config))
 else:
+    (folder / "started").touch()
+    while (folder / "slow").exists():
+        time.sleep(0.02)
     if (folder / "refusal").exists():
         sys.exit((folder / "refusal").read_text())
     command, option, target = args
@@ -78,9 +88,9 @@ class FakeTailscale:
         folder.mkdir()
         self.write_status()
         self.write_config({})
-        program = folder / "tailscale"
-        program.write_text(f"#!{sys.executable}\n{FAKE_PROGRAM}")
-        program.chmod(0o755)
+        self.program = folder / "tailscale"
+        self.program.write_text(f"#!{sys.executable}\n{FAKE_PROGRAM}")
+        self.program.chmod(0o755)
 
     def write_status(
         self,
@@ -106,6 +116,19 @@ class FakeTailscale:
         ).stdout
         return json.loads(output).get("Foreground", {}).get("ab12")
 
+    def has_ended(self) -> bool:
+        """Whether nothing is served, once the system has cleaned up a killed process."""
+        deadline = time.monotonic() + 10
+        while self.served() is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return self.served() is None
+
+    def wrap_in_script(self) -> None:
+        """Like the `tailscale` that the macOS app installs."""
+        real = self.program.rename(self.folder / "real")
+        self.program.write_text(f'#!/bin/sh\n{real} "$@"\n')
+        self.program.chmod(0o755)
+
     def refuse(self, reason: str) -> None:
         (self.folder / "refusal").write_text(reason)
 
@@ -118,7 +141,12 @@ def tailscale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeTailscale:
     return fake
 
 
-def test_tailscale_serve_adds_its_entry_until_stopped(tailscale: FakeTailscale) -> None:
+@pytest.mark.parametrize("is_wrapped", [False, True])
+def test_tailscale_serve_adds_its_entry_until_stopped(
+    tailscale: FakeTailscale, is_wrapped: bool
+) -> None:
+    if is_wrapped:
+        tailscale.wrap_in_script()
     serve = TailscaleServe(TARGET)
     entry = tailscale.served()
     serve.stop()
@@ -128,7 +156,7 @@ def test_tailscale_serve_adds_its_entry_until_stopped(tailscale: FakeTailscale) 
         "TCP": {"443": {"HTTPS": True}},
         "Web": {"recorder.example.ts.net:443": {"Handlers": {"/": {"Proxy": TARGET}}}},
     }
-    assert tailscale.served() is None
+    assert tailscale.has_ended()
 
 
 @pytest.mark.parametrize(
@@ -240,7 +268,34 @@ def test_tailscale_serve_reports_why_tailscale_refuses(tailscale: FakeTailscale)
         TailscaleServe(TARGET)
 
 
-def test_tailscale_serve_ends_when_its_process_is_killed(tailscale: FakeTailscale) -> None:
+def test_tailscale_serve_reports_a_program_that_cannot_run(tailscale: FakeTailscale) -> None:
+    tailscale.program.write_text("#!/missing/interpreter\n")
+    with pytest.raises(TailscaleError, match="can't be started"):
+        TailscaleServe(TARGET)
+
+
+@pytest.mark.parametrize("file", ["status.json", "config.json"])
+def test_tailscale_serve_reports_an_answer_that_is_not_json(
+    tailscale: FakeTailscale, file: str
+) -> None:
+    command = '"status"' if file == "status.json" else '"serve"'
+    tailscale.program.write_text(
+        FAKE_PROGRAM.replace(
+            "session = folder",
+            f"if args[0] == {command}: sys.exit(print('Warning'))\nsession = folder",
+        )
+    )
+    tailscale.program.write_text(f"#!{sys.executable}\n{tailscale.program.read_text()}")
+    with pytest.raises(TailscaleError, match="unexpected answer: 'Warning"):
+        TailscaleServe(TARGET)
+
+
+@pytest.mark.parametrize("is_wrapped", [False, True])
+def test_tailscale_serve_ends_when_its_process_is_killed(
+    tailscale: FakeTailscale, is_wrapped: bool
+) -> None:
+    if is_wrapped:
+        tailscale.wrap_in_script()
     script = textwrap.dedent(
         f"""
         import os, signal
@@ -256,47 +311,114 @@ def test_tailscale_serve_ends_when_its_process_is_killed(tailscale: FakeTailscal
 
     assert result.returncode == -9, result.stderr.decode()
     assert result.stdout == b"serving\n"
+    assert tailscale.has_ended()
+
+
+def _wait_until(condition: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 10
-    while tailscale.served() is not None and time.monotonic() < deadline:
+    while not condition():
+        assert time.monotonic() < deadline
         time.sleep(0.02)
-    assert tailscale.served() is None
 
 
-def test_tailscale_serve_keep_running_returns_after_a_tailscale_restart(
+async def _wait_for_output(capsys: pytest.CaptureFixture[str], text: str) -> str:
+    output = ""
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        output += capsys.readouterr().out
+        if text in output:
+            return output
+    raise AssertionError(output)
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({}, "Reachable over Tailscale again at https://recorder.example.ts.net/\n"),
+        (OTHER_ENTRY, "can open the catalog at https://recorder.example.ts.net:8443/\n"),
+    ],
+)
+def test_tailscale_serve_keep_running_returns_after_a_tailscale_update(
     tailscale: FakeTailscale,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    config: dict[str, object],
+    message: str,
 ) -> None:
     monkeypatch.setattr(tailscale_module, "_CHECK_INTERVAL_SECONDS", 0.05)
 
-    async def wait_for_output(text: str) -> str:
-        output = ""
-        for _ in range(200):
-            await asyncio.sleep(0.05)
-            output += capsys.readouterr().out
-            if text in output:
-                return output
-        raise AssertionError(output)
-
-    async def restart_tailscale(serve: TailscaleServe) -> tuple[str, str]:
+    async def update_tailscale(serve: TailscaleServe) -> tuple[str, str]:
         task = asyncio.create_task(serve.keep_running())
+        removed = tailscale.program.rename(tailscale.folder / "removed")
         tailscale.stopped.touch()
-        lost = await wait_for_output("Trying again.")
+        lost = await _wait_for_output(capsys, "Trying again.")
+        removed.rename(tailscale.program)
         await asyncio.sleep(0.3)
+        tailscale.write_config(config)
         tailscale.stopped.unlink()
-        back = await wait_for_output("https://recorder.example.ts.net/")
+        back = await _wait_for_output(capsys, message)
         task.cancel()
         return lost, back
 
     serve = TailscaleServe(TARGET)
-    lost, back = asyncio.run(restart_tailscale(serve))
+    lost, back = asyncio.run(update_tailscale(serve))
     entry = tailscale.served()
     serve.stop()
 
-    assert "Tailscale isn't running" in lost
+    assert "Tailscale can't be started" in lost
     assert "Trying again." not in back
     assert entry is not None
-    assert tailscale.served() is None
+    assert tailscale.has_ended()
+
+
+@pytest.mark.parametrize("is_started", [False, True])
+def test_tailscale_serve_stop_ends_a_restart(
+    tailscale: FakeTailscale, monkeypatch: pytest.MonkeyPatch, is_started: bool
+) -> None:
+    monkeypatch.setattr(tailscale_module, "_CHECK_INTERVAL_SECONDS", 0.05)
+    started = tailscale.folder / "started"
+    is_choosing, has_stopped = threading.Event(), threading.Event()
+
+    def wait_for_stop(_address: str, _port: int) -> bool:
+        is_choosing.set()
+        return not has_stopped.wait(10)
+
+    async def stop_during_restart(serve: TailscaleServe) -> None:
+        (tailscale.folder / "slow").touch()
+        started.unlink()
+        if not is_started:
+            monkeypatch.setattr(tailscale_module, "_has_local_server", wait_for_stop)
+        tailscale.stopped.touch()
+        assert serve._process is not None
+        serve._process.wait(10)
+        tailscale.stopped.unlink()
+        task = asyncio.create_task(serve.keep_running())
+        await asyncio.to_thread(_wait_until, started.exists if is_started else is_choosing.is_set)
+        task.cancel()
+        serve.stop()
+        has_stopped.set()
+
+    serve = TailscaleServe(TARGET)
+    begin = time.monotonic()
+    asyncio.run(stop_during_restart(serve))
+    duration_s = time.monotonic() - begin
+    (tailscale.folder / "slow").unlink()
+
+    assert duration_s < 10
+    assert started.exists() == is_started
+    assert tailscale.has_ended()
+
+
+def test_print_link_adds_a_qr_code_only_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs: list[str] = []
+    for is_terminal in (False, True):
+        console = Console(record=True, width=80, force_terminal=is_terminal)
+        monkeypatch.setattr(tailscale_module, "console", console)
+        print_link("https://recorder.example.ts.net/")
+        outputs.append(console.export_text())
+
+    assert all("at https://recorder.example.ts.net/\n" in output for output in outputs)
+    assert ["█" in output for output in outputs] == [False, True]
 
 
 def test_print_qr_code_draws_dark_on_light(monkeypatch: pytest.MonkeyPatch) -> None:

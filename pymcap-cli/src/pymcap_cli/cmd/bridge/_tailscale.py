@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 _MACOS_APP_PROGRAM = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 _HTTPS_PORTS = (443, 8443, 10443)
 _START_TIMEOUT_SECONDS = 20.0
+_ANSWER_TIMEOUT_SECONDS = 10.0
 _CHECK_INTERVAL_SECONDS = 5.0
 
 _STATE_PROBLEMS = {
@@ -37,12 +39,15 @@ _STATE_PROBLEMS = {
 }
 
 # Tailscale drops the entry as soon as `tailscale serve` ends. This process ends it when its input
-# closes, which also happens when the server is killed and can't clean up.
+# closes, which also happens when the server is killed and can't clean up. It leads a process group,
+# because `tailscale` can be a script that starts the real program, such as on macOS.
 _GUARD = """
-import os, subprocess, sys, threading
+import os, signal, subprocess, sys, threading
 child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
 def end_with_parent():
     os.read(0, 1)
+    if os.name == "posix":
+        os.killpg(0, signal.SIGKILL)
     child.kill()
 threading.Thread(target=end_with_parent, daemon=True).start()
 child.wait()
@@ -98,18 +103,28 @@ def _run(program: str, *args: str) -> str:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=_START_TIMEOUT_SECONDS,
+            timeout=_ANSWER_TIMEOUT_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:
         raise TailscaleError("Tailscale doesn't answer.") from None
+    except OSError as exc:  # such as during an update
+        raise TailscaleError(f"Tailscale can't be started: {exc}") from None
     if result.returncode != 0:
         raise TailscaleError(f"Tailscale isn't running: {result.stderr.strip()}")
     return result.stdout
 
 
+def _unexpected_answer(answer: str) -> TailscaleError:
+    return TailscaleError(f"Tailscale gave an unexpected answer: {answer[:200]!r}")
+
+
 def _read_status(program: str) -> _Status:
-    status: _Status = json.loads(_run(program, "status", "--json"))
+    answer = _run(program, "status", "--json")
+    try:
+        status: _Status = json.loads(answer)
+    except ValueError:
+        raise _unexpected_answer(answer) from None
     state = status["BackendState"]
     if state != "Running":
         raise TailscaleError(
@@ -124,7 +139,11 @@ def _read_status(program: str) -> _Status:
 
 
 def _read_serve_config(program: str) -> _ServeConfig:
-    config: _ServeConfig = json.loads(_run(program, "serve", "status", "--json"))
+    answer = _run(program, "serve", "status", "--json")
+    try:
+        config: _ServeConfig = json.loads(answer)
+    except ValueError:
+        raise _unexpected_answer(answer) from None
     return config
 
 
@@ -177,55 +196,64 @@ class TailscaleServe:
     def __init__(self, target: str) -> None:
         self._target = target
         self._program = _find_program()
-        self.url, self._process = self._start()
+        self._is_stopping = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self.url = self._start()
 
-    def _start(self) -> tuple[str, subprocess.Popen[bytes]]:
+    def _start(self) -> str:
         this_machine = _read_status(self._program)["Self"]
         host = this_machine["DNSName"].rstrip(".")
         port = _choose_port(self._program, this_machine["TailscaleIPs"][0])
         with tempfile.TemporaryFile() as output:
-            process = subprocess.Popen(  # noqa: S603
-                [
-                    sys.executable,
-                    "-c",
-                    _GUARD,
-                    self._program,
-                    "serve",
-                    f"--https={port}",
-                    self._target,
-                ],
-                stdin=subprocess.PIPE,
-                stdout=output,
-                stderr=output,
-                # Ctrl-C in the terminal is for the server, which then stops this.
-                start_new_session=True,
-            )
+            with self._process_lock:
+                if self._is_stopping.is_set():
+                    raise TailscaleError("The server is stopping.")
+                process = subprocess.Popen(  # noqa: S603
+                    [
+                        sys.executable,
+                        "-c",
+                        _GUARD,
+                        self._program,
+                        "serve",
+                        f"--https={port}",
+                        self._target,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=output,
+                    stderr=output,
+                    # Ctrl-C in the terminal is for the server, which then stops this.
+                    start_new_session=True,
+                )
+                self._process = process
             is_serving = False
             try:
                 deadline = time.monotonic() + _START_TIMEOUT_SECONDS
                 while not is_serving and process.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.1)
+                    if self._is_stopping.wait(0.1):
+                        break
                     is_serving = _is_serving(
                         _read_serve_config(self._program), f"{host}:{port}", self._target
                     )
             finally:
                 if not is_serving:
-                    _end(process)
+                    with self._process_lock:
+                        _end(process)
             if not is_serving:
                 output.seek(0)
                 reason = output.read().decode(errors="replace").strip()
                 raise TailscaleError(f"Tailscale can't serve the catalog: {reason}")
-        return f"https://{host}/" if port == 443 else f"https://{host}:{port}/", process
+        return f"https://{host}/" if port == 443 else f"https://{host}:{port}/"
 
     async def keep_running(self) -> None:
         """Start again whenever Tailscale restarted, such as after an update."""
         has_warned = False
         while True:
             await asyncio.sleep(_CHECK_INTERVAL_SECONDS)
-            if self._process.poll() is None:
+            if self._process is not None and self._process.poll() is None:
                 continue
             try:
-                self.url, self._process = await asyncio.to_thread(self._start)
+                url = await asyncio.to_thread(self._start)
             except TailscaleError as exc:
                 if not has_warned:
                     console.print(
@@ -234,14 +262,32 @@ class TailscaleServe:
                     has_warned = True
                 continue
             has_warned = False
-            console.print(f"[green]Reachable over Tailscale again at[/] [bold]{self.url}[/]")
+            if url == self.url:
+                console.print(f"[green]Reachable over Tailscale again at[/] [bold]{url}[/]")
+            else:
+                self.url = url
+                print_link(url)
 
     def stop(self) -> None:
-        _end(self._process)
+        """Remove the address. ``keep_running`` doesn't bring it back."""
+        with self._process_lock:
+            self._is_stopping.set()
+            if self._process is not None:
+                _end(self._process)
 
 
 def _end(process: subprocess.Popen[bytes]) -> None:
-    process.communicate(b"\n")
+    if process.poll() is None:
+        process.communicate(b"\n")
+
+
+def print_link(url: str) -> None:
+    console.print(
+        f"[green]Every device in your Tailscale network can open the catalog at[/] [bold]{url}[/]",
+        soft_wrap=True,
+    )
+    if console.is_terminal:
+        print_qr_code(url)
 
 
 def print_qr_code(url: str) -> None:

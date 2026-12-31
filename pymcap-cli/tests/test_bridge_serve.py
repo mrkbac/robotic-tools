@@ -13,7 +13,6 @@ import pymcap_cli.cmd.bridge._shared as shared_module
 import pymcap_cli.cmd.bridge.serve as serve_module
 import pytest
 from pymcap_cli.cmd.bridge._tailscale import TailscaleError
-from rich.console import Console
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -495,22 +494,6 @@ def test_serve_tailscale_links_to_the_catalog_until_it_ends(
     assert not created[0].is_running
     output = capsys.readouterr().out
     assert "can open the catalog at https://recorder.example.ts.net/\n" in output
-    # A QR code is only for a terminal, not for the log of a service.
-    assert "█" not in output
-
-
-def test_serve_tailscale_prints_a_qr_code_on_a_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "example.mcap").write_bytes(b"")
-    codes: list[str] = []
-    _patch_library_server(monkeypatch)
-    monkeypatch.setattr(serve_module, "TailscaleServe", _TailscaleServe)
-    monkeypatch.setattr(serve_module, "print_qr_code", codes.append)
-    monkeypatch.setattr(serve_module, "console", Console(force_terminal=True, quiet=True))
-
-    assert serve_module.serve([str(tmp_path)], tailscale=True, no_browser=True) == 0
-    assert codes == ["https://recorder.example.ts.net/"]
 
 
 def test_serve_tailscale_problem_ends_the_command(
