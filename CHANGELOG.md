@@ -65,8 +65,6 @@ mcap-ros2-support-fast, ros-parser, and pointcloud2 have no changes for users.
   between two keyframes or contains a damaged video packet, and report how many
   packets gave no image. With `ffmpeg-cli`, `rosdecompress` is also several times
   faster.
-- 16-bit PNG images are scaled to 8 bits for video. The `ffmpeg-cli` backend could turn
-  them almost white.
 - `bridge proxy` with `ffmpeg-cli` sent every video frame several frames late and
   with the timestamp of a later one.
 - `video` keeps the recorded time between frames with every encoder, and only
