@@ -42,7 +42,7 @@ binary and web stacks remain optional:
 | `pointcloud` | PCD export and CloudINI processing | Native CloudINI codec |
 | `draco` | Draco point-cloud processing | DracoPy and NumPy binary wheels |
 | `image` | Image export | Pillow is only needed by image workflows |
-| `image-search` | Finding recordings by what their cameras show, in `bridge serve` | ONNX Runtime, and a model of about 450 MB that is downloaded on first use. Not in `all` |
+| `image-search` | Finding recordings by what their cameras show, in `bridge serve` | ONNX Runtime, and a model of 450 MB, or 700 MB with a GPU, that is downloaded on first use. Not in `all` |
 | `plot` | Interactive and static plots | Plotly and Kaleido |
 | `xxhash` | Stable index fingerprints | Only index and hashing features require it |
 | `lite` | Image, Draco, bridge, and index features | Compact bundle without video, CloudINI, or plotting |
