@@ -216,3 +216,30 @@ def load_derived_fields(
         (f"$.{part}", kind, json.dumps(list(fingerprints))),
     )
     return {fingerprint: json.loads(text) for fingerprint, text in rows if text is not None}
+
+
+def load_derived_fingerprints(conn: sqlite3.Connection, kind: str) -> set[str]:
+    rows = conn.execute("SELECT file_fingerprint FROM derived WHERE kind = ?", (kind,))
+    return {fingerprint for (fingerprint,) in rows}
+
+
+def find_abandoned(conn: sqlite3.Connection, kind: str, gone_before_ns: int) -> list[str]:
+    """Those with a result of ``kind`` that is older than that time, as is the last file's end."""
+    rows = conn.execute(
+        """SELECT d.file_fingerprint FROM derived d
+            WHERE d.kind = ? AND d.updated_at_ns < ? AND NOT EXISTS (
+              SELECT 1 FROM file_observation seen
+               WHERE seen.file_fingerprint = d.file_fingerprint AND NOT EXISTS (
+                 SELECT 1 FROM file_observation later
+                  WHERE later.file_path_id = seen.file_path_id AND later.id > seen.id
+                    AND later.file_fingerprint <> seen.file_fingerprint
+                    -- An existing file that couldn't be read has no fingerprint, either.
+                    AND (later.is_deleted OR later.file_fingerprint <> '')
+                    AND later.observed_at_ns < ?))""",
+        (kind, gone_before_ns, gone_before_ns),
+    )
+    return [fingerprint for (fingerprint,) in rows]
+
+
+def forget_derived(conn: sqlite3.Connection, fingerprint: str, kind: str) -> None:
+    conn.execute("DELETE FROM derived WHERE file_fingerprint = ? AND kind = ?", (fingerprint, kind))
