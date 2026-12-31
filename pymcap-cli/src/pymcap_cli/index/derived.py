@@ -27,7 +27,6 @@ class IndexedContent:
     """A summary, which files with different messages can share."""
 
     id: int
-    summary_fingerprint: str
     start_time_ns: int
 
 
@@ -71,7 +70,7 @@ def lookup_files(
     """The indexed files among the absolute ``paths``, with their state of ``kind``."""
     rows = conn.execute(
         """SELECT f.abs_path, f.size_bytes, f.mtime_ns, f.file_fingerprint,
-                  f.content_id, f.summary_fingerprint,
+                  f.content_id,
                   COALESCE(c.sane_message_start_time_ns, c.message_start_time_ns),
                   d.version, d.error IS NOT NULL, d.updated_at_ns
              FROM current_file f
@@ -81,8 +80,8 @@ def lookup_files(
         (kind, json.dumps(list(paths))),
     )
     files: dict[str, IndexedFile] = {}
-    for path, size, mtime, fingerprint, content_id, summary, start, *derived in rows:
-        content = None if content_id is None else IndexedContent(content_id, summary, start)
+    for path, size, mtime, fingerprint, content_id, start, *derived in rows:
+        content = None if content_id is None else IndexedContent(content_id, start)
         version, has_error, updated_at = derived
         state = None if version is None else DerivedState(version, bool(has_error), updated_at)
         files[path] = IndexedFile(size, mtime, fingerprint, content, state)
@@ -185,13 +184,13 @@ def record_derived(
 
 
 def load_derived_fields(
-    conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str, *, part: str | None = None
+    conn: sqlite3.Connection, fingerprints: Iterable[str], kind: str, part: str
 ) -> dict[str, dict[str, JsonValue]]:
-    """The saved results, or only the object at the key ``part`` of each."""
+    """The object at the key ``part`` of each saved result."""
     rows = conn.execute(
         """SELECT file_fingerprint, json_extract(fields_json, ?) FROM derived
             WHERE fields_json IS NOT NULL AND kind = ?
               AND file_fingerprint IN (SELECT value FROM json_each(?))""",
-        ("$" if part is None else f"$.{part}", kind, json.dumps(list(fingerprints))),
+        (f"$.{part}", kind, json.dumps(list(fingerprints))),
     )
     return {fingerprint: json.loads(text) for fingerprint, text in rows if text is not None}

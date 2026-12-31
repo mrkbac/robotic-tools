@@ -329,9 +329,10 @@ class CatalogIndex:
         self._supervisor: threading.Thread | None = None
         self._is_closing = threading.Event()
         self._version = previews_version()
+        self._is_usable = False
         try:
             with open_db(db_path):  # creates or migrates it
-                pass
+                self._is_usable = True
         except _INDEX_ERRORS as exc:
             console.print(
                 f"[yellow]Catalog index failed:[/] {escape(f'{db_path}: {exc}')}", soft_wrap=True
@@ -358,11 +359,6 @@ class CatalogIndex:
 
     def _supervise(self, cores: int, restart_s: float) -> None:
         """Start the process, and again when it dies, such as from too little memory."""
-        if sys.platform != "win32":
-            # The process inherits this: Ctrl-C in the terminal must not end it while it starts.
-            # Python before 3.13 undoes it when it starts the resource tracker, so that comes first.
-            resource_tracker.ensure_running()
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         while True:
             with self._process_lock:
                 if self._is_closing.is_set():
@@ -371,6 +367,12 @@ class CatalogIndex:
                     target=_run_indexer, args=(self._library, self.db_path, self._version, cores)
                 )
                 with suppress(OSError):  # such as too many processes
+                    if sys.platform != "win32":
+                        # The process inherits this: Ctrl-C in the terminal must not end it while
+                        # it starts. Python before 3.13 undoes it when it starts the resource
+                        # tracker, so that comes first.
+                        resource_tracker.ensure_running()
+                        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
                     process.start()
                     self._process = process
             if self._process is process:
@@ -404,7 +406,8 @@ class CatalogIndex:
             self._lock,
         ):
             return self._read(conn, files)
-        return {}, IndexProgress(0, 0)
+        # It is made again, unless it could not be opened in the first place.
+        return {}, IndexProgress(0, len(files) if self._is_usable else 0)
 
     def _read(
         self, conn: sqlite3.Connection, files: Sequence[RecordingFile]
@@ -420,8 +423,11 @@ class CatalogIndex:
                 missing[path] = file
         summaries = load_summaries(conn, {f.content.id for f in missing.values() if f.content})
         previews = load_derived_fields(
-            conn, _readable_fingerprints(missing.values()), PREVIEWS_KIND, part="list"
+            conn, _readable_fingerprints(missing.values()), PREVIEWS_KIND, "list"
         )
+        # Recordings of one robot share one object, also when they are read one after the other.
+        known = {id(cached.recording.topics): cached.recording.topics for cached in listed.values()}
+        topic_sets = {topics: topics for topics in known.values()}
         for path, file in missing.items():
             assert file.content is not None
             summary = summaries[file.content.id]
@@ -430,7 +436,8 @@ class CatalogIndex:
                 fields["start"] = ns_to_rfc3339(summary.start_time_ns)
                 fields["end"] = ns_to_rfc3339(summary.end_time_ns)
             fields.update(previews.get(file.fingerprint, {}))
-            listed[path] = _CachedRecording(file, ListedRecording(fields, summary.topics))
+            topics = topic_sets.setdefault(summary.topics, summary.topics)
+            listed[path] = _CachedRecording(file, ListedRecording(fields, topics))
         self._listed = listed
         done = sum(
             # One without content has no readable summary.
@@ -454,7 +461,7 @@ class CatalogIndex:
                     fields["messages"] = count
                 topics.append(fields)
             previews = load_derived_fields(
-                conn, _readable_fingerprints([indexed]), PREVIEWS_KIND, part="details"
+                conn, _readable_fingerprints([indexed]), PREVIEWS_KIND, "details"
             )
             return {"topics": topics, **previews.get(indexed.fingerprint, {})}
         return None

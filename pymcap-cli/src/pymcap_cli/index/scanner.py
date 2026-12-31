@@ -55,6 +55,7 @@ from pymcap_cli.index.db import finish_session, intern_file_path, start_session
 from pymcap_cli.index.fingerprint import fingerprint_stream
 from pymcap_cli.index.summary_fingerprint import compute_schema_hash_map, summary_fingerprint
 from pymcap_cli.types.info_data import collect_channel_metrics
+from pymcap_cli.utils import is_utf8_path
 
 if TYPE_CHECKING:
     import sqlite3
@@ -1425,6 +1426,10 @@ def scan(
                 on_dir_done=_on_dir_done,
                 walker_workers=walker_workers,
             ):
+                if not is_utf8_path(str(path)):
+                    if not is_rescan or retry_errors:  # a server says it only once
+                        logger.warning("Skipped, its name is not valid UTF-8: %a", str(path))
+                    continue
                 stats.discovered += 1
                 if not is_rescan:
                     _ensure_session()

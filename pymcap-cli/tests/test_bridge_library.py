@@ -334,6 +334,7 @@ def test_recording_library_groups_rosbag_splits_as_one_entry(tmp_path: Path) -> 
     _write_mcap(first, "/first", 1, b"first")
     _write_mcap(second, "/second", 2, b"second")
     _write_mcap(solo, "/solo", 3, b"solo")
+    (tmp_path / "latest.mcap").symlink_to(second)
 
     recordings = RecordingLibrary(tmp_path).recordings()
 

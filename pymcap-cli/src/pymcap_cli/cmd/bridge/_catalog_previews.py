@@ -206,10 +206,14 @@ def previews_file(store: Path, fingerprint: str, version: int) -> Path:
 
 
 def read_preview(store: Path, fingerprint: str, version: int, name: str) -> bytes | None:
+    path = previews_file(store, fingerprint, version)
     try:
-        with ZipFile(previews_file(store, fingerprint, version)) as frames:
+        with ZipFile(path) as frames:
             return frames.read(name)
-    except (FileNotFoundError, KeyError, BadZipFile):
+    except BadZipFile:
+        path.unlink(missing_ok=True)  # such as after a power cut; the next scan makes it again
+        return None
+    except (FileNotFoundError, PermissionError, KeyError):
         return None
 
 
