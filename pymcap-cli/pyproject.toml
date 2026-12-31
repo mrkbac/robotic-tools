@@ -51,6 +51,7 @@ lite = ["pymcap-cli[image,draco,bridge,xxhash]"]
 bridge = [
     "pymcap-cli[xxhash]",
     "robo-ws-bridge>=0.14.0",
+    "segno>=1.6.6",
 ]
 bridge-codecs = ["pymcap-cli[bridge,pointcloud,video]"]
 bridge-proxy = ["pymcap-cli[bridge-codecs]"]
