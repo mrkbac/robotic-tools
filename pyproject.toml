@@ -312,6 +312,14 @@ allowed_importers = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "QR code imports are owned by the Tailscale address"
+type = "protected"
+protected_modules = ["segno"]
+allowed_importers = [
+    "pymcap_cli.cmd.bridge._tailscale",
+]
+
+[[tool.importlinter.contracts]]
 name = "Compression backend imports are owned by compression features"
 type = "protected"
 protected_modules = ["lz4"]

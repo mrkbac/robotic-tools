@@ -18,7 +18,7 @@ from pymcap_cli import cli
     [
         pytest.param(
             ["compress", "--help"],
-            ["mcap_codec_support", "numpy", "robo_ws_bridge"],
+            ["mcap_codec_support", "numpy", "robo_ws_bridge", "segno"],
             id="base-compress",
         ),
         pytest.param(

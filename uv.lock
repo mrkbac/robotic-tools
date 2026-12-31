@@ -2848,20 +2848,24 @@ all = [
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "plotly" },
     { name = "robo-ws-bridge" },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 bridge = [
     { name = "robo-ws-bridge" },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 bridge-codecs = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
     { name = "robo-ws-bridge" },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 bridge-proxy = [
     { name = "mcap-codec-support", extra = ["pointcloud", "video"] },
     { name = "robo-ws-bridge" },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 draco = [
@@ -2886,6 +2890,7 @@ lite = [
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "robo-ws-bridge" },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 plot = [
@@ -2900,6 +2905,7 @@ video = [
 ]
 webtransport = [
     { name = "robo-ws-bridge", extra = ["webtransport"] },
+    { name = "segno" },
     { name = "xxhash" },
 ]
 xxhash = [
@@ -2932,6 +2938,7 @@ requires-dist = [
     { name = "robo-ws-bridge", marker = "extra == 'bridge'", editable = "robo-ws-bridge" },
     { name = "robo-ws-bridge", extras = ["webtransport"], marker = "extra == 'webtransport'", editable = "robo-ws-bridge" },
     { name = "ros-parser", editable = "ros-parser" },
+    { name = "segno", marker = "extra == 'bridge'", specifier = ">=1.6.6" },
     { name = "small-mcap", extras = ["compression"], editable = "small-mcap" },
     { name = "tokenizers", marker = "extra == 'image-search'", specifier = ">=0.20,<1" },
     { name = "typing-extensions", specifier = ">=4.15.0" },
@@ -3539,6 +3546,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c7/3b/ebda527b56beb90cb7652cb1c7e4f91f48649fbcd8d2eb2fb6e77cd3329b/ruamel_yaml-0.19.1.tar.gz", hash = "sha256:53eb66cd27849eff968ebf8f0bf61f46cdac2da1d1f3576dd4ccee9b25c31993", size = 142709, upload-time = "2026-01-02T16:50:31.84Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl", hash = "sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93", size = 118102, upload-time = "2026-01-02T16:50:29.201Z" },
+]
+
+[[package]]
+name = "segno"
+version = "1.6.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1c/2e/b396f750c53f570055bf5a9fc1ace09bed2dff013c73b7afec5702a581ba/segno-1.6.6.tar.gz", hash = "sha256:e60933afc4b52137d323a4434c8340e0ce1e58cec71439e46680d4db188f11b3", size = 1628586, upload-time = "2025-03-12T22:12:53.324Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/02/12c73fd423eb9577b97fc1924966b929eff7074ae6b2e15dd3d30cb9e4ae/segno-1.6.6-py3-none-any.whl", hash = "sha256:28c7d081ed0cf935e0411293a465efd4d500704072cdb039778a2ab8736190c7", size = 76503, upload-time = "2025-03-12T22:12:48.106Z" },
 ]
 
 [[package]]
