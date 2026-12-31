@@ -51,6 +51,7 @@ from pymcap_cli.index.db import open_db
 from pymcap_cli.index.derived import (
     IndexedFile,
     load_derived_fields,
+    load_derived_version,
     load_summaries,
     load_topic_counts,
     lookup_files,
@@ -258,9 +259,14 @@ class RecordingIndexer:
         fields, duration_s = future.result()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # Else a newer version replaced it, and its result has to stay. That one records only
-            # after removing the file, so it can't come between these two lines.
-            if previews_file(self._store, job.fingerprint, self._version).is_file():
+            # The result of a newer version stays. If that one isn't recorded yet, it has removed
+            # this archive or will record later, because it waits for this transaction.
+            archive = previews_file(self._store, job.fingerprint, self._version)
+            made = load_derived_version(conn, job.fingerprint, PREVIEWS_KIND) or 0
+            if made > self._version and previews_file(self._store, job.fingerprint, made).is_file():
+                with suppress(OSError):
+                    archive.unlink()
+            elif archive.is_file():
                 record_derived(conn, job.fingerprint, PREVIEWS_KIND, self._version, fields)
         finally:
             conn.execute("COMMIT")

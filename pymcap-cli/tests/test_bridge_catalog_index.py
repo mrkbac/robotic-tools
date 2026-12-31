@@ -495,17 +495,21 @@ def test_recording_indexer_lists_the_real_time_from_the_previews(tmp_path: Path)
     assert recording["end"] == "2554-07-21T23:34:33.709551615Z"
 
 
+@pytest.mark.parametrize("is_newer_first", [True, False])
 def test_recording_indexer_keeps_what_a_newer_server_made_meanwhile(
-    tmp_path: Path, made: list[str]
+    tmp_path: Path, made: list[str], is_newer_first: bool
 ) -> None:
     root = tmp_path / "recordings"
     _write(root / "example.mcap")
     library = RecordingLibrary(root)
 
     class OvertakenExecutor(ThreadPoolExecutor):
-        """The newer server replaces and records the previews before the older one records them."""
+        """The newer server makes and records its previews before the older one records them."""
 
         def submit(self, *args, **kwargs) -> Future:
+            if is_newer_first:
+                _index(library, tmp_path, version=12)
+                return super().submit(*args, **kwargs)
             future = super().submit(*args, **kwargs)
             future.result()
             [older] = (tmp_path / "store" / "previews").glob("*/11.zip")
@@ -517,6 +521,23 @@ def test_recording_indexer_keeps_what_a_newer_server_made_meanwhile(
 
     assert made == ["example.mcap", "example.mcap"]
     assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-12.jpg"}
+    assert [f.name for f in (tmp_path / "store" / "previews").glob("*/*")] == ["12.zip"]
+
+
+def test_recording_indexer_replaces_a_newer_result_without_its_archive(
+    tmp_path: Path, made: list[str]
+) -> None:
+    root = tmp_path / "recordings"
+    _write(root / "example.mcap")
+    library = RecordingLibrary(root)
+    _index(library, tmp_path, version=12)
+    [archive] = (tmp_path / "store" / "previews").glob("*/12.zip")
+    archive.unlink()
+
+    _index(library, tmp_path, version=11)
+
+    assert made == ["example.mcap", "example.mcap"]
+    assert _thumbnails(_catalog(library, tmp_path)) == {"example.mcap": "example.mcap-11.jpg"}
 
 
 def test_recording_indexer_leaves_a_file_replaced_since_the_scan_for_later(
