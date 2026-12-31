@@ -7,6 +7,7 @@ import http.client
 import importlib
 import importlib.resources
 import importlib.util
+import json
 import logging
 import os
 import tempfile
@@ -39,6 +40,10 @@ _DOWNLOAD_TIMEOUT = 60
 _STALE_DOWNLOAD_S = 86_400
 # Separate packages that add a GPU to onnxruntime, the fastest first. OpenVINO is for Intel's.
 _GPU_PLUGINS = {"onnxruntime_ep_openvino": "OpenVINO", "onnxruntime_ep_webgpu": "WebGPU"}
+# By default OpenVINO computes in fp16 on GPUs, whatever the model has. See IMAGE_MODEL.
+_GPU_PLUGIN_OPTIONS = {
+    "OpenVINO": {"load_config": json.dumps({"GPU": {"INFERENCE_PRECISION_HINT": "f32"}})}
+}
 _MIN_CHECK_SIMILARITY = 0.98
 
 # Per space: the average image vector, the average text vector, and the check picture's vector.
@@ -58,10 +63,11 @@ _HUGGING_FACE = (
     "https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX/resolve/"
     "7efccb86b5b6601bfe9e14326e1c11b40b68d44c"
 )
+# Not the smaller fp16 file: some numbers get too large for fp16, and GPUs compute wrong vectors.
 IMAGE_MODEL = ModelFile(
-    "image-fp16.onnx",
-    f"{_HUGGING_FACE}/onnx/vision_model_fp16.onnx",
-    "44fcd984cf4ac4baba5b4776192c0b141a120c6981df49732c681d4fe8ddc718",
+    "image-fp32.onnx",
+    f"{_HUGGING_FACE}/onnx/vision_model.onnx",
+    "0ddb7507cfcb54c2cd503029949add9dc6586de67164bb69c2c09588cdcc9719",
 )
 # Three times faster on CPUs. Not the int8 file on Hugging Face, whose vectors are far off: here the
 # second MLP layers of blocks 0, 5 and 9 stay float, so the vectors match those of IMAGE_MODEL.
@@ -285,7 +291,7 @@ class ImageModel:
         options = _create_session_options(self._threads)
         try:
             if plugin_gpu is not None:
-                options.add_provider_for_devices([plugin_gpu], {})
+                options.add_provider_for_devices([plugin_gpu], _GPU_PLUGIN_OPTIONS.get(name, {}))
             providers = [provider, "CPUExecutionProvider"] if provider is not None else None
             self._session = ort.InferenceSession(path, options, providers=providers)
             # onnxruntime quietly takes the CPU if it can't load a provider's libraries.
