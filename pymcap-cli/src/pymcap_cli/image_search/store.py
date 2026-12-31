@@ -123,11 +123,19 @@ class VectorStore:
     def put(self, fingerprint: str, recording: RecordingVectors, version: int) -> None:
         """Store all of a recording at once, replacing what was there.
 
-        ``version`` tells how the frames were chosen, so that a newer way can replace them.
+        ``version`` tells how the frames were chosen, so that a newer way can replace them. An
+        older one, such as of a server that was not updated yet, leaves them alone.
 
         Vectors of other models stay, because another version of pymcap-cli may use them.
         """
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")  # so that nothing comes between the check and the rest
+            is_newer_there = db.execute(
+                "SELECT 1 FROM recording WHERE fingerprint = ? AND model = ? AND version > ?",
+                (fingerprint, self.space.name, version),
+            ).fetchone()
+            if is_newer_there:
+                return
             self._delete(db, fingerprint)
             log_times_ns = np.array([frame.log_time_ns for frame in recording.frames], "<i8")
             recording_id = secrets.randbits(63)
