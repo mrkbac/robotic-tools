@@ -11,11 +11,11 @@ import pymcap_cli.cmd.bridge._catalog as catalog_module
 import pymcap_cli.cmd.bridge._library as library_module
 import pymcap_cli.cmd.bridge._shared as shared_module
 import pymcap_cli.cmd.bridge.serve as serve_module
+import pytest
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
     from pymcap_cli.cmd.bridge._playback_transforms import PlaybackTransformConfig
     from pymcap_cli.core.message_filter import MessageFilterOptions
 
@@ -246,39 +246,59 @@ def test_serve_fast_and_low_presets_scale_video(
     assert resolved_options[-1]["scale"] == 720
 
 
-def test_serve_single_file_launches_library_unless_disabled(
+_DIGITALIS_LINK = "https://digitalis.marko.im/?catalog=http%3A%2F%2F127.0.0.1%3A9091%2Fcatalog.json"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, [_DIGITALIS_LINK]),
+        ({"host": ""}, [_DIGITALIS_LINK.replace("127.0.0.1", "localhost")]),
+        ({"host": "192.168.1.5"}, ["http://192.168.1.5:9090/"]),
+        ({"speed": 2.0}, ["http://127.0.0.1:9090/"]),
+        ({"loop": False}, ["http://127.0.0.1:9090/"]),
+        ({"topic": ["/LIDAR_TOP"]}, ["http://127.0.0.1:9090/"]),
+        ({"preset": "decompress"}, ["http://127.0.0.1:9090/"]),
+        ({"no_browser": True}, []),
+    ],
+)
+def test_serve_launches_digitalis_unless_options_need_foxglove(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, float | bool | str | list[str]],
+    expected: list[str],
 ) -> None:
     recording = tmp_path / "recording.mcap"
     recording.write_bytes(b"not opened during startup")
     launched: list[str] = []
-
-    monkeypatch.setattr(serve_module, "resolve_playback_transform_config", lambda **_kw: None)
     _patch_library_server(monkeypatch)
     monkeypatch.setattr(serve_module, "_launch_url", launched.append)
 
-    assert (
-        serve_module.serve(
-            [str(recording)],
-            host="127.0.0.1",
-            port=9090,
-        )
-        == 0
-    )
-    assert launched == ["http://127.0.0.1:9090/"]
+    assert serve_module.serve([str(recording)], port=9090, **options) == 0
+    assert launched == expected
 
-    launched.clear()
-    assert (
-        serve_module.serve(
-            [str(recording)],
-            host="127.0.0.1",
-            port=9090,
-            no_browser=True,
-        )
-        == 0
+
+@pytest.mark.parametrize("extra", [None, "scene_0.zstd.mcap"])
+def test_serve_launches_foxglove_page_when_the_catalog_would_be_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str | None
+) -> None:
+    bag = tmp_path / "scene"
+    bag.mkdir()
+    for name in ("scene_0.mcap", "scene_1.mcap"):
+        (bag / name).write_bytes(b"not opened during startup")
+    if extra is not None:
+        (bag / extra).write_bytes(b"a second file for the first split")
+    (bag / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n"
+        "  storage_identifier: mcap\n"
+        "  relative_file_paths: [scene_0.mcap, scene_1.mcap]\n"
     )
-    assert launched == []
+    launched: list[str] = []
+    _patch_library_server(monkeypatch)
+    monkeypatch.setattr(serve_module, "_launch_url", launched.append)
+
+    assert serve_module.serve([str(tmp_path)], port=9090) == 0
+    assert launched == ["http://127.0.0.1:9090/"]
 
 
 def test_is_graphical_session_requires_display_on_linux(monkeypatch) -> None:
