@@ -73,7 +73,7 @@ class _BrokenGpuSession(_FakeSession):
 def fake_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = tmp_path / "source"
     source.mkdir()
-    monkeypatch.setattr(model, "IMAGE_MODEL", _model_file(source, "fp16.onnx"))
+    monkeypatch.setattr(model, "IMAGE_MODEL", _model_file(source, "fp32.onnx"))
     monkeypatch.setattr(model, "IMAGE_MODEL_CPU", _model_file(source, "int8.onnx"))
     monkeypatch.setattr(model.ort, "InferenceSession", _FakeSession)
     monkeypatch.setattr(model.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
@@ -168,7 +168,7 @@ def test_image_model_falls_back_when_fast_file_is_unavailable(
 
     image_model = ImageModel(model_dir=tmp_path)
 
-    assert image_model._session.path.endswith("fp16.onnx")
+    assert image_model._session.path.endswith("fp32.onnx")
     assert "slower image model" in caplog.text
 
 
@@ -214,10 +214,23 @@ def test_image_model_uses_the_gpu_of_a_plugin_after_one_that_fails(
 
 
 @pytest.mark.usefixtures("fake_runtime")
+def test_image_model_makes_openvino_compute_in_fp32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    added: list[dict[str, str]] = []
+    options = SimpleNamespace(add_provider_for_devices=lambda _gpus, config: added.append(config))
+    monkeypatch.setattr(model, "_find_plugin_gpu", lambda _package: "a GPU")
+    monkeypatch.setattr(model, "_create_session_options", lambda _threads: options)
+
+    assert ImageModel(model_dir=tmp_path).device_name == "OpenVINO"
+    assert added == [{"load_config": '{"GPU": {"INFERENCE_PRECISION_HINT": "f32"}}'}]
+
+
+@pytest.mark.usefixtures("fake_runtime")
 def test_image_model_uses_cpu_when_only_the_gpu_file_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    missing = ModelFile("fp16.onnx", (tmp_path / "missing").as_uri(), "0" * 64)
+    missing = ModelFile("fp32.onnx", (tmp_path / "missing").as_uri(), "0" * 64)
     monkeypatch.setattr(model, "IMAGE_MODEL", missing)
     monkeypatch.setattr(model.ort, "get_available_providers", lambda: ["CUDAExecutionProvider"])
 
