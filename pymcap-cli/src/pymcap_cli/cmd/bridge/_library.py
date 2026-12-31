@@ -643,7 +643,7 @@ class RecordingLibrary:
                 raise ValueError(
                     "Only relative MCAP file paths and rosbag2 directories are allowed"
                 )
-            candidate = (self.root / relative).resolve()
+            candidate = Path(os.path.realpath(self.root / relative))
             try:
                 candidate.relative_to(self.root)
             except ValueError as exc:
