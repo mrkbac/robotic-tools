@@ -548,6 +548,11 @@ class Comparison(FilterExpression):
     def __post_init__(self) -> None:
         self._parts = _split_field_path(self.field_path)
 
+    @property
+    def has_field_value(self) -> bool:
+        """Whether it compares with another field."""
+        return isinstance(self.value, FilterFieldRef)
+
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
         try:
             field_value = _resolve_parts(obj, self._parts)
@@ -1450,7 +1455,12 @@ def apply_segments(
                     # They compare with the list of each value
                     steps += filters
                     position += len(filters)
-            value = _apply_to_each(value, steps, variables, is_lenient=is_lenient or len(steps) > 1)
+            has_filters = len(steps) > 1
+            value = _apply_to_each(value, steps, variables, is_lenient=is_lenient or has_filters)
+            if has_filters:
+                value = [v for v in value if v is not _MISSING]
+                if not value and unfiltered is None:
+                    unfiltered = source
             if unfiltered is not None:
                 unfiltered = _apply_to_each(unfiltered, steps[:1], variables, is_lenient=True)
         else:

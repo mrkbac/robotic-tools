@@ -496,11 +496,12 @@ class _Parser:
             else:
                 return expression
             return self._expression_filter()
-        if _NUMBER_RE.match(self._text, self._pos):  # `{4 <= x}`
-            return self._expression_filter()
+        is_number = _NUMBER_RE.match(self._text, self._pos) is not None
         try:
             comparison = self._comparison()
             self._require_filter_end()
+            if is_number and isinstance(comparison, Comparison) and comparison.has_field_value:
+                self._fail()  # As in `4 <= x`, while `4 <= 5` has a field with the name 4
         except MessagePathSyntaxError:
             self._pos = start
             return self._expression_filter()
@@ -646,9 +647,7 @@ class _Parser:
             return _with_steps(self._group(), self._steps())
         if next_char == "$":
             return _with_steps(VariableRef(self._variable().name), self._steps())
-        if next_char == "'" or (
-            next_char == '"' and (self._is_in_filter or not self._is_quoted_topic())
-        ):
+        if next_char == "'" or (next_char == '"' and not self._is_quoted_topic()):
             return _with_steps(Literal(self._string(is_strict=True)), self._steps())
         if self._accept("[") is not None:
             return _with_steps(ArrayLiteral(self._items("]", self._expression)), self._steps())
@@ -668,11 +667,13 @@ class _Parser:
         return self._path()
 
     def _is_quoted_topic(self) -> bool:
-        """``"/my topic".x``: a topic in quotes needs a field, else it is a text."""
+        """``"/my topic".x``: a topic in quotes needs a field, else it is a text.
+
+        In a filter it is a field, which can also have a function: ``{"my field".abs() > 1}``.
+        """
         return (
-            _QUOTED_FUNCTION_RE.match(self._text, self._pos) is None
-            and _QUOTED_TOPIC_RE.match(self._text, self._pos) is not None
-        )
+            self._is_in_filter or _QUOTED_FUNCTION_RE.match(self._text, self._pos) is None
+        ) and (_QUOTED_TOPIC_RE.match(self._text, self._pos) is not None)
 
     def _group(self) -> Expression:
         self._require("(")

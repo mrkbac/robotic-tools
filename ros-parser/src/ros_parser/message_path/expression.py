@@ -519,6 +519,10 @@ class Call(Expression):
             # The values of the arguments do not matter for the type
             modifier = MathModifier(self.name, [0] * (len(args) - 1), is_call=True)
             result = resolve_segments(first, [modifier], all_definitions)
+            if first.is_selection and not result.is_selection:
+                raise ValidationError(
+                    f"'{self.name}' of a whole slice needs 'array(...)' if an argument has a topic"
+                )
             return replace(result, is_selection=is_selection)
         for arg in args:
             _resolve_operand(arg.type, function.family, self.name)
@@ -571,15 +575,16 @@ def _map_expression(
     return function(expression)
 
 
-def _split_reducer(expression: Expression) -> tuple[Expression, Sequence[PathSegment]] | None:
-    """``x.max().abs()`` as ``x`` and ``[max(), abs()]``, if there is such a function."""
+def _split_reducers(
+    expression: Expression,
+) -> Iterator[tuple[Expression, Sequence[PathSegment]]]:
+    """``x.max().abs()`` as ``x`` and ``[max(), abs()]``, for each such function."""
     if not isinstance(expression, (PathRef, Steps)):
-        return None
+        return
     for index, segment in enumerate(expression.segments):
         if isinstance(segment, MathModifier) and segment.is_number_reducer:
             before = replace(expression, segments=expression.segments[:index])
-            return before, expression.segments[index:]
-    return None
+            yield before, expression.segments[index:]
 
 
 @dataclass
@@ -606,7 +611,7 @@ class ExpressionFilter(FilterExpression):
 
         def visit(part: Expression) -> Expression:
             nonlocal found
-            found = found or _split_reducer(part) is not None
+            found = found or any(True for _ in _split_reducers(part))
             return part
 
         _map_expression(self.expression, visit)
@@ -614,26 +619,23 @@ class ExpressionFilter(FilterExpression):
 
     def bind(self, values: Any, variables: MessagePathVariables) -> FilterExpression:
         def reduce(part: Expression) -> Expression:
-            split = _split_reducer(part)
-            if split is None:
-                return part
-            inner, (reducer, *steps) = split
-            numbers = [inner.evaluate(value, variables) for value in values]
-            numbers = [each for each in numbers if each is not None and each is not _MISSING]
-            if not numbers or not all(map(_is_number, numbers)):
-                return part  # Each element has a list of its own
-            return Steps(Literal(reducer.apply(numbers, variables)), steps)
+            for inner, (reducer, *steps) in _split_reducers(part):
+                numbers = [inner.evaluate(value, variables) for value in values]
+                numbers = [each for each in numbers if each is not None and each is not _MISSING]
+                # Otherwise each element has a list of its own
+                if numbers and all(map(_is_number, numbers)):
+                    return Steps(Literal(reducer.apply(numbers, variables)), steps)
+            return part
 
         return ExpressionFilter(_map_expression(self.expression, reduce))
 
     def validate(self, element: ResolvedType, all_definitions: Definitions) -> None:
         def reduce(part: Expression) -> Expression:
-            split = _split_reducer(part)
-            if split is None:
-                return part
-            inner, (_, *steps) = split
-            type_ = inner.resolve(element, all_definitions).type
-            is_number = type_ is not None and _value_family(type_) == "number"
-            return Steps(Literal(0.0), steps) if is_number else part
+            for inner, (_, *steps) in _split_reducers(part):
+                source = inner.resolve(element, all_definitions)
+                is_number = source.type is not None and _value_family(source.type) == "number"
+                if is_number and not source.is_selection:
+                    return Steps(Literal(0.0), steps)
+            return part
 
         _map_expression(self.expression, reduce).resolve(element, all_definitions)

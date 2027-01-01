@@ -124,6 +124,8 @@ def test_list_function_takes_each_or_all(path: str, expected: list[Any]) -> None
         # Each object has sizes of its own
         ("{sizes.max()==3}", ["bus"]),
         ("{sizes.max() - 1==1}", ["car"]),
+        # Their largest sum is that of all
+        ("{sizes.sum()==sizes.sum().max()}", ["car", "bus"]),
         # Of all, not only of what the filter before leaves
         ("{score<2}{score==score.max()}", []),
     ],
@@ -142,6 +144,8 @@ def test_filter_compares_with_whole_list_for_other_selections() -> None:
     assert _values("/t.matrix[0]{.abs()==.max()}") == [2]
     assert _values("/t.objects[:].sizes[0]{.abs()>9}.length()") == [0]
     assert _values("/t.objects[:].sizes[0]{.abs()>.max()}") == []
+    assert _values("/t.objects[:].sizes[0]{.abs()>.max()}.length()") == [0]
+    assert _values("/t.objects[:].sizes[:]{.abs()>.max()}.length()") == [0]
     # Each list has a largest size of its own
     assert _values("/t.objects[:].sizes[:]{.abs()==.max()}") == [2, 3]
     assert _values("/t.objects[:].sizes[0]{.abs()<.max()}") == [1]
@@ -188,6 +192,10 @@ def test_filter_with_field_alone_or_missing(filters: str, expected: list[str]) -
         ("{(score > 1) == (p.x > 5)}", ["car", "van"]),
         ("{p.x == p.y - 1}", ["car", "bus"]),
         ("{4 <= p.y}", ["car", "van"]),
+        ('{"p".x}', ["car", "van"]),
+        ('{"p".x.abs() == 3}', ["car"]),
+        ('{"name".length() == 3 and "p".norm() < 2}', ["bus"]),
+        ('{"car" == name.lower()}', ["car"]),
         ("{`p`.x.add(score) >= 4 and !on}", []),
         ("{score.add($one) == 2}", ["car"]),
         ("{score == $one.add(0)}", ["car"]),
@@ -196,6 +204,12 @@ def test_filter_with_field_alone_or_missing(filters: str, expected: list[str]) -
 def test_filter_with_functions_and_math(filters: str, expected: list[str]) -> None:
     path = parse_message_path(f"/t.objects[:]{filters}.name")
     assert path.apply(MESSAGE, {"one": 1}) == expected
+
+
+@pytest.mark.parametrize("filters", ["{1 == 5}", "{1 in [5]}", "{1 == 005}", "{1 == 5 && 1 < 6}"])
+def test_filter_reads_field_with_numeric_name(filters: str) -> None:
+    path = parse_message_path(f"/t.items[:]{filters}.1")
+    assert path.apply({"items": [{"1": 5}, {"1": 7}]}) == [5]
 
 
 def test_filter_treats_nan_as_false() -> None:
@@ -277,6 +291,7 @@ def test_resolve_type(source: str, expected: str) -> None:
     "source",
     [
         "/t.items[:].name.max()",
+        "/t.numbers[:].contains(/t.numbers[0])",
         "/t.items[:]{nope}.name",
         "/t.items[:]{name==name.max()}.name",
         "/t.items[:]{score.lower()=='a'}.name",
@@ -297,6 +312,9 @@ def test_resolve_type_invalid(source: str) -> None:
         ("/t.texts[:].length()", []),
         ("/t.texts[:].lower().length()", []),
         ("/t.texts[:].length().length()", 0),
+        ("/t{items[:].score.sum()==0}.items.length()", 0),
+        ("/t{items[:].length()==0}.items.length()", 0),
+        ("/t{texts[:].length()==0}.items.length()", None),
     ],
 )
 def test_schema_tells_what_an_empty_list_has(source: str, expected: int | list[int] | None) -> None:
