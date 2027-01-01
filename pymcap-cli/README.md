@@ -489,6 +489,10 @@ pymcap-cli process data.mcap -o confident-cars.mcap \
 pymcap-cli process data.mcap -o fast.mcap \
   --where '/odom.twist.twist.linear.x > 5 and /odom.twist.twist.angular.z < 0.1'
 
+# Count what matches in each message
+pymcap-cli process data.mcap -o crowded.mcap \
+  --where '/detections.objects[:]{confidence >= 0.8}.length() > 5'
+
 # Time range filtering (nanoseconds or RFC3339)
 pymcap-cli process data.mcap -o subset.mcap -S "2022-01-01T00:00:00Z" -E "2022-01-01T01:00:00Z"
 

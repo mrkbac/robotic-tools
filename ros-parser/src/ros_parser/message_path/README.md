@@ -130,6 +130,32 @@ Compare one field against another field on the same object:
 /readings[:]{measured > expected}
 ```
 
+#### Functions, Math, and Fields Alone
+
+As a `ros-parser` extension, both sides can have functions and math. Functions that start with a dot are
+those of the element itself. Operators such as `-` need spaces around them, comparisons don't.
+
+```
+/scene.objects[:]{.length() > 0}
+/scene.objects[:]{pose.position.norm() < 20}
+/scene.objects[:]{(x - y).abs() < 1}
+/scene.objects[:]{score == score.max()}    # The highest score of all objects
+/cloud.points[:]{t - t.min() < 0.1}
+```
+
+`score.max()` is that of the whole list, unless each element has a list of scores. Filters right after each
+other compare with the list before the first one.
+
+A field or function alone is a condition. It is true unless it is `false`, `0`, NaN, or an empty text:
+
+```
+/scene.objects[:]{is_visible}
+/scene.objects[:]{not label.contains("car")}
+```
+
+A missing field makes a condition neither true nor false, also with `not`, so `{not error == 1}` leaves out
+elements without `error`. Only `== null` is true for them: `{error == null or not error == 1}`.
+
 #### Enum Names
 
 For ROS fields with constants, an unquoted constant name resolves to its schema
@@ -197,10 +223,22 @@ atan2(/topic.y, /topic.x)
 concat(/topic.first, " ", /topic.last)
 ```
 
-`.@abs` is the older spelling of `.abs()`. Both give the same result for a single value. On a slice they
-differ: `.length()` is called for each selected element, while `.@length` takes the whole selection.
-`values[:].max()` is therefore each element's own maximum, and `values[:].@max` or `values.max()` the
-largest of all. `.abs()` gives no value for input it does not support, `.@abs` raises an error.
+On a slice, a function takes each selected element. As a `ros-parser` extension, one that makes a single
+value of a list takes all of them if it fits none:
+
+```
+/scene.objects[:]{score > 0.5}.length()       # How many objects match
+/scene.objects[:].score.max()                 # The highest score
+/scene.objects[:].label.length()              # The length of each label
+array(/scene.objects[:].label).length()       # How many labels
+/scene.objects[:].label.length().max()        # The length of the longest label
+```
+
+For an empty list, only a validated path knows if its elements would be texts or objects. Without that,
+`.length()` gives no value.
+
+`.@abs` is the older spelling of `.abs()`. Both give the same result for a single value. On a slice,
+`.@length` always takes the whole selection. `.abs()` gives no value for input it does not support, `.@abs` raises an error.
 
 The tables below use the older spelling. It is also the only one for arguments that name fields of the
 input, such as `.@product(width, height)`.

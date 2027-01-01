@@ -2,6 +2,8 @@ import array
 import contextlib
 import dataclasses
 import difflib
+import functools
+import itertools
 import math
 import operator as operator_functions
 import re
@@ -517,6 +519,22 @@ class FilterExpression(ABC):
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
         """Evaluate this filter expression against an object."""
 
+    @property
+    def uses_list(self) -> bool:
+        """Whether it has a function like ``x.max()``, which can be that of the whole list."""
+        return False
+
+    def bind(self, values: Any, variables: _VariableStore) -> "FilterExpression":  # noqa: ARG002
+        """This expression with the numbers of the whole list filled in."""
+        return self
+
+    def validate(  # noqa: B027 - the other filters are checked by ``Filter``
+        self,
+        element: "ResolvedType",
+        all_definitions: dict[str, "MessageDefinition"],
+    ) -> None:
+        """Validate against the type of one element."""
+
 
 @dataclass
 class Comparison(FilterExpression):
@@ -529,6 +547,11 @@ class Comparison(FilterExpression):
 
     def __post_init__(self) -> None:
         self._parts = _split_field_path(self.field_path)
+
+    @property
+    def has_field_value(self) -> bool:
+        """Whether it compares with another field."""
+        return isinstance(self.value, FilterFieldRef)
 
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
         try:
@@ -604,6 +627,13 @@ class CompoundFilter(FilterExpression):
             raise error
         return not is_deciding
 
+    @property
+    def uses_list(self) -> bool:
+        return any(child.uses_list for child in self.children)
+
+    def bind(self, values: Any, variables: _VariableStore) -> FilterExpression:
+        return CompoundFilter(self.op, [child.bind(values, variables) for child in self.children])
+
 
 @dataclass
 class Filter(Action):
@@ -618,7 +648,14 @@ class Filter(Action):
         """
         if not isinstance(obj, _ARRAY_TYPES):
             return obj if self.matches(obj, variables) else None
-        return [item for item in obj if self.matches(item, variables)]
+        bound = self.bind(obj, variables)
+        return [item for item in obj if bound.matches(item, variables)]
+
+    def bind(self, values: Any, variables: _VariableStore) -> "Filter":
+        """This filter for elements of ``values``, which ``{x == x.max()}`` compares with."""
+        if values is None or not self.expression.uses_list:
+            return self
+        return Filter(self.expression.bind(values, variables))
 
     def matches(self, obj: Any, variables: _VariableStore) -> bool:
         """Whether one object fulfills the expression."""
@@ -702,6 +739,8 @@ class Filter(Action):
         elif isinstance(expr, CompoundFilter):
             for child in expr.children:
                 self._validate_expression(child, validate_type, validate_msgdef, all_definitions)
+        else:
+            expr.validate(ResolvedType(validate_type, validate_msgdef), all_definitions)
 
     def _validate_filter_field_ref(
         self,
@@ -877,6 +916,8 @@ class MathModifier(Action):
     operation: str
     arguments: list[ModifierArgument]
     is_call: bool = False
+    # After a slice, whether a list function takes each value or all; None without a schema
+    takes_each: bool | None = field(default=None, init=False, repr=False, compare=False)
 
     def _spec(self) -> _Modifier:
         spec = _MODIFIERS.get(self.operation)
@@ -894,6 +935,38 @@ class MathModifier(Action):
         """Whether the older spelling maps over selected values instead of reducing them."""
         spec = self._spec()
         return spec.kind == "scalar" and (spec.array_reducer is None or bool(self.arguments))
+
+    @property
+    def is_number_reducer(self) -> bool:
+        """Whether it makes one number of a list of numbers, like ``max()`` but not ``max(3)``."""
+        spec = self._spec()
+        return not self.arguments and (spec.array_reducer is not None or spec.kind == "aggregate")
+
+    @property
+    def is_list_function(self) -> bool:
+        """Whether it is a call that makes one value of a list, such as ``length()``."""
+        return self.is_call and _is_list_operation(self.operation, len(self.arguments))
+
+    def bind_selection(
+        self,
+        element: "ResolvedType",
+        all_definitions: dict[str, "MessageDefinition"],
+    ) -> "ResolvedType":
+        """Find out from the schema if each selected value is taken, or all of them."""
+        assert element.type is not None
+        number = _value_family(element.type) == "number"
+        self.takes_each = not (self.is_number_reducer and number)
+        if self.takes_each:
+            try:
+                result = self.validate(element.type, element.message_definition, all_definitions)
+            except ValidationError:
+                self.takes_each = False
+            else:
+                return ResolvedType(*result, is_selection=True)
+        result = self.validate(
+            _array_type(element.type), element.message_definition, all_definitions
+        )
+        return ResolvedType(*result)
 
     def apply(self, obj: Any, variables: _VariableStore) -> Any:
         """Apply the operation to a value, or to each element of an array of numbers."""
@@ -1184,6 +1257,17 @@ class MathModifier(Action):
         return current_type, current_msgdef
 
 
+@functools.cache
+def _is_list_operation(name: str, argument_count: int) -> bool:
+    try:
+        result, _ = MathModifier(name, [0] * argument_count, is_call=True).validate(
+            _array_type(_FLOAT64_TYPE), None, {}
+        )
+    except ValidationError:
+        return False
+    return not result.is_array
+
+
 # Modifiers that give true or false
 _CONDITION_MODIFIERS = {"bool", "contains", "starts_with", "ends_with"}
 
@@ -1323,13 +1407,28 @@ def apply_segments(
     Returns the result, which is ``_MISSING`` if there is none, and whether it is a selection.
     With ``is_lenient``, a selection keeps its gaps even if no value is left.
     """
-    for segment in segments:
+    whole: Any = None  # The list that the filters after a slice compare with
+    unfiltered: list[Any] | None = None  # What was selected before the filters left nothing
+    position = 0
+    while position < len(segments):
+        segment = segments[position]
+        position += 1
+        source = value
         if type(segment) is FieldAccess and not is_selection and value is not None:  # Fast path
             if value is _MISSING:
                 return _MISSING, False
             value = segment.apply(value, variables)
-        elif is_selection and isinstance(segment, Filter):
-            value = [v for v in value if v is not _MISSING and segment.matches(v, variables)]
+        elif isinstance(segment, Filter) and (is_selection or whole is not None):
+            whole = value if whole is None else whole
+            bound = segment.bind(whole, variables)
+            if is_selection:
+                value = [v for v in value if v is not _MISSING and bound.matches(v, variables)]
+                unfiltered = unfiltered if value or unfiltered is not None else source
+            else:
+                value = None if value is _MISSING else bound.apply(value, variables)
+                if value is None:
+                    return _MISSING, False
+            continue
         elif is_selection and isinstance(segment, MathModifier) and not segment.is_call:
             slots = value
             if isinstance(value, list) and any(v is _MISSING for v in value):
@@ -1342,8 +1441,28 @@ def apply_segments(
             if is_selection and has_gaps:
                 results = iter(value)
                 value = [v if v is _MISSING else next(results) for v in slots]
+        elif is_selection and isinstance(segment, MathModifier) and segment.is_list_function:
+            value, is_selection, unfiltered = _apply_list_function(
+                value, segment, variables, unfiltered
+            )
         elif is_selection:
-            value = _apply_to_each(value, segment, variables, is_lenient=is_lenient)
+            steps = [segment]
+            if isinstance(segment, (ArrayIndex, ArraySlice)):
+                filters = list(
+                    itertools.takewhile(lambda each: isinstance(each, Filter), segments[position:])
+                )
+                if any(isinstance(each, Filter) and each.expression.uses_list for each in filters):
+                    # They compare with the list of each value
+                    steps += filters
+                    position += len(filters)
+            has_filters = len(steps) > 1
+            value = _apply_to_each(value, steps, variables, is_lenient=is_lenient or has_filters)
+            if has_filters:
+                value = [v for v in value if v is not _MISSING]
+                if not value and unfiltered is None:
+                    unfiltered = source
+            if unfiltered is not None:
+                unfiltered = _apply_to_each(unfiltered, steps[:1], variables, is_lenient=True)
         else:
             if value is _MISSING or (value is None and not _is_text_cast(segment)):
                 return _MISSING, False
@@ -1351,11 +1470,62 @@ def apply_segments(
                 index = segment.single_index(variables)
                 is_selection = index is None
                 if index is not None:
-                    segment = ArrayIndex(index)  # noqa: PLW2901
+                    segment = ArrayIndex(index)
             value = segment.apply(value, variables)
             if value is None and not isinstance(segment, ArrayIndex):
                 return _MISSING, False
+            has_filtered = isinstance(segment, Filter) and isinstance(source, _ARRAY_TYPES)
+            # A list in a list is filtered by its own elements
+            has_element = is_selection or not isinstance(value, _ARRAY_TYPES)
+            if has_filtered or (isinstance(segment, (ArrayIndex, ArraySlice)) and has_element):
+                whole = source
+                continue
+        whole = None
     return value, is_selection
+
+
+def _apply_list_function(
+    values: list[Any],
+    function: MathModifier,
+    variables: _VariableStore,
+    unfiltered: list[Any] | None,
+) -> tuple[Any, bool, list[Any] | None]:
+    """Apply a function like ``length()`` to each value that it fits, or else to all of them.
+
+    If the filters before it left nothing, what they left out tells which one it is.
+    """
+
+    def is_present(value: Any) -> bool:
+        return value is not None and value is not _MISSING
+
+    def apply_to_each(inputs: list[Any]) -> list[Any]:
+        results = [
+            function.apply(value, variables)
+            if is_present(value) and not (function.is_number_reducer and _is_number(value))
+            else None
+            for value in inputs
+        ]
+        return [_MISSING if result is None else result for result in results]
+
+    results = apply_to_each(values)
+    examples, example_results = values, results
+    if unfiltered is not None:
+        examples, example_results = unfiltered, apply_to_each(unfiltered)
+    # The values come before the schema, as channels with other schemas can share a path
+    takes_each = function.takes_each
+    if any(map(is_present, example_results)):
+        takes_each = True
+    elif any(is_present(each) and not isinstance(each, (str, *_ARRAY_TYPES)) for each in examples):
+        takes_each = False  # Numbers and messages have no function of a list
+    elif takes_each is None:
+        # Without any value it is not known what they would be, so there is no result
+        takes_each = not any(map(is_present, examples))
+    if takes_each:
+        return results, True, None if unfiltered is None else example_results
+    present = [value for value in values if is_present(value)]
+    is_known = not values or function.takes_each is False
+    result = function.apply(present, variables) if present or is_known else None
+    return _MISSING if result is None else result, False, None
 
 
 def _is_text_cast(segment: Action) -> bool:
@@ -1364,18 +1534,21 @@ def _is_text_cast(segment: Action) -> bool:
 
 
 def _apply_to_each(
-    values: Any, segment: Action, variables: _VariableStore, *, is_lenient: bool
+    values: Any, segments: Sequence[Action], variables: _VariableStore, *, is_lenient: bool
 ) -> list[Any]:
-    """Apply a segment to each selected value; those without a result become ``_MISSING``."""
+    """Apply segments to each selected value; those without a result become ``_MISSING``."""
     results: list[Any] = []
     error: MessagePathError | None = None
-    is_field = type(segment) is FieldAccess
+    segment = segments[0]
+    is_simple = len(segments) == 1 and isinstance(segment, (FieldAccess, MathModifier))
     for value in values:
         try:
-            if is_field and value is not None and value is not _MISSING:  # Fast path
-                results.append(segment.apply(value, variables))
+            if is_simple and value is not None and value is not _MISSING:  # Fast path
+                result = segment.apply(value, variables)
+                is_gap = result is None and not isinstance(segment, FieldAccess)
+                results.append(_MISSING if is_gap else result)
                 continue
-            result, is_selection = apply_segments(value, [segment], variables)
+            result, is_selection = apply_segments(value, segments, variables)
         except MessagePathUsageError:
             raise
         except MessagePathError as exc:
@@ -1409,6 +1582,11 @@ def resolve_segments(
             is_selection = segment.keeps_selection
             if is_selection:
                 current = _element_type(current)
+            continue
+        if is_selection and isinstance(segment, MathModifier) and segment.is_list_function:
+            result = segment.bind_selection(ResolvedType(current, definition), all_definitions)
+            current, definition = result.type, result.message_definition
+            is_selection = result.is_selection
             continue
         if is_filtered and current.is_array and isinstance(segment, FieldAccess):
             current, _ = segment.validate(_element_type(current), None, all_definitions)

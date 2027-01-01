@@ -15,6 +15,8 @@ from .models import (
     Action,
     ComparisonOperator,
     Expression,
+    FieldResolutionError,
+    FilterExpression,
     IncomparableError,
     MathModifier,
     MessagePathError,
@@ -256,6 +258,9 @@ class Steps(Expression):
     def children(self) -> Sequence[Expression]:
         return (self.expression,)
 
+    def replace_child(self, child: Expression, replacement: Expression) -> Expression:  # noqa: ARG002
+        return Steps(replacement, self.segments)
+
     def has_stream(self) -> bool:
         return self.expression.has_stream() or any(
             isinstance(segment, StreamModifier) for segment in self.segments
@@ -322,6 +327,28 @@ class Unary(Expression):
     @property
     def is_condition(self) -> bool:
         return self.op == "not"
+
+
+@dataclass
+class TruthTest(Expression):
+    """An operand of ``and``, ``or`` and ``not`` in a filter, where a text is true unless empty."""
+
+    operand: Expression
+
+    def evaluate(self, message: Any, variables: MessagePathVariables) -> Any:
+        return _map_elements(
+            lambda value: bool(value) if isinstance(value, str) else value,
+            [self.operand.evaluate(message, variables)],
+        )
+
+    def resolve(self, message: ResolvedType, all_definitions: Definitions) -> ResolvedType:
+        return self.operand.resolve(message, all_definitions)
+
+    def children(self) -> Sequence[Expression]:
+        return (self.operand,)
+
+    def replace_child(self, child: Expression, replacement: Expression) -> Expression:  # noqa: ARG002
+        return TruthTest(replacement)
 
 
 @dataclass
@@ -514,6 +541,10 @@ class Call(Expression):
             # The values of the arguments do not matter for the type
             modifier = MathModifier(self.name, [0] * (len(args) - 1), is_call=True)
             result = resolve_segments(first, [modifier], all_definitions)
+            if first.is_selection and not result.is_selection:
+                raise ValidationError(
+                    f"'{self.name}' of a whole slice needs 'array(...)' if an argument has a topic"
+                )
             return replace(result, is_selection=is_selection)
         for arg in args:
             _resolve_operand(arg.type, function.family, self.name)
@@ -553,3 +584,87 @@ class ExpressionStep(Action):
         source = ResolvedType(current_type, current_msgdef)
         result = self.expression.resolve(source, all_definitions)
         return result.type or _FLOAT64_TYPE, result.message_definition
+
+
+def _map_expression(
+    expression: Expression, function: Callable[[Expression], Expression]
+) -> Expression:
+    """A copy with each part replaced by ``function(part)``, the inner ones first."""
+    for child in expression.children():
+        mapped = _map_expression(child, function)
+        if mapped is not child:
+            expression = expression.replace_child(child, mapped)
+    return function(expression)
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value is _MISSING or (isinstance(value, Selection) and not value)
+
+
+def _split_reducers(
+    expression: Expression,
+) -> Iterator[tuple[Expression, Sequence[PathSegment]]]:
+    """``x.max().abs()`` as ``x`` and ``[max(), abs()]``, for each such function."""
+    if not isinstance(expression, (PathRef, Steps)):
+        return
+    for index, segment in enumerate(expression.segments):
+        if isinstance(segment, MathModifier) and segment.is_number_reducer:
+            before = replace(expression, segments=expression.segments[:index])
+            yield before, expression.segments[index:]
+
+
+@dataclass
+class ExpressionFilter(FilterExpression):
+    """A condition of fields and functions of the element, or one of them alone as a truth test.
+
+    Its paths start at the element: ``{.norm() < 20}``, ``{t - t.min() < 0.1}``, ``{is_active}``.
+    """
+
+    expression: Expression
+
+    def evaluate(self, obj: Any, variables: MessagePathVariables) -> bool:
+        result = self.expression.evaluate(obj, variables)
+        is_list = isinstance(result, _ARRAY_TYPES)
+        if result is None or result is _MISSING or (is_list and self.expression.is_condition):
+            raise FieldResolutionError("The filter has no value to test")
+        if isinstance(result, (bool, str)):
+            return bool(result)
+        return _truth(result) is not False
+
+    @property
+    def uses_list(self) -> bool:
+        found = False
+
+        def visit(part: Expression) -> Expression:
+            nonlocal found
+            found = found or any(True for _ in _split_reducers(part))
+            return part
+
+        _map_expression(self.expression, visit)
+        return found
+
+    def bind(self, values: Any, variables: MessagePathVariables) -> FilterExpression:
+        def reduce(part: Expression) -> Expression:
+            for inner, (reducer, *steps) in _split_reducers(part):
+                numbers = [inner.evaluate(value, variables) for value in values]
+                numbers = [each for each in numbers if not _is_empty(each)]
+                # Otherwise each element has a list of its own
+                if numbers and all(map(_is_number, numbers)):
+                    return Steps(Literal(reducer.apply(numbers, variables)), steps)
+            return part
+
+        return ExpressionFilter(_map_expression(self.expression, reduce))
+
+    def validate(self, element: ResolvedType, all_definitions: Definitions) -> None:
+        def reduce(part: Expression) -> Expression:
+            for inner, (_, *steps) in _split_reducers(part):
+                try:
+                    source = inner.resolve(element, all_definitions)
+                except ValidationError:  # Raised again below, unless it is compared with null
+                    return part
+                is_number = source.type is not None and _value_family(source.type) == "number"
+                if is_number and not source.is_selection:
+                    return Steps(Literal(0.0), steps)
+            return part
+
+        _map_expression(self.expression, reduce).resolve(element, all_definitions)
