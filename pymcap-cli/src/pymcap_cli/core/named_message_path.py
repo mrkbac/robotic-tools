@@ -18,7 +18,7 @@ from ros_parser.message_path import (
     parse_message_path,
 )
 
-_LABEL_RE = re.compile(r"""([^="']*)(?<![!<>])=(?!=)(.*)""", re.DOTALL)
+_LABEL_SEPARATOR_RE = re.compile(r"(?<![=!<>])=(?!=)")
 _COLUMN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -99,8 +99,19 @@ class CatQueryRuntime:
 
 def parse_path_arg(arg: str) -> tuple[str, str]:
     """Parse ``Label=/path`` or a bare ``/path`` into its label and path."""
-    match = None if arg.startswith("/") else _LABEL_RE.fullmatch(arg)
-    return (match[1], match[2]) if match is not None else (arg, arg)
+    separator = None if arg.startswith("/") else _LABEL_SEPARATOR_RE.search(arg)
+    if separator is None or _is_message_path(arg):
+        return arg, arg
+    return arg[: separator.start()], arg[separator.end() :]
+
+
+def _is_message_path(source: str) -> bool:
+    """Whether the whole text is a path, whose ``=`` is in a name or text."""
+    try:
+        parse_message_path(source)
+    except MessagePathError:
+        return False
+    return True
 
 
 def parse_topic_path(source: str) -> MessagePath:

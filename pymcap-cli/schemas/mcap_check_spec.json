@@ -322,7 +322,7 @@
       "title": "MessagePathSpec",
       "description": "Relative MessagePath starting with '.' or '{' and ending in a predicate filter, e.g. '.linear_acceleration.@norm{<=30}', or being a condition, e.g. '.temperature < 85'.",
       "type": "string",
-      "pattern": "^[.{].*(\\}\\s*|\\s(==|!=|<=?|>=?)\\s.*|\\.(contains|starts_with|ends_with|bool)\\(.*\\)\\s*)$"
+      "pattern": "^[.{].*(\\}\\s*|\\s(==|!=|<=?|>=?)\\s.*|\\.(contains|starts_with|ends_with|bool)\\(.*\\)\\s*|\\.@(contains|starts_with|ends_with|bool)(\\(.*\\))?\\s*)$"
     },
     "ValueRuleMappingSpec": {
       "title": "ValueRuleMappingSpec",
@@ -349,7 +349,7 @@
           "then": {
             "properties": {
               "path": {
-                "pattern": "\\}\\s*$"
+                "pattern": "^[.{].*(\\}\\s*|\\s(==|!=|<=?|>=?)\\s.*|\\.(contains|starts_with|ends_with|bool)\\(.*\\)\\s*|\\.@(contains|starts_with|ends_with|bool)(\\(.*\\))?\\s*)$"
               }
             }
           }

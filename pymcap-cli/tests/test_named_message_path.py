@@ -24,6 +24,7 @@ def test_parse_path_arg_keeps_equals_inside_bare_path() -> None:
         "abs(/topic{x>=5}.y)",
         "-/topic.value != 5",
         'max(/topic{kind=="a=b"}.y, 1)',
+        "abs(/topic.`a=b`)",
     ],
 )
 def test_parse_path_arg_keeps_comparisons_of_expression(expression: str) -> None:
@@ -33,6 +34,7 @@ def test_parse_path_arg_keeps_comparisons_of_expression(expression: str) -> None
 @pytest.mark.parametrize("path", ["/topic.value == 5", "abs(/topic.value) <= 5"])
 def test_parse_path_arg_splits_label_from_expression(path: str) -> None:
     assert parse_path_arg(f"Speed in m/s={path}") == ("Speed in m/s", path)
+    assert parse_path_arg(f'Robot\'s "speed"={path}') == ('Robot\'s "speed"', path)
 
 
 @pytest.mark.parametrize("queries", [["2 * 4"], ["value=2 * 4"]])

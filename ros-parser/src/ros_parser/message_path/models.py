@@ -321,8 +321,8 @@ class ArraySlice(Action):
 
     @property
     def is_single(self) -> bool:
-        """Whether both ends are the same number, as in ``[2:2]``."""
-        return not isinstance(self.end, Variable) and (self.start or 0) == self.end
+        """Whether both ends are the same, as in ``[2:2]`` or ``[$i:$i]``."""
+        return (self.start or 0) == self.end
 
     def single_index(self, variables: _VariableStore) -> int | None:
         """The index of a slice with equal ends, which selects one value and not several."""
@@ -1331,12 +1331,17 @@ def apply_segments(
         elif is_selection and isinstance(segment, Filter):
             value = [v for v in value if v is not _MISSING and segment.matches(v, variables)]
         elif is_selection and isinstance(segment, MathModifier) and not segment.is_call:
-            if type(value) is list:
+            slots = value
+            if isinstance(value, list) and any(v is _MISSING for v in value):
                 value = [v for v in value if v is not _MISSING]
+            has_gaps = value is not slots
             value = segment.apply(value, variables)
             if value is None:
                 return _MISSING, False
             is_selection = segment.keeps_selection
+            if is_selection and has_gaps:
+                results = iter(value)
+                value = [v if v is _MISSING else next(results) for v in slots]
         elif is_selection:
             value = _apply_to_each(value, segment, variables, is_lenient=is_lenient)
         else:

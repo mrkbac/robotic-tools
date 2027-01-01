@@ -95,10 +95,18 @@ def _calculate(operator: str, left: Any, right: Any) -> Any:
     return left % right  # With the sign of the divisor, as in FoxQL
 
 
+def _is_nan(value: float) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _is_infinite_or_nan(value: Any) -> bool:
+    return isinstance(value, float) and not math.isfinite(value)
+
+
 def _truth(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
-    return value != 0 and not math.isnan(value) if _is_number(value) else None
+    return value != 0 and not _is_nan(value) if _is_number(value) else None
 
 
 def _combine(operator: str, left: Any, right: Any) -> Any:
@@ -114,7 +122,7 @@ def _compare_finite(operator: str, left: Any, right: Any) -> Any:
     if left is None or right is None:
         return _MISSING
     is_ordered = operator not in {"==", "!="}
-    if is_ordered and any(_is_number(x) and not math.isfinite(x) for x in (left, right)):
+    if is_ordered and (_is_infinite_or_nan(left) or _is_infinite_or_nan(right)):
         return _MISSING
     try:
         return _compare(left, _COMPARISONS[operator], right)
@@ -300,7 +308,8 @@ class Unary(Expression):
     def resolve(self, message: ResolvedType, all_definitions: Definitions) -> ResolvedType:
         result = self.operand.resolve(message, all_definitions)
         if self.op == "not":
-            return replace(result, type=_BOOL_TYPE)
+            is_array = result.type is not None and result.type.is_array
+            return replace(result, type=_array_type(_BOOL_TYPE) if is_array else _BOOL_TYPE)
         _resolve_operand(result.type, "number", self.op)
         return result
 
@@ -415,11 +424,11 @@ class ArrayLiteral(Expression):
 
 
 def _atan2(*values: Any) -> Any:
-    return math.atan2(*values) if all(map(_is_number, values)) else _MISSING
+    return math.atan2(*map(_to_float, values)) if all(map(_is_number, values)) else _MISSING
 
 
 def _hypot(*values: Any) -> Any:
-    return math.hypot(*values) if all(map(_is_number, values)) else _MISSING
+    return math.hypot(*map(_to_float, values)) if all(map(_is_number, values)) else _MISSING
 
 
 def _concat(*values: Any) -> Any:

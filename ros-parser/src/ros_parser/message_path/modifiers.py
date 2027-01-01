@@ -105,13 +105,21 @@ def _div(value: float, divisor: float) -> float:
     return divide(value, divisor)
 
 
+_MAX_DIGITS = 308  # More have no effect on a float, or round it to zero
+
+
 @modifier("round", min_args=0, max_args=1)
 def _round(value: float, precision: float = 0) -> int | float:
     """Round halves up like JavaScript, and not to even numbers like Python."""
     if not math.isfinite(value):
         return value
-    factor = 10 ** int(precision)
+    digits = int(precision)
+    if abs(digits) > _MAX_DIGITS:
+        return value if digits > 0 else 0.0
+    factor = 10**digits
     scaled = value * factor
+    if not math.isfinite(scaled):
+        return value
     below = math.floor(scaled)
     rounded = below + 1 if scaled - below >= 0.5 else below
     return rounded if precision == 0 else rounded / factor
@@ -129,7 +137,7 @@ def _numeric_array(obj: Any, operation: str) -> list[int | float]:
 
 
 def _has_nan(values: Iterable[float]) -> bool:
-    return any(math.isnan(value) for value in values)
+    return any(isinstance(value, float) and math.isnan(value) for value in values)
 
 
 def _array_min(obj: Any) -> int | float | None:
@@ -605,7 +613,10 @@ def _int(value: Any) -> int | None:
 def _float(value: Any) -> float | None:
     """Convert to a float; a text with a unit or a number that is too large has no result."""
     if not isinstance(value, str):
-        return float(value) if isinstance(value, (int, float)) else None
+        try:
+            return float(value) if isinstance(value, (int, float)) else None
+        except OverflowError:
+            return None
     text = value.strip()
     if _SPECIAL_RE.fullmatch(text):
         return float(text)

@@ -412,14 +412,8 @@ class _Parser:
         return _create_legacy_modifier(name, arguments)
 
     def _legacy_argument(self) -> ModifierArgument:
-        next_char = self._peek()
-        if next_char == "$":
-            return self._variable()
-        if next_char in {"'", '"'}:
-            return self._string(is_strict=False)
-        if _WORD_RE.match(self._text, self._pos):
-            return ModifierFieldRef(self._field_path())
-        return self._signed_number()
+        value = self._filter_value()
+        return ModifierFieldRef(value.field_path) if isinstance(value, FilterFieldRef) else value
 
     def _stream_modifier(self) -> StreamModifier:
         name = self._require_match(_NAME_RE)[0]

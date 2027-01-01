@@ -67,6 +67,9 @@ def _resolve(source: str, definitions: dict[str, MessageDefinition]) -> Type:
         ("/t.numbers[:] * 2", "int64[]"),
         ("/t.numbers * 2", "int64[]"),
         ("/t.numbers[1:1] * 2", "int64"),
+        ("/t.numbers[$i:$i]", "int32"),
+        ("not /t.numbers", "bool[]"),
+        ("(not /t.numbers)[0]", "bool"),
         ("/t.numbers[:]", "int32[]"),
         ("/t.numbers[2:2]", "int32"),
         ("/t.ranges.diff()", "float64[]"),
@@ -135,6 +138,9 @@ def test_resolve_type_invalid(
 
 MESSAGE: dict[str, Any] = {
     "a": 2,
+    "pairs": [{"v": 1}, {"w": 20}, {"v": 3, "w": 30}],
+    "flags": [True, False],
+    "sensor.name": 3,
     "b": 5,
     "big": 2**63,
     "negative": -4,
@@ -185,6 +191,26 @@ MESSAGE: dict[str, Any] = {
         ("/t.nothing.abs()", None),
         ("/t.nothing.x", None),
         ("(/t.nothing + 1).x", None),
+        # Integers beyond the range of a float
+        ("(/t.big ** 64) > 0", True),
+        ("(/t.big ** 64) and true", True),
+        ("hypot(/t.big ** 64, 1)", math.inf),
+        ("atan2(1, /t.big ** 64)", 0.0),
+        ("min(/t.big ** 64, 1)", 1),
+        ("argmin([2 ** 64 ** 2, 1])", 1),
+        ("float(/t.big ** 64)", None),
+        ("round(1e308, 2)", 1e308),
+        ("round(1.5, 400)", 1.5),
+        ("round(1, -324)", 0.0),
+        # Gaps
+        ("/t.pairs[:].v.@abs + /t.pairs[:].w.@abs", [33]),
+        ("/t.pairs[:].v.@abs", [1, 3]),
+        ("(/t.pairs[:].v * 1).@length", 2),
+        ("(/t.pairs[:].v * 1).@max", 3),
+        # Arguments of the older spelling
+        ("/t.flags.@contains(true)", True),
+        ("/t.flags.@contains(null)", None),
+        ("/t.@product(`sensor.name`, 2)", 6),
         ("1 + (/t.a + 1).abs()", 4),
         # Comparisons
         ("/t.inf > 1", None),
