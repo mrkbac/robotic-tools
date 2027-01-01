@@ -4,20 +4,23 @@ User-facing notes for releases.
 
 ---
 
-## Unreleased
+## pymcap-cli 0.39.0, ros-parser 0.12.0
 
-### pymcap-cli
+Headline: message paths support all of FoxQL, the syntax of Foxglove. This release also fixes lost messages
+in `process --where` with several files, so please update if you use that.
 
+### pymcap-cli 0.39.0
+
+- `process --where` on several files no longer loses messages of other topics when the files list their
+  topics in a different order.
 - Message paths (`--query`, `--select`, `--where`, `plot`, `split`, `check`) now support all of
   [FoxQL](https://docs.foxglove.dev/docs/visualization/foxql), the syntax of Foxglove, as Digitalis does.
   For example, `cat --query 'speed=/odom.twist.twist.linear.x * 3.6'`.
 - `process --where` and value rules of `check` also accept a condition without braces, such as
   `/odom.twist.twist.linear.x > 5`.
 - Some existing paths give other results, see ros-parser below.
-- `process --where` on several files no longer drops messages of other topics when the files list their
-  topics in a different order.
 
-### ros-parser
+### ros-parser 0.12.0
 
 - Message paths support everything in the FoxQL documentation: operators (`+`, `**`, `==`, `and`, ...),
   calls such as `.abs()`, `abs(...)`, and `hypot(...)`, casts, text and array functions, `null`, names in
