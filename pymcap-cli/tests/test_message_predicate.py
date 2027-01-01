@@ -71,6 +71,29 @@ def test_and_stays_inside_one_message_path() -> None:
     assert not _keeps(processor, _StubMessage(1, b'{"kind":"normal","score":12}'))
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/events.score > 10",
+        "not (/events.score <= 10)",
+        '/events{kind == "alarm"}.score > 10',
+        "/events.scores[:] > 10",
+        "/events{score > 10}.scores.contains(12)",
+    ],
+)
+def test_condition_keeps_only_true(path: str) -> None:
+    processor = MessagePredicateProcessor([path])
+    _register(processor, _channel(1, "/events"))
+
+    assert _keeps(processor, _StubMessage(1, b'{"kind":"alarm","score":12,"scores":[1,12]}'))
+    assert not _keeps(processor, _StubMessage(1, b'{"kind":"alarm","score":1,"scores":[1,2]}'))
+
+
+def test_path_without_topic_is_rejected() -> None:
+    with pytest.raises(ValueError, match="must name a topic"):
+        MessagePredicateProcessor(["1 == 1"])
+
+
 def test_unrelated_topics_pass_unchanged() -> None:
     processor = MessagePredicateProcessor(["/events{score >= 10}"])
     _register(processor, _channel(1, "/events"))

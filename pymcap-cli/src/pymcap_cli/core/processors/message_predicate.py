@@ -12,11 +12,11 @@ from ros_parser.message_path import (
     MessagePath,
     MessagePathError,
     ValidationError,
-    parse_message_path,
 )
 from small_mcap import JSONDecoderFactory
 from typing_extensions import override
 
+from pymcap_cli.core.named_message_path import parse_topic_path
 from pymcap_cli.core.processors.base import (
     Action,
     ChannelContext,
@@ -34,7 +34,9 @@ if TYPE_CHECKING:
     from small_mcap import Channel, Chunk, LazyChunk, Message, Schema
 
 
-def _result_matches(result: object) -> bool:
+def _result_matches(path: MessagePath, result: object) -> bool:
+    if path.is_condition:
+        return any(v is True for v in result) if isinstance(result, list) else result is True
     if result is None:
         return False
     return not isinstance(result, (list, tuple)) or len(result) > 0
@@ -50,8 +52,8 @@ class MessagePredicateProcessor(InputProcessor):
     """Drop messages that match none of their topic's MessagePath predicates.
 
     Predicates for one topic are ORed. Topics without predicates pass through
-    unchanged. Each path must contain a message-local filter expression; AND
-    and OR within one predicate use MessagePath's ``&&`` and ``||`` operators.
+    unchanged. Each path must contain a message-local filter or be a condition like
+    ``/topic.x > 1``; AND and OR within one predicate use ``&&`` and ``||``.
     """
 
     def __init__(
@@ -62,11 +64,14 @@ class MessagePredicateProcessor(InputProcessor):
     ) -> None:
         grouped: dict[str, list[MessagePredicate]] = {}
         for source in paths:
-            parsed = parse_message_path(source)
+            parsed = parse_topic_path(source)
             if parsed.has_stream:
                 raise ValueError(f"--where does not support stream modifiers (@@): {source!r}")
-            if not any(isinstance(segment, Filter) for segment in parsed.segments):
-                raise ValueError(f"--where path must contain a predicate filter: {source!r}")
+            has_filter = any(isinstance(segment, Filter) for segment in parsed.segments)
+            if not has_filter and not parsed.is_condition:
+                raise ValueError(
+                    f"--where path must contain a predicate filter or be a condition: {source!r}"
+                )
             grouped.setdefault(parsed.topic, []).append(MessagePredicate(source, parsed))
         self.paths_by_topic = {topic: tuple(predicates) for topic, predicates in grouped.items()}
         self.variables = dict(variables or {})
@@ -178,7 +183,7 @@ class MessagePredicateProcessor(InputProcessor):
         topic = self._topics_by_channel[(context.input.stream_id, message.channel_id)]
         try:
             matched = any(
-                _result_matches(predicate.path.apply(decoded, self.variables))
+                _result_matches(predicate.path, predicate.path.apply(decoded, self.variables))
                 for predicate in self.paths_by_topic[topic]
             )
         except MessagePathError as exc:

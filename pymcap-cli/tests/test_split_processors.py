@@ -308,7 +308,7 @@ class TestExpressionSplitProcessor:
         # ros-parser raises a lark UnexpectedToken (subclass of LarkError);
         # users see whatever the underlying parser surfaces — just assert the
         # processor does not silently swallow bogus input.
-        with pytest.raises(Exception, match="Unexpected"):
+        with pytest.raises(Exception, match="Cannot read message path"):
             ExpressionSplitProcessor("not a valid path !!!")
 
     def test_stream_modifier_path_raises(self):
@@ -324,6 +324,18 @@ class TestExpressionSplitProcessor:
 
         assert _route_message(proc, _message(0, channel_id=1, data=b"alpha")) == 0
         assert _route_message(proc, _message(1, channel_id=1, data=b"beta")) == 1
+
+    def test_condition_splits_on_its_result(self) -> None:
+        proc = ExpressionSplitProcessor("/t{kind == 'car'}.score > 0.8")
+        proc.channels[1] = Channel(
+            id=1, schema_id=1, topic="/t", message_encoding="json", metadata={}
+        )
+        proc._decoders[1] = lambda data: json.loads(bytes(data))
+
+        assert _route_message(proc, _message(0, data=b'{"kind":"car","score":0.9}')) == 0
+        assert _route_message(proc, _message(1, data=b'{"kind":"car","score":0.2}')) == 1
+        assert _route_message(proc, _message(2, data=b'{"kind":"bus","score":0.9}')) == 1
+        assert proc.template_fields(1) == {"value": False}
 
     def test_predicate_results_are_normalized_to_boolean(self) -> None:
         proc = ExpressionSplitProcessor("/t.items[:]{score>0.8}")

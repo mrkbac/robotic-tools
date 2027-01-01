@@ -277,6 +277,14 @@ def test_boundary_matcher_rejects_non_boolean_primitive() -> None:
         matcher.match("/start", {"data": "yes"}, 1, 1)
 
 
+def test_boundary_matcher_accepts_conditions() -> None:
+    matcher = BoundaryMatcher('/state.data == "on"', '/state{data != ""}.data.contains("off")')
+
+    assert matcher.match("/state", {"data": "on"}, 1, 1) == ("start",)
+    assert matcher.match("/state", {"data": "off"}, 2, 2) == ("stop",)
+    assert matcher.match("/state", {"data": "idle"}, 3, 3) == ()
+
+
 def test_split_paired_windows_rejects_unsupported_event_encoding(tmp_path: Path) -> None:
     source = tmp_path / "input.mcap"
     output = tmp_path / "window.mcap"

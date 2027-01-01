@@ -1,6 +1,9 @@
-# Foxglove Message Path Syntax Reference
+# Message Path Syntax Reference
 
-This document describes the message path syntax used by Foxglove for accessing and filtering data from ROS topics.
+Message paths select, filter, and calculate with data from ROS topics. The syntax covers
+[FoxQL](https://docs.foxglove.dev/docs/visualization/foxql), Foxglove's expression language, and every
+expression in its documentation gives the same result here. Differences and additions are marked as
+`ros-parser` extensions.
 
 ## Overview
 
@@ -10,11 +13,14 @@ Message paths provide a concise way to navigate nested message structures, acces
 
 ### 1. Topic Reference
 
-Every message path starts with a topic name prefixed with `/`:
+Most message paths start with a topic name:
 
 ```
 /my_topic
+`camera.front`.`sensor.name`    # Backticks quote names with other characters
 ```
+
+An expression without a topic, such as `2 * 4`, is a constant.
 
 ### 2. Field Access
 
@@ -49,6 +55,10 @@ Extract ranges of elements using colon syntax `[start:end]`:
 ```
 
 **Important**: Both start and end indices are **inclusive**.
+
+What follows a slice applies to each selected element, so `array[:][0]` is the first value of every
+element. Equal bounds such as `[2:2]` select one value, not a list. `array(/my_topic.array[:])` turns
+the selected values into one array again.
 
 ### 5. Filtering
 
@@ -90,9 +100,13 @@ values with `{in [...]}`.
 | `>`      | Greater than          | `{pressure > 101.3}`   |
 | `>=`     | Greater than or equal | `{score >= 0.95}`      |
 
+Numbers only match numbers, texts only texts, and booleans only `true` or `false`. Write
+`{is_active == true}`, not `{is_active == 1}`. With a known schema, validation reports such a mix.
+`{field != null}` checks that a value is present.
+
 #### Boolean Logic
 
-Combine conditions with `&&` (AND), `||` (OR), and `!` (NOT):
+Combine conditions with `and`, `or`, and `not`, or `&&`, `||`, and `!`:
 
 ```
 /detections.objects[:]{confidence > 0.8 || class == "person"}
@@ -148,9 +162,48 @@ Chain multiple filters together - all conditions must be true:
 
 This is equivalent to: `category == "robot" AND status == "active" AND battery > 20`
 
-### 6. Math Modifiers (`.@`)
+### 6. Operators
 
-Math modifiers transform numeric values using the `.@` syntax. They can be chained and support optional arguments.
+Put spaces on both sides of an operator. All fields must come from the same topic.
+
+| Operators | Description |
+| --- | --- |
+| `**` | Power, from right to left |
+| `*` `/` `%` | The result of `%` has the sign of the divisor |
+| `+` `-` | Also as a sign: `-(/topic.value)` |
+| `==` `!=` `<` `<=` `>` `>=` | Gives true or false |
+| `not`, then `and`, then `or` | Combine comparisons |
+
+```
+/motor.commanded_speed - /motor.measured_speed
+(/imu.ranges[0] + $offset) / 2
+/plan.x[1:] - /plan.x[:-2]
+/imu.enabled == true and (/imu.status == "ready" or /imu.status == "running")
+```
+
+Slices are combined element by element and must have the same length. Division by zero gives an infinite
+value, or NaN for `0 / 0`.
+
+### 7. Functions
+
+Functions transform values. They can be chained and support optional arguments.
+
+```
+/topic.value.abs()
+abs(/topic.value)                  # The same
+/topic.values[:].abs()             # For each selected element
+hypot(/topic.x, /topic.y)
+atan2(/topic.y, /topic.x)
+concat(/topic.first, " ", /topic.last)
+```
+
+`.@abs` is the older spelling of `.abs()`. Both give the same result for a single value. On a slice they
+differ: `.length()` is called for each selected element, while `.@length` takes the whole selection.
+`values[:].max()` is therefore each element's own maximum, and `values[:].@max` or `values.max()` the
+largest of all. `.abs()` gives no value for input it does not support, `.@abs` raises an error.
+
+The tables below use the older spelling. It is also the only one for arguments that name fields of the
+input, such as `.@product(width, height)`.
 
 ```
 /topic.value.@abs                  # No arguments
@@ -185,8 +238,8 @@ These operate on numeric values (int/float). When applied to arrays, they work e
 | `.@ceil` | none | Round up to integer | `/topic.value.@ceil` |
 | `.@floor` | none | Round down to integer | `/topic.value.@floor` |
 | `.@trunc` | none | Truncate to integer | `/topic.value.@trunc` |
-| `.@round` | `(precision?)` | Round, optional decimal places | `.@round` or `.@round(2)` |
-| `.@sqrt` | none | Square root | `/topic.value.@sqrt` |
+| `.@round` | `(precision?)` | Round half up, optional decimal places | `.@round` or `.@round(2)` |
+| `.@sqrt` | none | Square root, NaN below zero | `/topic.value.@sqrt` |
 | `.@log` | none | Natural logarithm | `/topic.value.@log` |
 | `.@log1p` | none | ln(1 + x), accurate for small x | `/topic.value.@log1p` |
 | `.@log2` | none | Base-2 logarithm | `/topic.value.@log2` |
@@ -199,7 +252,8 @@ These operate on numeric values (int/float). When applied to arrays, they work e
 | `.@add` | `(a, b?, ...)` | Add values | `.@add(10)` or `.@add(5, 10, 3)` |
 | `.@sub` | `(a, b?, ...)` | Subtract values | `.@sub(5)` |
 | `.@mul` | `(a, b?, ...)` | Multiply by values | `.@mul(2)` or `.@mul(2, 3)` |
-| `.@div` | `(divisor)` | Divide (errors on zero) | `.@div(100)` |
+| `.@clamp` | `(min, max)` | Limit to a range | `.@clamp(0, 1)` |
+| `.@div` | `(divisor)` | Divide, infinite by zero | `.@div(100)` |
 | `.@min` | `(a, b?, ...)` | Minimum of value and args | `.@min(5, 2, 8)` |
 | `.@max` | `(a, b?, ...)` | Maximum of value and args | `.@max(5, 2, 8)` |
 
@@ -240,7 +294,10 @@ These operate on objects with specific field structures (e.g., geometry messages
 | `.@length` | sequence | Number of elements in an array or typed array | `int` |
 | `.@norm` | sequence or `x, y, z?` | Euclidean norm of a numeric array or vector | `float` |
 | `.@magnitude` | sequence | L2 norm of a list/array of numbers | `float` |
-| `.@rpy` | `x, y, z, w` | Quaternion to Euler angles | `EulerAngles(.roll, .pitch, .yaw)` |
+| `.@rpy` | `x, y, z, w` | Quaternion to Euler angles in XYZ order | `EulerAngles(.roll, .pitch, .yaw)` |
+| `.@ypr` | `x, y, z, w` | The same in ZYX order, as in ROS and `tf` | `EulerAngles(.roll, .pitch, .yaw)` |
+| `.@yrp` | `x, y, z, w` | The same in ZXY order | `EulerAngles(.roll, .pitch, .yaw)` |
+| `.@quat_xyzw` / `.@quat_wxyz` | array of 4 | Array to quaternion | `Quaternion(.x, .y, .z, .w)` |
 | `.@quat` | `roll, pitch, yaw` | Euler angles to quaternion | `Quaternion(.x, .y, .z, .w)` |
 
 The results of `.@rpy` and `.@quat` are objects with named fields, so you can chain field access:
@@ -253,6 +310,18 @@ The results of `.@rpy` and `.@quat` are objects with named fields, so you can ch
 /joint_states.velocity.@norm       # Norm of a numeric array
 /joint_states.position.@length     # Number of array elements
 ```
+
+Use `.@ypr` for the roll, pitch, and yaw that ROS tools show. Before ros-parser 0.12, `.@rpy` gave these.
+
+#### Text, Cast, and Array Functions
+
+| Function | Description |
+| --- | --- |
+| `.bool()` `.int()` `.float()` `.string()` | Convert a value |
+| `.lower()` `.upper()` | Change the case |
+| `.contains(x)` `.starts_with(x)` `.ends_with(x)` | Check a text; `contains` also checks an array |
+| `.argmin()` `.argmax()` | Index of the smallest or largest element |
+| `.cumsum()` `.diff()` `.gradient(spacing?)` | Array of sums, differences, or slopes |
 
 #### Aggregate Functions
 
@@ -279,7 +348,7 @@ combine values across messages or files.
 
 #### Time-Series Functions
 
-Cross-message modifiers use `.@@` and are evaluated with a
+Cross-message functions such as `.delta()` or, in the older spelling, `.@@delta` are evaluated with a
 `MessagePathEvaluator`. Evaluator instances own their state, leaving parsed
 paths reusable across topics and threads.
 
@@ -289,6 +358,7 @@ paths reusable across topics and threads.
 | `.@@derivative` | Rate of change (delta / time delta) |
 | `.@@timedelta` | Seconds elapsed since previous selected message |
 | `.@@unchanged_for` | Seconds the selected value has remained unchanged |
+| `.@@integral` | Area under the value over time in seconds |
 
 ```
 /odom.pose.position.x.@@delta
@@ -338,10 +408,10 @@ first `delta`, `derivative`, or `timedelta` observation emits no value.
 Non-finite numeric observations fail evaluation rather than being silently
 skipped.
 
-### 7. Variables
+### 8. Variables
 
-Variables are prefixed with `$` and can be used in slices, filters, and
-modifier arguments:
+Variables are prefixed with `$` and can be used in slices, filters,
+modifier arguments, and calculations:
 
 ```
 /my_topic.array[$start_idx:$end_idx]
@@ -355,19 +425,20 @@ modifier arguments:
 - Variables can appear in array indices, slices, filters, and modifier arguments
 - Variables cannot be used in topic names or field names
 
-### 7. Value Literals
+### 9. Value Literals
 
-Filters support different literal types:
-
-- **Numbers**: `42`, `-3.14`, `0.001`
+- **Numbers**: `42`, `-3.14`, `1e-6`, `0xFF`, `0b11`, `0o17`, `1_000_000`
 - **Strings**: `"hello"` or `'world'`
 - **Booleans**: `true`, `false`
+- **Null**: `null`
+- **Arrays**: `[1, 2, 3]`
 
-**String Quote Escaping**: Escape quotes by alternating single and double quotes:
+Quotes in a string can be escaped, or enclosed in the other kind:
 
 ```
 /my_topic{name == "O'Brien"}      # Single quote inside double quotes
 /my_topic{text == 'Say "hello"'}  # Double quotes inside single quotes
+/my_topic{text == "Say \"hello\""}
 ```
 
 ## Complete Examples
@@ -462,55 +533,6 @@ Find online sensors where value exceeds their threshold (cross-field comparison)
 
 Get poses of markers with specific type IDs.
 
-## Grammar Overview
-
-```
-message_path    : topic_ref (path_segment)*
-
-topic_ref       : "/" identifier
-
-path_segment    : field_access
-                | array_index
-                | array_slice
-                | filter
-                | math_modifier
-
-field_access    : "." identifier
-
-math_modifier   : ".@" identifier "(" args ")"
-                | ".@" identifier
-
-array_index     : "[" (integer | negative_int | variable) "]"
-
-array_slice     : "[" slice_start? ":" slice_end? "]"
-
-filter          : "{" filter_expr "}"
-
-filter_expr     : or_expr
-or_expr         : and_expr ("||" and_expr)*
-and_expr        : not_expr ("&&" not_expr)*
-not_expr        : "!" not_expr | filter_atom
-filter_atom     : comparison
-                | current_value_comparison
-                | current_value_in_expr
-                | in_expr
-                | "(" filter_expr ")"
-comparison      : field_path operator filter_value
-current_value_comparison
-                : operator current_filter_value
-current_value_in_expr
-                : "in" "[" current_filter_value ("," current_filter_value)* "]"
-in_expr         : field_path "in" "[" filter_value ("," filter_value)* "]"
-
-filter_value    : number | string | boolean | variable | field_path
-current_filter_value
-                : number | string | boolean | variable
-
-operator        : "==" | "!=" | "<" | "<=" | ">" | ">="
-
-variable        : "$" identifier
-```
-
 ## Special Rules and Edge Cases
 
 ### 1. Slice Inclusivity
@@ -546,22 +568,11 @@ Filters can be applied after slicing:
 
 Variables are resolved from an external context and must be provided by the system using the message path.
 
-### 6. Quote Escaping Limitation
+### 6. Missing Values
 
-There is no escape sequence like `\"`. Instead, alternate quote styles:
-
-- Use `"` around strings containing `'`
-- Use `'` around strings containing `"`
-
-## Implementation Notes
-
-This parser will:
-
-- Parse message paths into an AST (Abstract Syntax Tree)
-- Validate syntax according to the grammar rules
-- Provide structured representation for evaluation engines
-- Support all operators and features defined in the Foxglove specification
+A missing field of a path alone raises an error. Inside a larger expression it has no value, and neither
+has the expression, unless `and` or `or` is decided by the other side.
 
 ## References
 
-- [Foxglove Message Path Syntax Documentation](https://docs.foxglove.dev/docs/visualization/message-path-syntax)
+- [FoxQL documentation](https://docs.foxglove.dev/docs/visualization/foxql)

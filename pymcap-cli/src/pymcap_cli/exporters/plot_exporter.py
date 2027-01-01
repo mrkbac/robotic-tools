@@ -35,10 +35,9 @@ from ros_parser.message_path import (
     MessagePathEvaluator,
     MessagePathVariables,
     ValidationError,
-    parse_message_path,
 )
 
-from pymcap_cli.core.named_message_path import parse_path_arg
+from pymcap_cli.core.named_message_path import parse_path_arg, parse_topic_path
 from pymcap_cli.exporters.base import Exporter
 
 if TYPE_CHECKING:
@@ -385,7 +384,7 @@ class PlotExporter(Exporter):
         self._series: list[SeriesData] = []
         for arg in paths:
             label, path_str = parse_path_arg(arg)
-            parsed = parse_message_path(path_str)  # raises on syntax error
+            parsed = parse_topic_path(path_str)  # raises on syntax error
             if parsed.has_stream_reducer:
                 raise ValueError(
                     f"Stream reducers (@@count, @@max, ...) produce a single value and "

@@ -18,6 +18,7 @@ from ros_parser.message_path import (
     parse_message_path,
 )
 
+_LABEL_SEPARATOR_RE = re.compile(r"(?<![=!<>])=(?!=)")
 _COLUMN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -98,10 +99,27 @@ class CatQueryRuntime:
 
 def parse_path_arg(arg: str) -> tuple[str, str]:
     """Parse ``Label=/path`` or a bare ``/path`` into its label and path."""
-    if "=" in arg and not arg.startswith("/"):
-        label, _, path_str = arg.partition("=")
-        return label, path_str
-    return arg, arg
+    separator = None if arg.startswith("/") else _LABEL_SEPARATOR_RE.search(arg)
+    if separator is None or _is_message_path(arg):
+        return arg, arg
+    return arg[: separator.start()], arg[separator.end() :]
+
+
+def _is_message_path(source: str) -> bool:
+    """Whether the whole text is a path, whose ``=`` is in a name or text."""
+    try:
+        parse_message_path(source)
+    except MessagePathError:
+        return False
+    return True
+
+
+def parse_topic_path(source: str) -> MessagePath:
+    """Parse a path that must read a topic, unlike a constant such as ``2 * 4``."""
+    path = parse_message_path(source)
+    if not path.topic:
+        raise ValueError(f"Message path {source!r} must name a topic")
+    return path
 
 
 def parse_cat_queries(queries: list[str] | None) -> dict[str, tuple[CatQuery, ...]]:
@@ -110,7 +128,7 @@ def parse_cat_queries(queries: list[str] | None) -> dict[str, tuple[CatQuery, ..
     for argument in queries or ():
         label, path_source = parse_path_arg(argument)
         if label == path_source:
-            path = parse_message_path(path_source)
+            path = parse_topic_path(path_source)
             output_name = path_source.removeprefix(path.topic) or "."
         else:
             column = parse_named_columns([argument])[0]
@@ -145,10 +163,8 @@ def parse_named_columns(args: list[str] | None) -> tuple[NamedMessagePath, ...]:
             raise ValueError(f"Column expression {arg!r} must use NAME=/topic.path syntax")
         if _COLUMN_NAME_RE.fullmatch(name) is None:
             raise ValueError(f"Invalid column name {name!r}; use letters, numbers, and underscores")
-        if not path_str.startswith("/"):
-            raise ValueError(f"Column {name!r} must use a topic-qualified message path")
         try:
-            path = parse_message_path(path_str)
+            path = parse_topic_path(path_str)
         except Exception as exc:
             raise ValueError(f"Invalid message path for column {name!r}: {exc}") from exc
         key = (path.topic, name)

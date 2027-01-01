@@ -96,7 +96,8 @@ class BoundaryMatcher:
         self.runtime = CatQueryRuntime(self.queries)
         self.topics = frozenset(self.queries)
         self._is_predicate = {
-            query.output_name: any(isinstance(segment, Filter) for segment in query.path.segments)
+            query.output_name: not query.path.is_condition
+            and any(isinstance(segment, Filter) for segment in query.path.segments)
             for topic_queries in self.queries.values()
             for query in topic_queries
         }

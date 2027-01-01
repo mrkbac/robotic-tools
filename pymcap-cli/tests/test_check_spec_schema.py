@@ -68,6 +68,11 @@ topics:
     timeout: 50ms
     values:
       - '.linear_acceleration.@norm{<=30}'
+      - '.linear_acceleration.norm() <= 30'
+      - '.header.frame_id.starts_with("imu")'
+      - '.header.frame_id.@starts_with("imu")'
+      - '.is_valid.@bool'
+      - path: '.linear_acceleration.x < 30'
       - '.header.frame_id{=="imu_link"}'
       - path: .temperature
         min: -40

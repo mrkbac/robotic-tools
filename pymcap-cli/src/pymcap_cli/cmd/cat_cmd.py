@@ -117,6 +117,9 @@ def cat(
       # Filter array elements
       pymcap-cli cat recording.mcap --query '/detections.objects[:]{confidence>0.8}'
 
+      # Calculate with fields of one topic
+      pymcap-cli cat recording.mcap -q 'speed=/odom.twist.twist.linear.x * 3.6'
+
       # Cross-message stream transforms (one value per message)
       pymcap-cli cat recording.mcap -q '/odom.pose.position.x.@@delta'
 

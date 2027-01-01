@@ -1,13 +1,17 @@
 import array
 import contextlib
+import dataclasses
 import difflib
 import math
+import operator as operator_functions
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, TypeAlias, cast
 
+from ros_parser._lark_standalone_runtime import LarkError
 from ros_parser.models import MessageDefinition, PrimitiveValue, Type
 
 
@@ -15,8 +19,20 @@ class MessagePathError(Exception):
     """Exception raised when message path operations fail."""
 
 
+class MessagePathSyntaxError(MessagePathError, LarkError):
+    """Exception raised when a message path cannot be parsed."""
+
+
+class MessagePathUsageError(MessagePathError):
+    """Exception raised when a path is wrong for every message, e.g. without a variable's value."""
+
+
 class FieldResolutionError(MessagePathError):
     """Exception raised when a field path cannot be resolved on an object."""
+
+
+class IncomparableError(FieldResolutionError):
+    """Exception raised when two values cannot be compared, such as a text and a number."""
 
 
 class ValidationError(Exception):
@@ -29,6 +45,12 @@ _MISSING = object()
 # Types treated as numeric arrays for element-wise math modifiers. ``str`` is
 # intentionally excluded; decoded numeric arrays are ``memoryview``/``bytes``.
 _ARRAY_TYPES = (list, tuple, memoryview, bytearray, bytes, array.array)
+
+_FIELD_PATH_NAME_RE = re.compile(r"`((?:[^`]|``)+)`|[^.`]+")
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _lookup_field(obj: Any, name: str) -> Any:
@@ -51,6 +73,33 @@ def _lookup_field(obj: Any, name: str) -> Any:
     if isinstance(obj, Mapping):
         return cast("Mapping[str, Any]", obj)[name] if name in obj else _MISSING
     return getattr(obj, name, _MISSING)
+
+
+def _to_float(value: float) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def divide(dividend: float, divisor: float) -> float:
+    """Divide like IEEE 754: by zero it is infinite, or NaN for 0 / 0."""
+    dividend, divisor = _to_float(dividend), _to_float(divisor)
+    if divisor != 0:
+        return dividend / divisor
+    if dividend == 0 or math.isnan(dividend):
+        return math.nan
+    return math.copysign(math.inf, dividend) * math.copysign(1, divisor)
+
+
+def _split_field_path(field_path: str) -> tuple[str, ...]:
+    """Names in a path like ``a.b``; backticks enclose names with other characters."""
+    if "`" not in field_path:
+        return tuple(field_path.split("."))
+    return tuple(
+        match[1].replace("``", "`") if match[1] is not None else match[0]
+        for match in _FIELD_PATH_NAME_RE.finditer(field_path)
+    )
 
 
 def _available_fields(obj: object) -> list[str]:
@@ -99,24 +148,29 @@ def _resolve_variable(variable: Variable, variables: _VariableStore) -> MessageP
     try:
         return variables[variable.name]
     except KeyError as exc:
-        raise MessagePathError(f"Variable '${variable.name}' was not provided") from exc
+        raise MessagePathUsageError(f"Variable '${variable.name}' was not provided") from exc
 
 
 def _resolve_integer_variable(variable: Variable, variables: _VariableStore) -> int:
     value = _resolve_variable(variable, variables)
     if type(value) is not int:
-        raise MessagePathError(f"Variable '${variable.name}' must be an integer")
+        raise MessagePathUsageError(f"Variable '${variable.name}' must be an integer")
     return value
 
 
 def _resolve_numeric_variable(variable: Variable, variables: _VariableStore) -> int | float:
     value = _resolve_variable(variable, variables)
     if type(value) not in (int, float):
-        raise MessagePathError(f"Variable '${variable.name}' must be numeric")
+        raise MessagePathUsageError(f"Variable '${variable.name}' must be numeric")
     return cast("int | float", value)
 
 
 class Action(ABC):
+    @property
+    def is_condition(self) -> bool:
+        """Whether the result is true or false."""
+        return False
+
     @abstractmethod
     def apply(self, obj: Any, variables: _VariableStore) -> Any:
         """Apply this action to an object."""
@@ -247,14 +301,7 @@ class ArrayIndex(Action):
             raise ValidationError(f"Cannot apply array index to non-array type '{current_type}'")
 
         # Return element type (unwrap array)
-        element_type = Type(
-            type_name=current_type.type_name,
-            package_name=current_type.package_name,
-            is_array=False,
-            array_size=None,
-            is_upper_bound=False,
-            string_upper_bound=current_type.string_upper_bound,
-        )
+        element_type = _element_type(current_type)
 
         # Get message definition if it's a complex type.
         # ValidationError is suppressed because the element type may reference an external
@@ -271,6 +318,19 @@ class ArrayIndex(Action):
 class ArraySlice(Action):
     start: int | Variable | None
     end: int | Variable | None
+
+    @property
+    def is_single(self) -> bool:
+        """Whether both ends are the same, as in ``[2:2]`` or ``[$i:$i]``."""
+        return (self.start or 0) == self.end
+
+    def single_index(self, variables: _VariableStore) -> int | None:
+        """The index of a slice with equal ends, which selects one value and not several."""
+        start, end = (
+            _resolve_integer_variable(bound, variables) if isinstance(bound, Variable) else bound
+            for bound in (self.start, self.end)
+        )
+        return end if (start or 0) == end else None
 
     def apply(self, obj: Any, variables: _VariableStore) -> Any:
         """
@@ -337,7 +397,7 @@ class FilterFieldRef:
     _is_constant: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._parts = tuple(self.field_path.split("."))
+        self._parts = _split_field_path(self.field_path)
 
     def resolve(self, obj: Any) -> Any:
         """Resolve the field path against an object."""
@@ -356,8 +416,8 @@ class FilterFieldRef:
         self._is_constant = False
 
 
-FilterValue = int | float | str | bool | Variable | FilterFieldRef
-CurrentFilterValue = int | float | str | bool | Variable
+FilterValue = int | float | str | bool | Variable | FilterFieldRef | None
+CurrentFilterValue = int | float | str | bool | Variable | None
 
 
 @dataclass
@@ -368,14 +428,14 @@ class ModifierFieldRef:
     _parts: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._parts = tuple(self.field_path.split("."))
+        self._parts = _split_field_path(self.field_path)
 
     def resolve(self, obj: Any) -> Any:
         """Resolve the field path against the modifier input object."""
         return _resolve_parts(obj, self._parts)
 
 
-ModifierArgument: TypeAlias = int | float | Variable | ModifierFieldRef
+ModifierArgument: TypeAlias = int | float | str | bool | Variable | ModifierFieldRef | None
 
 
 def _resolve_parts(obj: Any, parts: tuple[str, ...]) -> Any:
@@ -391,7 +451,7 @@ def _resolve_parts(obj: Any, parts: tuple[str, ...]) -> Any:
 
 def _resolve_field_path(obj: Any, field_path: str) -> Any:
     """Extract field value from a dotted field path (e.g. 'pose.x')."""
-    return _resolve_parts(obj, tuple(field_path.split(".")))
+    return _resolve_parts(obj, _split_field_path(field_path))
 
 
 def _resolve_filter_value(val: FilterValue, obj: Any, variables: _VariableStore) -> Any:
@@ -403,27 +463,51 @@ def _resolve_filter_value(val: FilterValue, obj: Any, variables: _VariableStore)
     return val
 
 
-def _compare(field_value: Any, operator: ComparisonOperator, compare_value: Any) -> bool:
-    """Compare two values according to the operator."""
-    try:
-        if operator == ComparisonOperator.EQUAL:
-            return bool(field_value == compare_value)
-        if operator == ComparisonOperator.NOT_EQUAL:
-            return bool(field_value != compare_value)
-        if operator == ComparisonOperator.LESS_THAN:
-            return bool(field_value < compare_value)
-        if operator == ComparisonOperator.LESS_THAN_OR_EQUAL:
-            return bool(field_value <= compare_value)
-        if operator == ComparisonOperator.GREATER_THAN:
-            return bool(field_value > compare_value)
-        if operator == ComparisonOperator.GREATER_THAN_OR_EQUAL:
-            return bool(field_value >= compare_value)
+def _compare(left: Any, operator: ComparisonOperator, right: Any) -> bool:
+    """Compare two numbers, two texts or two booleans, as FoxQL does.
+
+    Everything is comparable with null, which only equals a null or missing value.
+    """
+    function = _COMPARISON_FUNCTIONS.get(operator)
+    if function is None:
         raise MessagePathError(f"Unsupported comparison operator: {operator}")
-    except TypeError as e:
-        raise MessagePathError(
-            f"Cannot compare {type(field_value).__name__} with {type(compare_value).__name__} "
+    if type(left) in _PLAIN_NUMBER_TYPES and type(right) in _PLAIN_NUMBER_TYPES:  # Fast path
+        return function(left, right)
+    is_equality = operator in (ComparisonOperator.EQUAL, ComparisonOperator.NOT_EQUAL)
+    if right is None and is_equality:
+        return (left is None) == (operator == ComparisonOperator.EQUAL)
+    if not (
+        (_is_number(left) and _is_number(right))
+        or (isinstance(left, str) and isinstance(right, str))
+        or (isinstance(left, bool) and isinstance(right, bool) and is_equality)
+    ):
+        raise IncomparableError(
+            f"Cannot compare {type(left).__name__} with {type(right).__name__} "
             f"using operator {operator.value}"
-        ) from e
+        )
+    return bool(function(left, right))
+
+
+_PLAIN_NUMBER_TYPES = frozenset((int, float))
+
+_COMPARISON_FUNCTIONS: dict[ComparisonOperator, Callable[[Any, Any], Any]] = {
+    ComparisonOperator.EQUAL: operator_functions.eq,
+    ComparisonOperator.NOT_EQUAL: operator_functions.ne,
+    ComparisonOperator.LESS_THAN: operator_functions.lt,
+    ComparisonOperator.LESS_THAN_OR_EQUAL: operator_functions.le,
+    ComparisonOperator.GREATER_THAN: operator_functions.gt,
+    ComparisonOperator.GREATER_THAN_OR_EQUAL: operator_functions.ge,
+}
+
+
+def _is_one_of(value: Any, options: list[Any]) -> bool:
+    def is_equal(option: Any) -> bool:
+        try:
+            return _compare(value, ComparisonOperator.EQUAL, option)
+        except IncomparableError:
+            return False
+
+    return any(map(is_equal, options))
 
 
 class FilterExpression(ABC):
@@ -444,10 +528,15 @@ class Comparison(FilterExpression):
     _parts: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._parts = tuple(self.field_path.split("."))
+        self._parts = _split_field_path(self.field_path)
 
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
-        field_value = _resolve_parts(obj, self._parts)
+        try:
+            field_value = _resolve_parts(obj, self._parts)
+        except FieldResolutionError:
+            if self.value is not None:
+                raise
+            field_value = None
         compare_value = _resolve_filter_value(self.value, obj, variables)
         return _compare(field_value, self.operator, compare_value)
 
@@ -472,7 +561,7 @@ class CurrentValueInExpression(FilterExpression):
 
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
         resolved = [_resolve_filter_value(value, obj, variables) for value in self.values]
-        return obj in resolved
+        return _is_one_of(obj, resolved)
 
 
 @dataclass
@@ -484,12 +573,12 @@ class InExpression(FilterExpression):
     _parts: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._parts = tuple(self.field_path.split("."))
+        self._parts = _split_field_path(self.field_path)
 
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
         field_value = _resolve_parts(obj, self._parts)
         resolved = [_resolve_filter_value(v, obj, variables) for v in self.values]
-        return field_value in resolved
+        return _is_one_of(field_value, resolved)
 
 
 @dataclass
@@ -500,12 +589,20 @@ class CompoundFilter(FilterExpression):
     children: list[FilterExpression]
 
     def evaluate(self, obj: Any, variables: _VariableStore) -> bool:
-        if self.op == "and":
-            return all(child.evaluate(obj, variables) for child in self.children)
-        if self.op == "or":
-            return any(child.evaluate(obj, variables) for child in self.children)
-        # not
-        return not self.children[0].evaluate(obj, variables)
+        if self.op == "not":
+            return not self.children[0].evaluate(obj, variables)
+        # A child without a result only matters if none of the others decides
+        is_deciding = self.op == "or"
+        error: FieldResolutionError | None = None
+        for child in self.children:
+            try:
+                if child.evaluate(obj, variables) is is_deciding:
+                    return is_deciding
+            except FieldResolutionError as exc:
+                error = exc
+        if error is not None:
+            raise error
+        return not is_deciding
 
 
 @dataclass
@@ -520,19 +617,15 @@ class Filter(Action):
         For single objects: Returns the object if it matches, or None if it doesn't.
         """
         if not isinstance(obj, _ARRAY_TYPES):
-            try:
-                return obj if self.expression.evaluate(obj, variables) else None
-            except FieldResolutionError:
-                return None
+            return obj if self.matches(obj, variables) else None
+        return [item for item in obj if self.matches(item, variables)]
 
-        filtered: list[Any] = []
-        for item in obj:
-            try:
-                if self.expression.evaluate(item, variables):
-                    filtered.append(item)
-            except FieldResolutionError:
-                continue
-        return filtered
+    def matches(self, obj: Any, variables: _VariableStore) -> bool:
+        """Whether one object fulfills the expression."""
+        try:
+            return self.expression.evaluate(obj, variables)
+        except FieldResolutionError:
+            return False
 
     def validate(
         self,
@@ -548,14 +641,7 @@ class Filter(Action):
 
         # If it's an array, validate against the element type
         if current_type.is_array:
-            validate_type = Type(
-                type_name=current_type.type_name,
-                package_name=current_type.package_name,
-                is_array=False,
-                array_size=None,
-                is_upper_bound=False,
-                string_upper_bound=current_type.string_upper_bound,
-            )
+            validate_type = _element_type(current_type)
             validate_msgdef = None
             if not validate_type.is_primitive:
                 with contextlib.suppress(ValidationError):
@@ -576,9 +662,12 @@ class Filter(Action):
     ) -> None:
         """Recursively validate all field paths in a filter expression."""
         if isinstance(expr, Comparison):
+            if expr.value is None:
+                return  # A missing field equals null
             field_type, field_owner = _validate_field_path(
                 expr.field_path, validate_type, validate_msgdef, all_definitions
             )
+            _validate_comparable(field_type, expr.value)
             if isinstance(expr.value, FilterFieldRef):
                 self._validate_filter_field_ref(
                     expr.value,
@@ -594,6 +683,8 @@ class Filter(Action):
                     "current-value filter can only be applied to a primitive scalar "
                     f"or array of primitives, got '{validate_type}'"
                 )
+            if isinstance(expr, CurrentValueComparison):
+                _validate_comparable(validate_type, expr.value)
         elif isinstance(expr, InExpression):
             field_type, field_owner = _validate_field_path(
                 expr.field_path, validate_type, validate_msgdef, all_definitions
@@ -641,6 +732,40 @@ class Filter(Action):
             ref.bind_field()
 
 
+def _value_family(type_: "Type") -> str | None:
+    """What values of a type can be compared with: numbers, texts or booleans."""
+    if type_.is_array:
+        return None
+    if type_.type_name in _NUMERIC_TYPE_NAMES:
+        return "number"
+    return {"bool": "boolean", "string": "text", "wstring": "text"}.get(type_.type_name)
+
+
+def _validate_comparable(type_: "Type", value: FilterValue) -> None:
+    """Reject a literal that no value of a type compares with, such as 1 for a boolean."""
+    family = _value_family(type_)
+    if family is None or value is None or isinstance(value, (Variable, FilterFieldRef)):
+        return
+    literal_family = (
+        "boolean" if isinstance(value, bool) else "text" if isinstance(value, str) else "number"
+    )
+    if family != literal_family:
+        hint = "; use true or false" if family == "boolean" else ""
+        raise ValidationError(
+            f"Cannot compare a {family} ('{type_}') with the {literal_family} {value!r}{hint}"
+        )
+
+
+def _element_type(type_: "Type") -> "Type":
+    """Type of the elements of an array."""
+    return dataclasses.replace(type_, is_array=False, array_size=None, is_upper_bound=False)
+
+
+def _array_type(type_: "Type") -> "Type":
+    """Type of an array with elements of a type."""
+    return dataclasses.replace(type_, is_array=True, array_size=None, is_upper_bound=False)
+
+
 # --- Math modifier framework -------------------------------------------------
 # Each modifier registers its metadata (kind, input requirements, return type)
 # right next to its implementation via the @modifier decorator, so the rules live
@@ -666,7 +791,9 @@ _NUMERIC_TYPE_NAMES = {
 # How a modifier is dispatched/validated:
 #   scalar     numeric in → numeric out, applied element-wise over arrays
 #   object     operates on a whole message value (norm, rpy, to_sec, ...)
-ModifierKind = Literal["scalar", "object", "aggregate"]
+#   aggregate  numeric array in → one value out
+#   value      anything in → None for what it does not support, never an error
+ModifierKind = Literal["scalar", "object", "aggregate", "value"]
 
 
 @dataclass(frozen=True)
@@ -679,6 +806,7 @@ class _Modifier:
     kind: ModifierKind = "scalar"
     requires_fields: tuple[str, ...] = ()
     requires_array: bool = False
+    accepts_text: bool = False
     accepts_array: bool = False
     preserves_element_type: bool = False
     return_type: "Type | None" = None
@@ -687,6 +815,7 @@ class _Modifier:
     max_args: int | None = None
     requires_numeric_array: bool = False
     numeric_fields: tuple[str, ...] = ()
+    resolve_type: "Callable[[Type], Type | None] | None" = None
 
 
 _MODIFIERS: dict[str, _Modifier] = {}
@@ -700,6 +829,7 @@ def modifier(
     argument_reducer: Callable[[list[int | float]], int | float] | None = None,
     requires_fields: tuple[str, ...] = (),
     requires_array: bool = False,
+    accepts_text: bool = False,
     accepts_array: bool = False,
     preserves_element_type: bool = False,
     return_type: "Type | None" = None,
@@ -708,6 +838,7 @@ def modifier(
     max_args: int | None = None,
     requires_numeric_array: bool = False,
     numeric_fields: tuple[str, ...] = (),
+    resolve_type: "Callable[[Type], Type | None] | None" = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a math modifier and its metadata, co-located with the function."""
 
@@ -719,6 +850,7 @@ def modifier(
             kind=kind,
             requires_fields=requires_fields,
             requires_array=requires_array,
+            accepts_text=accepts_text,
             accepts_array=accepts_array,
             preserves_element_type=preserves_element_type,
             return_type=return_type,
@@ -727,6 +859,7 @@ def modifier(
             max_args=max_args,
             requires_numeric_array=requires_numeric_array,
             numeric_fields=numeric_fields,
+            resolve_type=resolve_type,
         )
         return func
 
@@ -735,10 +868,15 @@ def modifier(
 
 @dataclass
 class MathModifier(Action):
-    """Apply mathematical operations to numeric values."""
+    """A function of a value: a call like ``.abs()``, or ``.@abs`` in the older spelling.
+
+    On the values that a slice selects, a call runs for each of them, and the older spelling
+    once for all. A call has no result for values that it does not support.
+    """
 
     operation: str
     arguments: list[ModifierArgument]
+    is_call: bool = False
 
     def _spec(self) -> _Modifier:
         spec = _MODIFIERS.get(self.operation)
@@ -746,46 +884,74 @@ class MathModifier(Action):
             raise MessagePathError(f"Unknown math modifier '{self.operation}'")
         return spec
 
-    def apply(self, obj: Any, variables: _VariableStore) -> Any:
-        """Apply the math operation to the object, supporting element-wise array operations."""
+    @property
+    def is_condition(self) -> bool:
+        """Whether the result is true or false."""
+        return self.operation in _CONDITION_MODIFIERS
+
+    @property
+    def keeps_selection(self) -> bool:
+        """Whether the older spelling maps over selected values instead of reducing them."""
         spec = self._spec()
-        if len(self.arguments) < spec.min_args:
-            raise MessagePathError(
+        return spec.kind == "scalar" and (spec.array_reducer is None or bool(self.arguments))
+
+    def apply(self, obj: Any, variables: _VariableStore) -> Any:
+        """Apply the operation to a value, or to each element of an array of numbers."""
+        if not self.arguments:
+            return self.apply_values(obj, self.arguments)
+        takes_any = self._spec().kind == "value"
+        resolve = _resolve_variable if takes_any else _resolve_numeric_variable
+        arguments = [
+            resolve(arg, variables) if isinstance(arg, Variable) else arg for arg in self.arguments
+        ]
+        return self.apply_values(obj, arguments)
+
+    def apply_values(self, obj: Any, arguments: list[Any]) -> Any:
+        """Apply the operation with the values of its variables."""
+        spec = self._spec()
+        if len(arguments) < spec.min_args:
+            raise MessagePathUsageError(
                 f"Math modifier '{self.operation}' requires at least {spec.min_args} argument"
                 f"{'s' if spec.min_args != 1 else ''}"
             )
-        if spec.max_args is not None and len(self.arguments) > spec.max_args:
-            raise MessagePathError(
+        if spec.max_args is not None and len(arguments) > spec.max_args:
+            raise MessagePathUsageError(
                 f"Math modifier '{self.operation}' accepts at most {spec.max_args} argument"
                 f"{'s' if spec.max_args != 1 else ''}"
             )
-
-        has_field_refs = False
-        resolved_args: list[int | float] = []
-        for arg in self.arguments:
-            if isinstance(arg, Variable):
-                resolved_args.append(_resolve_numeric_variable(arg, variables))
-                continue
-            if isinstance(arg, ModifierFieldRef):
-                has_field_refs = True
-                if spec.argument_reducer is None:
-                    raise MessagePathError(
-                        f"Math modifier '{self.operation}' does not accept field references"
-                    )
-                value = arg.resolve(obj)
-                if type(value) not in (int, float):
-                    raise MessagePathError(
-                        f"Field reference '{arg.field_path}' must be numeric, "
-                        f"got {type(value).__name__}"
-                    )
-                resolved_args.append(cast("int | float", value))
-                continue
-            resolved_args.append(arg)
-
-        if spec.kind == "aggregate" and self.arguments and not has_field_refs:
-            raise MessagePathError(
+        has_field_refs = any(isinstance(arg, ModifierFieldRef) for arg in arguments)
+        if has_field_refs and spec.argument_reducer is None:
+            raise MessagePathUsageError(
+                f"Math modifier '{self.operation}' does not accept field references"
+            )
+        if spec.kind == "aggregate" and arguments and not has_field_refs:
+            raise MessagePathUsageError(
                 f"Aggregate modifier '{self.operation}' does not accept arguments"
             )
+        try:
+            return self._apply_resolved(spec, obj, arguments, has_field_refs=has_field_refs)
+        except MessagePathError:
+            if self.is_call:
+                return None
+            raise
+
+    def _apply_resolved(
+        self, spec: _Modifier, obj: Any, arguments: list[Any], *, has_field_refs: bool
+    ) -> Any:
+        if spec.kind == "value":
+            return spec.func(obj, *arguments)
+
+        resolved_args: list[int | float] = []
+        for argument in arguments:
+            value = argument.resolve(obj) if isinstance(argument, ModifierFieldRef) else argument
+            if not _is_number(value):
+                name = (
+                    f"Field reference '{argument.field_path}'"
+                    if isinstance(argument, ModifierFieldRef)
+                    else f"Argument of '{self.operation}'"
+                )
+                raise MessagePathError(f"{name} must be numeric, got {type(value).__name__}")
+            resolved_args.append(value)
 
         if has_field_refs:
             assert spec.argument_reducer is not None
@@ -794,7 +960,7 @@ class MathModifier(Action):
             except Exception as exc:
                 raise MessagePathError(f"Error in '{self.operation}': {exc!s}") from exc
 
-        if spec.array_reducer is not None and not resolved_args and isinstance(obj, _ARRAY_TYPES):
+        if spec.array_reducer is not None and not arguments and isinstance(obj, _ARRAY_TYPES):
             try:
                 return spec.array_reducer(obj)
             except MessagePathError:
@@ -802,68 +968,43 @@ class MathModifier(Action):
             except Exception as exc:
                 raise MessagePathError(f"Error in '{self.operation}': {exc!s}") from exc
 
-        if spec.kind == "aggregate":
-            if not isinstance(obj, _ARRAY_TYPES):
-                raise MessagePathError(
-                    f"Aggregate modifier '{self.operation}' requires a numeric array, "
-                    f"got {type(obj).__name__}"
-                )
-            return self._apply_operation(obj, resolved_args, spec)
-
-        # Object-level functions operate on the whole object (not element-wise)
-        if spec.kind == "object":
-            return self._apply_operation(obj, resolved_args, spec)
+        # Functions of a whole value, such as a vector
+        if spec.kind != "scalar":
+            try:
+                return spec.func(obj, *resolved_args)
+            except MessagePathError:
+                raise
+            except Exception as exc:
+                raise MessagePathError(f"Error in '{self.operation}': {exc!s}") from exc
 
         # Element-wise over numeric arrays. Decoded numeric arrays are memoryview
         # (e.g. float64[]) or bytes (uint8[]); also accept list/tuple/array/bytearray.
         if isinstance(obj, _ARRAY_TYPES):
-            result = [self._apply_operation(item, resolved_args, spec) for item in obj]
+            result = [self._apply_scalar(item, resolved_args, spec) for item in obj]
             return tuple(result) if isinstance(obj, tuple) else result
+        return self._apply_scalar(obj, resolved_args, spec)
 
-        # Apply to single value
-        return self._apply_operation(obj, resolved_args, spec)
-
-    def _apply_operation(
-        self,
-        value: Any,
-        args: list[int | float],
-        spec: _Modifier,
-    ) -> int | float | tuple[float, ...]:
-        """Apply the math operation to a single value."""
-        # Object-level functions accept non-numeric inputs (whole message values)
-        if spec.kind in ("object", "aggregate"):
-            try:
-                return spec.func(value, *args) if args else spec.func(value)
-            except MessagePathError:
-                raise
-            except Exception as e:
-                raise MessagePathError(f"Error in '{self.operation}': {e!s}") from e
-
-        # Scalar functions require a numeric input
-        if not isinstance(value, (int, float)):
+    def _apply_scalar(self, value: Any, args: list[int | float], spec: _Modifier) -> int | float:
+        """Apply a function to one number. Like in JavaScript, math without a result is NaN."""
+        if not _is_number(value):
             raise MessagePathError(
                 f"Math modifier '{self.operation}' can only be applied to numeric types, "
                 f"got {type(value).__name__}"
             )
-
-        # Check for NaN
-        if isinstance(value, float) and math.isnan(value):
-            raise MessagePathError(f"Math modifier '{self.operation}' received NaN value")
-
         try:
-            result: int | float = spec.func(value, *args)
-        except ValueError as e:
-            # Math domain errors (sqrt of negative, log of negative, etc.)
-            raise MessagePathError(f"Math error in '{self.operation}': {e!s}") from e
-        except ZeroDivisionError as e:
-            raise MessagePathError(f"Division by zero in '{self.operation}'") from e
-        return result
+            return spec.func(value, *args)
+        except ValueError:
+            return math.nan
+        except OverflowError:
+            return math.inf
 
     def _validate_object_function_input(
         self, spec: _Modifier, current_type: "Type", current_msgdef: "MessageDefinition | None"
     ) -> None:
         """Validate the input type/shape for an object-level math function."""
         op = self.operation
+        if spec.accepts_text and _value_family(current_type) == "text":
+            return
         if spec.requires_array:
             if not current_type.is_array:
                 raise ValidationError(
@@ -967,6 +1108,15 @@ class MathModifier(Action):
         if field_refs:
             return _FLOAT64_TYPE, None
 
+        if spec.kind == "value":
+            assert spec.resolve_type is not None
+            value_type = spec.resolve_type(current_type)
+            if value_type is None:
+                raise ValidationError(
+                    f"Math modifier '{self.operation}' cannot be applied to '{current_type}'"
+                )
+            return value_type, spec.return_def
+
         if spec.array_reducer is not None and not self.arguments and current_type.is_array:
             if not current_type.is_primitive or current_type.type_name not in _NUMERIC_TYPE_NAMES:
                 raise ValidationError(
@@ -975,14 +1125,7 @@ class MathModifier(Action):
                 )
             if spec.preserves_element_type:
                 return (
-                    Type(
-                        type_name=current_type.type_name,
-                        package_name=current_type.package_name,
-                        is_array=False,
-                        array_size=None,
-                        is_upper_bound=False,
-                        string_upper_bound=current_type.string_upper_bound,
-                    ),
+                    _element_type(current_type),
                     None,
                 )
             return spec.return_type or _FLOAT64_TYPE, None
@@ -1003,14 +1146,7 @@ class MathModifier(Action):
                 )
             if spec.preserves_element_type:
                 return (
-                    Type(
-                        type_name=current_type.type_name,
-                        package_name=current_type.package_name,
-                        is_array=False,
-                        array_size=None,
-                        is_upper_bound=False,
-                        string_upper_bound=current_type.string_upper_bound,
-                    ),
+                    _element_type(current_type),
                     None,
                 )
             return spec.return_type or _FLOAT64_TYPE, None
@@ -1020,14 +1156,7 @@ class MathModifier(Action):
 
         # If it's an array, check the element type
         if current_type.is_array:
-            working_type = Type(
-                type_name=current_type.type_name,
-                package_name=current_type.package_name,
-                is_array=False,
-                array_size=None,
-                is_upper_bound=False,
-                string_upper_bound=current_type.string_upper_bound,
-            )
+            working_type = _element_type(current_type)
 
         # Object-level functions require specific input shapes (not any scalar).
         if spec.kind == "object":
@@ -1055,7 +1184,10 @@ class MathModifier(Action):
         return current_type, current_msgdef
 
 
-_STREAM_TRANSFORMS = {"delta", "derivative", "timedelta", "unchanged_for"}
+# Modifiers that give true or false
+_CONDITION_MODIFIERS = {"bool", "contains", "starts_with", "ends_with"}
+
+_STREAM_TRANSFORMS = {"delta", "derivative", "integral", "timedelta", "unchanged_for"}
 _STREAM_REDUCERS = {
     "count",
     "min",
@@ -1121,10 +1253,188 @@ class StreamModifier(Action):
         return _FLOAT64_TYPE, None
 
 
+PathSegment: TypeAlias = Action
+
+
+@dataclass(frozen=True)
+class ResolvedType:
+    """What a part of a path gives for a schema."""
+
+    # Of each value if a slice or filter selects several; None if it depends on a variable
+    type: "Type | None"
+    message_definition: "MessageDefinition | None" = None
+    is_selection: bool = False
+
+
+class Expression(ABC):
+    """A part of a path that reads the whole message, like ``/a.x + /a.y``."""
+
+    @abstractmethod
+    def evaluate(self, message: Any, variables: _VariableStore) -> Any:
+        """The value for a message: ``_MISSING`` without one, ``Selection`` for several."""
+
+    @abstractmethod
+    def resolve(
+        self, message: ResolvedType, all_definitions: dict[str, "MessageDefinition"]
+    ) -> ResolvedType:
+        """Validate against the schema of a message and return the resulting type."""
+
+    def children(self) -> Sequence["Expression"]:
+        """The expressions that this one combines."""
+        return ()
+
+    def replace_child(
+        self,
+        child: "Expression",  # noqa: ARG002
+        replacement: "Expression",  # noqa: ARG002
+    ) -> "Expression":
+        """A copy with another expression in the place of one of ``children()``."""
+        return self
+
+    def paths(self) -> Iterator[Any]:
+        """All parts that read a topic."""
+        for child in self.children():
+            yield from child.paths()
+
+    def has_stream(self) -> bool:
+        """Whether a part needs more than one message."""
+        return any(child.has_stream() for child in self.children())
+
+    @property
+    def is_condition(self) -> bool:
+        """Whether the result is true or false."""
+        return False
+
+
+class Selection(list[Any]):
+    """The values that a slice or filter selects, with ``_MISSING`` where one has no result."""
+
+
+def apply_segments(
+    value: Any,
+    segments: Sequence[Action],
+    variables: _VariableStore,
+    *,
+    is_selection: bool = False,
+    is_lenient: bool = False,
+) -> tuple[Any, bool]:
+    """Apply segments to a value, or to each value of a selection.
+
+    Returns the result, which is ``_MISSING`` if there is none, and whether it is a selection.
+    With ``is_lenient``, a selection keeps its gaps even if no value is left.
+    """
+    for segment in segments:
+        if type(segment) is FieldAccess and not is_selection and value is not None:  # Fast path
+            if value is _MISSING:
+                return _MISSING, False
+            value = segment.apply(value, variables)
+        elif is_selection and isinstance(segment, Filter):
+            value = [v for v in value if v is not _MISSING and segment.matches(v, variables)]
+        elif is_selection and isinstance(segment, MathModifier) and not segment.is_call:
+            slots = value
+            if isinstance(value, list) and any(v is _MISSING for v in value):
+                value = [v for v in value if v is not _MISSING]
+            has_gaps = value is not slots
+            value = segment.apply(value, variables)
+            if value is None:
+                return _MISSING, False
+            is_selection = segment.keeps_selection
+            if is_selection and has_gaps:
+                results = iter(value)
+                value = [v if v is _MISSING else next(results) for v in slots]
+        elif is_selection:
+            value = _apply_to_each(value, segment, variables, is_lenient=is_lenient)
+        else:
+            if value is _MISSING or (value is None and not _is_text_cast(segment)):
+                return _MISSING, False
+            if isinstance(segment, ArraySlice):
+                index = segment.single_index(variables)
+                is_selection = index is None
+                if index is not None:
+                    segment = ArrayIndex(index)  # noqa: PLW2901
+            value = segment.apply(value, variables)
+            if value is None and not isinstance(segment, ArrayIndex):
+                return _MISSING, False
+    return value, is_selection
+
+
+def _is_text_cast(segment: Action) -> bool:
+    """``.string()`` is the only function of null."""
+    return isinstance(segment, MathModifier) and segment.operation == "string"
+
+
+def _apply_to_each(
+    values: Any, segment: Action, variables: _VariableStore, *, is_lenient: bool
+) -> list[Any]:
+    """Apply a segment to each selected value; those without a result become ``_MISSING``."""
+    results: list[Any] = []
+    error: MessagePathError | None = None
+    is_field = type(segment) is FieldAccess
+    for value in values:
+        try:
+            if is_field and value is not None and value is not _MISSING:  # Fast path
+                results.append(segment.apply(value, variables))
+                continue
+            result, is_selection = apply_segments(value, [segment], variables)
+        except MessagePathUsageError:
+            raise
+        except MessagePathError as exc:
+            error = error or exc
+            results.append(_MISSING)
+            continue
+        if is_selection:
+            results.extend(result)
+        else:
+            results.append(result)
+    if error is not None and not is_lenient and all(result is _MISSING for result in results):
+        raise error
+    return results
+
+
+def resolve_segments(
+    source: ResolvedType,
+    segments: Sequence[Action],
+    all_definitions: dict[str, "MessageDefinition"],
+) -> ResolvedType:
+    """Validate segments after a value of a known type."""
+    current, definition, is_selection = source.type, source.message_definition, source.is_selection
+    is_filtered = False  # An array after a filter: fields are those of its elements
+    for segment in segments:
+        if current is None:
+            return ResolvedType(None)
+        if is_selection and isinstance(segment, MathModifier) and not segment.is_call:
+            current, definition = segment.validate(
+                _array_type(current), definition, all_definitions
+            )
+            is_selection = segment.keeps_selection
+            if is_selection:
+                current = _element_type(current)
+            continue
+        if is_filtered and current.is_array and isinstance(segment, FieldAccess):
+            current, _ = segment.validate(_element_type(current), None, all_definitions)
+            current, definition = _array_type(current), None
+            continue
+        is_array = current.is_array
+        current, definition = segment.validate(current, definition, all_definitions)
+        if isinstance(segment, ArraySlice):
+            is_selection = is_selection or not segment.is_single
+            current = _element_type(current)
+        elif isinstance(segment, Filter) and is_array:
+            is_filtered = True
+    return ResolvedType(current, definition, is_selection)
+
+
 @dataclass
 class MessagePath:
+    """A path to values of a topic's messages, or an expression over such paths.
+
+    ``segments`` are applied to the message, or to the result of ``root`` if there is one. The
+    topic is empty for an expression without one, such as ``2 * 4``.
+    """
+
     topic: str
-    segments: list[FieldAccess | ArrayIndex | ArraySlice | Filter | MathModifier | StreamModifier]
+    segments: Sequence[PathSegment]
+    root: Expression | None = None
 
     @property
     def has_stream(self) -> bool:
@@ -1139,28 +1449,38 @@ class MessagePath:
             for segment in self.segments
         )
 
+    @property
+    def is_condition(self) -> bool:
+        """Whether this is a comparison or the like, which gives true or false."""
+        if not self.segments:
+            return self.root is not None and self.root.is_condition
+        return self.segments[-1].is_condition
+
     def apply(self, obj: Any, variables: MessagePathVariables | None = None) -> Any:
         """
-        Apply all segments in the message path to an object.
+        Apply the message path to an object.
 
         Args:
             obj: The object to apply the message path to
             variables: Optional dictionary of variable values for substitution
 
         Returns:
-            The result after applying all segments
+            The result, a list if a slice or filter selects several values, or None without one
 
         Raises:
             MessagePathError: If any segment fails to apply
         """
         if variables is None:
             variables = _EMPTY_VARIABLES
-
-        result = obj
-        for segment in self.segments:
-            if result is None:
-                return None
-            result = segment.apply(result, variables)
+        if self.root is not None:
+            obj = self.root.evaluate(obj, variables)
+        result, is_selection = apply_segments(
+            obj, self.segments, variables, is_selection=isinstance(obj, Selection)
+        )
+        if result is _MISSING:
+            return None
+        if is_selection and isinstance(result, list):
+            return [value for value in result if value is not _MISSING]
         return result
 
     def validate(
@@ -1184,57 +1504,26 @@ class MessagePath:
         message_def: "MessageDefinition",
         all_definitions: dict[str, "MessageDefinition"],
     ) -> tuple["Type", "MessageDefinition | None"]:
-        """Validate this path and return its resulting type and message definition."""
+        """Validate this path and return its resulting type and message definition.
 
+        What depends on the type of a variable counts as a float64.
+        """
         # Start with a pseudo-type representing the root message
-        current_type = Type(
-            type_name=message_def.name.split("/")[-1] if message_def.name else "Message",
-            package_name=_extract_package_name(message_def.name) if message_def.name else None,
-            is_array=False,
-            array_size=None,
-            is_upper_bound=False,
-            string_upper_bound=None,
+        source = ResolvedType(
+            Type(
+                type_name=message_def.name.split("/")[-1] if message_def.name else "Message",
+                package_name=_extract_package_name(message_def.name) if message_def.name else None,
+            ),
+            message_def,
         )
-
-        # Track the current message definition (for the root)
-        current_msgdef: MessageDefinition | None = message_def
-
-        # A slice or filter opens an "array context": the following field
-        # accesses map element-wise over the array (Foxglove semantics). A raw
-        # array field (no slice/index) does not, so ``arr.field`` still errors.
-        in_array_context = False
-
-        for segment in self.segments:
-            if isinstance(segment, FieldAccess) and in_array_context and current_type.is_array:
-                element_type = Type(
-                    type_name=current_type.type_name,
-                    package_name=current_type.package_name,
-                    is_array=False,
-                    array_size=None,
-                    is_upper_bound=False,
-                    string_upper_bound=current_type.string_upper_bound,
-                )
-                field_type, current_msgdef = segment.validate(element_type, None, all_definitions)
-                # The mapped result is an array of the field's type.
-                current_type = Type(
-                    type_name=field_type.type_name,
-                    package_name=field_type.package_name,
-                    is_array=True,
-                    array_size=None,
-                    is_upper_bound=False,
-                    string_upper_bound=field_type.string_upper_bound,
-                )
-                continue
-
-            current_type, current_msgdef = segment.validate(
-                current_type, current_msgdef, all_definitions
-            )
-            if isinstance(segment, (ArraySlice, Filter)):
-                in_array_context = True
-            elif isinstance(segment, ArrayIndex):
-                in_array_context = False
-
-        return current_type, current_msgdef
+        if self.root is not None:
+            source = self.root.resolve(source, all_definitions)
+        result = resolve_segments(source, self.segments, all_definitions)
+        result_type = result.type or _FLOAT64_TYPE
+        return (
+            _array_type(result_type) if result.is_selection else result_type,
+            result.message_definition,
+        )
 
 
 def _validate_field_path(
@@ -1246,7 +1535,7 @@ def _validate_field_path(
     context: str = "filter",
 ) -> tuple["Type", "MessageDefinition"]:
     """Validate a field path against a type schema."""
-    field_parts = field_path.split(".")
+    field_parts = _split_field_path(field_path)
     working_type = validate_type
     working_msgdef = validate_msgdef
     owner_msgdef: MessageDefinition | None = None

@@ -10,11 +10,11 @@ from ros_parser.message_path import (
     Filter,
     MessagePathError,
     ValidationError,
-    parse_message_path,
 )
 from small_mcap import JSONDecoderFactory
 from typing_extensions import override
 
+from pymcap_cli.core.named_message_path import parse_topic_path
 from pymcap_cli.core.processors.base import (
     ChannelContext,
     ChunkContext,
@@ -95,12 +95,14 @@ class ExpressionSplitProcessor(OutputRouter):
             raise ValueError("trailing_context_count must be positive")
 
         self.path_str = path
-        self.parsed = parse_message_path(path)
+        self.parsed = parse_topic_path(path)
         if self.parsed.has_stream:
             raise ValueError(
                 f"Stream modifiers (@@) are not supported in split expressions: {path!r}"
             )
-        self._is_predicate = any(isinstance(segment, Filter) for segment in self.parsed.segments)
+        self._is_predicate = not self.parsed.is_condition and any(
+            isinstance(segment, Filter) for segment in self.parsed.segments
+        )
         self._factories = (JSONDecoderFactory(), Ros2DecoderFactory())
         self.channels: dict[int, Channel] = {}
         self._decoders: dict[int, Callable[[bytes | memoryview], Any]] = {}
@@ -276,6 +278,8 @@ class ExpressionSplitProcessor(OutputRouter):
     def _normalize_value(self, value: object) -> MessagePathVariable:
         if self._is_predicate:
             return not (value is None or (isinstance(value, (list, tuple)) and not value))
+        if value is None and self.parsed.is_condition:
+            return False
         if type(value) not in (bool, int, float, str):
             raise ValueError(
                 f"Expression {self.path_str!r} must resolve to a primitive "

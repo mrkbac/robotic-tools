@@ -215,6 +215,9 @@ pymcap-cli cat recording.mcap \
   --query 'x=/odom.pose.position.x' \
   --query 'y=/odom.pose.position.y'
 
+# Calculate with fields of one topic
+pymcap-cli cat recording.mcap --query 'speed=/odom.twist.twist.linear.x * 3.6'
+
 # Filter array elements
 pymcap-cli cat recording.mcap --query '/detections.objects[:]{confidence>0.8}'
 
@@ -303,7 +306,8 @@ editor at it for validation and completion:
 
 `expected` defaults to `true`, `severity` defaults to `error`, and frequency
 tolerance defaults to zero. Predicate-ending MessagePaths are the preferred
-value-check form: a matching value passes and an empty result fails. Mapping
+value-check form: a matching value passes and an empty result fails. A condition
+such as `.temperature.abs() < 85` passes if it is true. Mapping
 rules with inclusive `min`/`max`, `equals`, or `one_of` remain available when a
 predicate is not convenient or when reports need the rejected scalar value:
 
@@ -480,6 +484,10 @@ pymcap-cli process data.mcap -o alerts.mcap \
 # Put AND conditions inside one MessagePath predicate.
 pymcap-cli process data.mcap -o confident-cars.mcap \
   --where '/detections.objects[:]{confidence >= 0.8 && label == "car"}'
+
+# A condition works without braces, too
+pymcap-cli process data.mcap -o fast.mcap \
+  --where '/odom.twist.twist.linear.x > 5 and /odom.twist.twist.angular.z < 0.1'
 
 # Time range filtering (nanoseconds or RFC3339)
 pymcap-cli process data.mcap -o subset.mcap -S "2022-01-01T00:00:00Z" -E "2022-01-01T01:00:00Z"

@@ -38,6 +38,7 @@ class _TransformState:
     previous_timestamp_ns: int | None = None
     unchanged_value: Any = NO_OUTPUT
     unchanged_since_ns: int | None = None
+    integral: float = 0.0
 
 
 @dataclass
@@ -87,7 +88,7 @@ class MessagePathEvaluator:
             raise MessagePathError("Stream transforms must precede the stream reducer")
         pipeline_end = reducer_index + 1 if reducer_index is not None else len(path.segments)
         return (
-            MessagePath(path.topic, path.segments[:first]),
+            MessagePath(path.topic, path.segments[:first], path.root),
             path.segments[first:pipeline_end],
             MessagePath(path.topic, path.segments[pipeline_end:]),
             reducer,
@@ -163,6 +164,8 @@ class MessagePathEvaluator:
             if previous_timestamp_ns is None or timestamp_ns < previous_timestamp_ns:
                 return NO_OUTPUT
             return (timestamp_ns - previous_timestamp_ns) / 1_000_000_000
+        if operation == "integral":
+            return self._integrate(state, value, timestamp_ns)
         if type(value) not in (int, float) or not math.isfinite(value):
             raise MessagePathError(
                 f"Stream modifier '{operation}' requires a finite numeric scalar"
@@ -180,6 +183,32 @@ class MessagePathEvaluator:
         if elapsed <= 0:
             return NO_OUTPUT
         return (current - previous_value) / elapsed
+
+    @staticmethod
+    def _integrate(state: _TransformState, value: Any, timestamp_ns: int) -> Any:
+        """Area under the values, from one valid sample to the next.
+
+        The first sample has no value. A sample that is not finite is skipped.
+        """
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return NO_OUTPUT
+        previous_value, previous_timestamp_ns = state.previous_value, state.previous_timestamp_ns
+        is_start = (
+            previous_value is None
+            or previous_timestamp_ns is None
+            or timestamp_ns < previous_timestamp_ns
+        )
+        if is_start:
+            state.integral = 0.0
+        else:
+            elapsed = (timestamp_ns - previous_timestamp_ns) / 1_000_000_000
+            total = state.integral + (value + previous_value) / 2 * elapsed
+            if not math.isfinite(total):
+                return NO_OUTPUT
+            state.integral = total
+        state.previous_value = float(value)
+        state.previous_timestamp_ns = timestamp_ns
+        return NO_OUTPUT if is_start else state.integral
 
     def _reduce(self, operation: str, value: Any) -> None:
         state = self._reducer_state

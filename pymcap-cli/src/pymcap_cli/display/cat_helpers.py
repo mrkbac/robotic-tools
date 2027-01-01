@@ -40,11 +40,13 @@ def plan_for_query(root_plan: EnumPlan | None, parsed_query: MessagePath | None)
     The root plan describes the whole message. A field-path query renders a sub-value,
     so we walk the query's segments into the plan's ``nested_plans``:
     ``.field`` descends into that field's nested plan, array index/slice keep the
-    element plan. Anything the plan can't follow (a scalar/enum leaf, a filter, a math
-    modifier) yields None, so that sub-value simply renders undecorated.
+    element plan. Anything the plan can't follow (a scalar/enum leaf, a filter, a
+    function, an operator) yields None, so that sub-value simply renders undecorated.
     """
     if parsed_query is None:
         return root_plan
+    if parsed_query.root is not None:
+        return None
     plan = root_plan
     for segment in parsed_query.segments:
         if isinstance(segment, (ArrayIndex, ArraySlice)):

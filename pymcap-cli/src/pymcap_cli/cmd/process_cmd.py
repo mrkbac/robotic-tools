@@ -183,8 +183,9 @@ def process(
             group=[DECODED_FILTER_GROUP, _MESSAGE_PATH_VARIABLE_CONSTRAINT],
             help=(
                 "Drop messages that match none of the topic-qualified MessagePath "
-                "predicates. Repeatable predicates for one topic are ORed; use "
-                "&& inside one path for AND. Topics without a predicate pass through."
+                "predicates, such as '/topic{x > 1}' or '/topic.x > 1'. Repeatable "
+                "predicates for one topic are ORed; use && in the braces or 'and' "
+                "outside them for AND. Topics without a predicate pass through."
             ),
         ),
     ] = None,

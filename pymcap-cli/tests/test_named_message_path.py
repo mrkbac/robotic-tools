@@ -17,6 +17,41 @@ def test_parse_path_arg_keeps_equals_inside_bare_path() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "not /topic.value == 5",
+        "abs(/topic{x>=5}.y)",
+        "-/topic.value != 5",
+        'max(/topic{kind=="a=b"}.y, 1)',
+        "abs(/topic.`a=b`)",
+    ],
+)
+def test_parse_path_arg_keeps_comparisons_of_expression(expression: str) -> None:
+    assert parse_path_arg(expression) == (expression, expression)
+
+
+@pytest.mark.parametrize("path", ["/topic.value == 5", "abs(/topic.value) <= 5"])
+def test_parse_path_arg_splits_label_from_expression(path: str) -> None:
+    assert parse_path_arg(f"Speed in m/s={path}") == ("Speed in m/s", path)
+    assert parse_path_arg(f'Robot\'s "speed"={path}') == ('Robot\'s "speed"', path)
+
+
+@pytest.mark.parametrize("queries", [["2 * 4"], ["value=2 * 4"]])
+def test_parse_cat_queries_rejects_path_without_topic(queries: list[str]) -> None:
+    with pytest.raises(ValueError, match="must name a topic"):
+        parse_cat_queries(queries)
+
+
+def test_cat_query_runtime_evaluates_expressions() -> None:
+    runtime = CatQueryRuntime(
+        parse_cat_queries(["double=/front.value * 2", "high=/front.value > 3", "abs(/rear.value)"])
+    )
+
+    assert runtime.evaluate("/front", {"value": 4}, 1, {}) == {"double": 8, "high": True}
+    assert runtime.evaluate("/rear", {"value": -2}, 1, {}) == 2
+
+
 def test_parse_named_columns_accepts_equals_inside_filter() -> None:
     (column,) = parse_named_columns(["selected=/topic.value{x==5}"])
 

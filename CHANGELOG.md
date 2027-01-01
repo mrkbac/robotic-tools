@@ -4,6 +4,31 @@ User-facing notes for releases.
 
 ---
 
+## Unreleased
+
+### pymcap-cli
+
+- Message paths (`--query`, `--select`, `--where`, `plot`, `split`, `check`) now support all of
+  [FoxQL](https://docs.foxglove.dev/docs/visualization/foxql), the syntax of Foxglove, as Digitalis does.
+  For example, `cat --query 'speed=/odom.twist.twist.linear.x * 3.6'`.
+- `process --where` and value rules of `check` also accept a condition without braces, such as
+  `/odom.twist.twist.linear.x > 5`.
+- Some existing paths give other results, see ros-parser below.
+
+### ros-parser
+
+- Message paths support everything in the FoxQL documentation: operators (`+`, `**`, `==`, `and`, ...),
+  calls such as `.abs()`, `abs(...)`, and `hypot(...)`, casts, text and array functions, `null`, names in
+  backticks, and expressions without a topic. Spellings like `.@abs` and `.@@delta` still work.
+- These paths changed their result to match FoxQL:
+  - `.@rpy` uses the order XYZ. The angles it gave before, as shown by ROS tools, are now `.@ypr`.
+  - A filter only compares values of the same kind. Write `{is_active == true}` instead of `{is_active == 1}`.
+  - `[:][0]` is the first value of each selected element, no longer the first selected element, which
+    is `[0]`. `[2:2]` gives the value instead of a list with one value.
+  - `.@round` rounds halves up, so `2.5` becomes `3`. `.@div(0)` is infinite, and `.@sqrt` and `.@log`
+    give NaN outside their range, instead of an error.
+- A path that cannot be read raises `MessagePathSyntaxError`, which is both a `MessagePathError` and a `LarkError`.
+
 ## pymcap-cli 0.38.0, mcap-codec-support 0.21.0, mcap-ros2-support-fast 0.10.0, small-mcap 0.19.0, robo-ws-bridge 0.15.0, ros-parser 0.11.0, pointcloud2 0.9.0, pureini 0.12.0
 
 Headline: `bridge serve` turns a folder into a catalog in Digitalis, with previews, GPS

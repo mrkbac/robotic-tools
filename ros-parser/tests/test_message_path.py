@@ -881,10 +881,12 @@ class TestEdgeCases:
 class TestErrorCases:
     """Test error handling for invalid syntax."""
 
-    def test_missing_topic_slash(self):
-        """Test error when topic doesn't start with /."""
-        with pytest.raises(LarkError):
-            parse_message_path("topic.field")
+    def test_topic_without_slash(self):
+        """FoxQL topics need no slash."""
+        path = parse_message_path("topic.field")
+
+        assert path.topic == "topic"
+        assert path.segments == [FieldAccess(field_name="field")]
 
     def test_empty_brackets(self):
         """Test error for empty array brackets []."""
@@ -900,10 +902,19 @@ class TestErrorCases:
         with pytest.raises(MessagePathError, match="Unknown math modifier 'bogus'"):
             parse_message_path("/topic.value.@bogus")
 
-    @pytest.mark.parametrize("operation", ["delta", "derivative", "timedelta", "unchanged_for"])
-    def test_legacy_single_at_stream_operation_suggests_stream_syntax(self, operation: str):
-        with pytest.raises(MessagePathError, match=f"@@{operation}"):
-            parse_message_path(f"/topic.value.@{operation}")
+    @pytest.mark.parametrize("source", [".@{}", ".@{}()", ".{}()", ".@@{}"])
+    @pytest.mark.parametrize(
+        "operation", ["delta", "derivative", "integral", "timedelta", "unchanged_for"]
+    )
+    def test_stream_transform_spellings(self, source: str, operation: str):
+        path = parse_message_path(f"/topic.value{source.format(operation)}")
+
+        assert path.segments[1:] == [StreamModifier(operation)]
+
+    @pytest.mark.parametrize("source", [".@count", ".count()"])
+    def test_stream_reducer_suggests_stream_syntax(self, source: str):
+        with pytest.raises(MessagePathError, match=r"'\.@@count'"):
+            parse_message_path(f"/topic.value{source}")
 
     def test_unknown_stream_modifier_rejected_at_parse_time(self):
         with pytest.raises(MessagePathError, match="Unknown stream modifier 'bogus'"):
@@ -1276,13 +1287,14 @@ class TestFilterApply:
         assert result is None
 
     def test_apply_filter_type_mismatch_comparison(self):
-        """Test error when comparing incompatible types."""
+        """Incompatible values match nothing, and comparing them directly is an error."""
         data = [{"x": "string"}]
         filter_action = Filter(
             expression=Comparison(field_path="x", operator=ComparisonOperator.LESS_THAN, value=10)
         )
+        assert filter_action.apply(data, {}) == []
         with pytest.raises(MessagePathError, match="Cannot compare"):
-            filter_action.apply(data, {})
+            filter_action.expression.evaluate(data[0], {})
 
 
 class TestIntegratedApply:
@@ -1809,12 +1821,15 @@ class TestMathModifierApply:
         result = modifier.apply(10, {})
         assert result == 5.0
 
-    def test_div_by_zero(self):
-        """Test division by zero raises error."""
+    @pytest.mark.parametrize(
+        ("value", "divisor", "expected"),
+        [(10, 0, math.inf), (-10, 0, -math.inf), (10, -0.0, -math.inf), (0, 0, math.nan)],
+    )
+    def test_div_by_zero(self, value: float, divisor: float, expected: float):
+        """Division by zero is infinite, like in JavaScript."""
+        modifier = MathModifier(operation="div", arguments=[divisor])
 
-        modifier = MathModifier(operation="div", arguments=[0])
-        with pytest.raises(MessagePathError, match="Division by zero"):
-            modifier.apply(10, {})
+        assert modifier.apply(value, {}) == pytest.approx(expected, nan_ok=True)
 
     def test_sqrt(self):
         """Test square root operation."""
@@ -1823,12 +1838,35 @@ class TestMathModifierApply:
         result = modifier.apply(16, {})
         assert result == 4.0
 
-    def test_sqrt_negative(self):
-        """Test sqrt of negative number raises error."""
+    @pytest.mark.parametrize(
+        ("operation", "value", "expected"),
+        [
+            ("sqrt", -1, math.nan),
+            ("log", -1, math.nan),
+            ("log", 0, -math.inf),
+            ("log1p", -1, -math.inf),
+            ("log2", 0, -math.inf),
+            ("log10", 0, -math.inf),
+            ("acos", 2, math.nan),
+            ("abs", math.nan, math.nan),
+            ("sign", math.nan, math.nan),
+            ("round", math.nan, math.nan),
+            ("ceil", math.inf, math.inf),
+            ("sqrt", 10**400, math.inf),
+        ],
+    )
+    def test_math_without_a_result(self, operation: str, value: float, expected: float):
+        """Like in JavaScript, math gives NaN or an infinite number instead of an error."""
+        modifier = MathModifier(operation=operation, arguments=[])
 
-        modifier = MathModifier(operation="sqrt", arguments=[])
-        with pytest.raises(MessagePathError, match="Math error"):
-            modifier.apply(-1, {})
+        assert modifier.apply(value, {}) == pytest.approx(expected, nan_ok=True)
+
+    @pytest.mark.parametrize(
+        ("value", "arguments", "expected"),
+        [(2.5, [], 3), (-2.5, [], -2), (0.49999999999999994, [], 0), (0.125, [2], 0.13)],
+    )
+    def test_round_halves_up(self, value: float, arguments: list[int], expected: float):
+        assert MathModifier(operation="round", arguments=arguments).apply(value, {}) == expected
 
     def test_round_no_args(self):
         """Test round without precision argument."""
@@ -2013,13 +2051,6 @@ class TestMathModifierApply:
         modifier = MathModifier(operation="abs", arguments=[])
         with pytest.raises(MessagePathError, match="can only be applied to numeric types"):
             modifier.apply("not a number", {})
-
-    def test_error_on_nan(self):
-        """Test error when receiving NaN."""
-
-        modifier = MathModifier(operation="abs", arguments=[])
-        with pytest.raises(MessagePathError, match="received NaN"):
-            modifier.apply(float("nan"), {})
 
     def test_unknown_operation(self):
         """Test error on unknown operation."""
@@ -2299,14 +2330,14 @@ class TestObjectFunctions:
         result = path.apply({"euler": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}})
         assert abs(result - 1.0) < 1e-10
 
-    def test_quat_rpy_roundtrip(self):
-        """Test that quat -> rpy -> quat is a roundtrip."""
+    def test_quat_ypr_roundtrip(self):
+        """`.ypr()` is the inverse of `.quat()`."""
         original_rpy = {"roll": 0.1, "pitch": 0.2, "yaw": 0.3}
 
         quat_mod = MathModifier(operation="quat", arguments=[])
         quat_result = quat_mod.apply(original_rpy, {})
 
-        rpy_mod = MathModifier(operation="rpy", arguments=[])
+        rpy_mod = MathModifier(operation="ypr", arguments=[])
         rpy_result = rpy_mod.apply(
             {"x": quat_result.x, "y": quat_result.y, "z": quat_result.z, "w": quat_result.w}, {}
         )
@@ -2719,11 +2750,6 @@ class TestMathModifierValidation:
 
 
 class TestMathModifierApplyErrors:
-    def test_nan_raises(self):
-        mod = MathModifier(operation="abs", arguments=[])
-        with pytest.raises(MessagePathError, match="NaN"):
-            mod.apply(float("nan"), {})
-
     def test_non_numeric_raises(self):
         mod = MathModifier(operation="abs", arguments=[])
         with pytest.raises(MessagePathError, match="numeric"):
@@ -2732,16 +2758,6 @@ class TestMathModifierApplyErrors:
     def test_unknown_operation_raises(self):
         mod = MathModifier(operation="nonexistent", arguments=[])
         with pytest.raises(MessagePathError, match="Unknown"):
-            mod.apply(5.0, {})
-
-    def test_log_negative_raises(self):
-        mod = MathModifier(operation="log", arguments=[])
-        with pytest.raises(MessagePathError, match="Math error"):
-            mod.apply(-1.0, {})
-
-    def test_div_by_zero_raises(self):
-        mod = MathModifier(operation="div", arguments=[0])
-        with pytest.raises(MessagePathError, match="Division by zero"):
             mod.apply(5.0, {})
 
     def test_element_wise_on_list(self):
