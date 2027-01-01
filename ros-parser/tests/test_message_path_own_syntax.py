@@ -171,6 +171,10 @@ def test_filter_compares_with_whole_list_for_other_selections() -> None:
         ("{not error + 0==1}", ["bus"]),
         ("{not not error==1}", ["car"]),
         ("{not error==null}", ["car", "bus"]),
+        ("{(name and on) == true}", ["car"]),
+        ("{(score.max() and on) == true}", ["car"]),
+        ("{(name.lower() or on) == true}", ["car", "bus", "van"]),
+        ("{(not name.lower()) == false}", ["car", "bus", "van"]),
         ("{error==null or not error==1}", ["bus", "van"]),
         ("{not (error==1 and score==1)}", ["bus", "van"]),
         ("{not (error==1 or score==1)}", ["bus"]),
@@ -315,6 +319,7 @@ def test_resolve_type_invalid(source: str) -> None:
         ("/t.texts[:].length()", []),
         ("/t.texts[:].lower().length()", []),
         ("/t.texts[:].length().length()", 0),
+        ("/t.items[:]{(name and on) == true}.score", []),
         ("/t{items[:].score.sum()==0}.items.length()", 0),
         ("/t{items[:].length()==0}.items.length()", 0),
         ("/t{texts[:].length()==0}.items.length()", None),
@@ -323,3 +328,21 @@ def test_resolve_type_invalid(source: str) -> None:
 def test_schema_tells_what_an_empty_list_has(source: str, expected: int | list[int] | None) -> None:
     path, _ = _resolve(source)
     assert path.apply({"items": [], "texts": []}) == expected
+
+
+def test_schema_of_another_channel_does_not_change_results() -> None:
+    path = parse_message_path("/t.values[:].length() > 1")
+    for type_, values, expected in [
+        ("string[]", ["abcd"], [True]),
+        ("int32[]", [1, 2], True),
+    ]:
+        for other in ("string[]", "int32[]"):
+            definitions = parse_schema_to_definitions("test_msgs/Other", f"{other} values".encode())
+            path.validate(definitions["test_msgs/Other"], definitions)
+            assert path.apply({"values": values}) == expected, (type_, other)
+
+
+def test_function_of_lists_without_values_is_known_from_schema() -> None:
+    message = {"items": [{"sizes": []}, {"sizes": []}]}
+    assert _resolve("/t.items[:].sizes.max().length()")[0].apply(message) == 0
+    assert _resolve("/t.items[:].sizes.max().sum()")[0].apply(message) == 0

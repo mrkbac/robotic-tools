@@ -16,6 +16,7 @@ from .expression import (
     Literal,
     PathRef,
     Steps,
+    TruthTest,
     Unary,
     VariableRef,
 )
@@ -597,7 +598,16 @@ class _Parser:
     # Expressions
 
     def _expression(self) -> Expression:
-        return self._binary(("or",), lambda: self._binary(("and",), self._logical_not))
+        return self._logic("or", lambda: self._logic("and", self._logical_not))
+
+    def _logic(self, operator: str, operand: Callable[[], Expression]) -> Expression:
+        left = operand()
+        while self._spaced_operator(operator) is not None:
+            left = Binary(operator, self._truth_test(left), self._truth_test(operand()))
+        return left
+
+    def _truth_test(self, operand: Expression) -> Expression:
+        return TruthTest(operand) if self._is_in_filter and not operand.is_condition else operand
 
     def _binary(self, operators: tuple[str, ...], operand: Callable[[], Expression]) -> Expression:
         left = operand()
@@ -609,7 +619,7 @@ class _Parser:
         """``not`` binds looser than comparisons: ``not /a.x == 1`` is ``not (/a.x == 1)``."""
         start = self._pos
         if self._keyword("not") and self._spaces():
-            return Unary("not", self._logical_not())
+            return Unary("not", self._truth_test(self._logical_not()))
         self._pos = start
         left = self._additive()
         if self._is_in_filter:

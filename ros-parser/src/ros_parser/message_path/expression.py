@@ -330,6 +330,28 @@ class Unary(Expression):
 
 
 @dataclass
+class TruthTest(Expression):
+    """An operand of ``and``, ``or`` and ``not`` in a filter, where a text is true unless empty."""
+
+    operand: Expression
+
+    def evaluate(self, message: Any, variables: MessagePathVariables) -> Any:
+        return _map_elements(
+            lambda value: bool(value) if isinstance(value, str) else value,
+            [self.operand.evaluate(message, variables)],
+        )
+
+    def resolve(self, message: ResolvedType, all_definitions: Definitions) -> ResolvedType:
+        return self.operand.resolve(message, all_definitions)
+
+    def children(self) -> Sequence[Expression]:
+        return (self.operand,)
+
+    def replace_child(self, child: Expression, replacement: Expression) -> Expression:  # noqa: ARG002
+        return TruthTest(replacement)
+
+
+@dataclass
 class Binary(Expression):
     """Two expressions with an operator in between."""
 

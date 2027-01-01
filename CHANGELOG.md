@@ -30,7 +30,8 @@ User-facing notes for releases.
 - Functions of a list need no brackets after a slice: `/detections.objects[:]{score > 0.5}.length()` counts the
   matches, and `/detections.objects[:].score.max()` is the highest score.
 - Filters can have functions and math, compare with the whole list, and test a field alone:
-  `{pose.position.norm() < 20}`, `{score == score.max()}`, `{is_visible}`.
+  `{pose.position.norm() < 20}`, `{score == score.max()}`, `{is_visible}`. In a comparison with another
+  field a number is now always a number, as in `{4 <= y}`. Write a field that is named `4` in backticks there.
 - A path that cannot be read raises `MessagePathSyntaxError`, which is both a `MessagePathError` and a `LarkError`.
 
 ## pymcap-cli 0.38.0, mcap-codec-support 0.21.0, mcap-ros2-support-fast 0.10.0, small-mcap 0.19.0, robo-ws-bridge 0.15.0, ros-parser 0.11.0, pointcloud2 0.9.0, pureini 0.12.0

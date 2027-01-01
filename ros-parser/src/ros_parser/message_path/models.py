@@ -1511,14 +1511,20 @@ def _apply_list_function(
     examples, example_results = values, results
     if unfiltered is not None:
         examples, example_results = unfiltered, apply_to_each(unfiltered)
+    # The values come before the schema, as channels with other schemas can share a path
     takes_each = function.takes_each
-    if takes_each is None:
+    if any(map(is_present, example_results)):
+        takes_each = True
+    elif any(is_present(each) and not isinstance(each, (str, *_ARRAY_TYPES)) for each in examples):
+        takes_each = False  # Numbers and messages have no function of a list
+    elif takes_each is None:
         # Without any value it is not known what they would be, so there is no result
-        takes_each = any(map(is_present, example_results)) or not any(map(is_present, examples))
+        takes_each = not any(map(is_present, examples))
     if takes_each:
         return results, True, None if unfiltered is None else example_results
     present = [value for value in values if is_present(value)]
-    result = function.apply(present, variables) if present or not values else None
+    is_known = not values or function.takes_each is False
+    result = function.apply(present, variables) if present or is_known else None
     return _MISSING if result is None else result, False, None
 
 
