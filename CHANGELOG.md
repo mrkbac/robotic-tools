@@ -14,6 +14,8 @@ User-facing notes for releases.
 - `process --where` and value rules of `check` also accept a condition without braces, such as
   `/odom.twist.twist.linear.x > 5`.
 - Some existing paths give other results, see ros-parser below.
+- `process --where` on several files no longer drops messages of other topics when the files list their
+  topics in a different order.
 
 ### ros-parser
 

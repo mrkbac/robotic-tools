@@ -48,6 +48,13 @@ class MessagePredicate:
     path: MessagePath
 
 
+@dataclass(frozen=True, slots=True)
+class _MessageReader:
+    topic: str
+    decode: Callable[[bytes | memoryview], object]
+    predicates: tuple[MessagePredicate, ...]
+
+
 class MessagePredicateProcessor(InputProcessor):
     """Drop messages that match none of their topic's MessagePath predicates.
 
@@ -76,14 +83,14 @@ class MessagePredicateProcessor(InputProcessor):
         self.paths_by_topic = {topic: tuple(predicates) for topic, predicates in grouped.items()}
         self.variables = dict(variables or {})
         self._factories = (JSONDecoderFactory(), Ros2DecoderFactory())
-        self._decoders: dict[tuple[int, int], Callable[[bytes | memoryview], object]] = {}
+        # Chunks have the channel ids of their input, messages those of the output. In a merge
+        # one id can be another channel on each side.
         self._target_channels: dict[int, set[int]] = {}
         self._known_channels: dict[int, set[int]] = {}
-        self._topics_by_channel: dict[tuple[int, int], str] = {}
+        self._readers: dict[tuple[int, int], _MessageReader] = {}
         self._registered_topics: set[str] = set()
         # A validated path belongs to its schema, which tells what functions of an empty list take
-        self._validated: dict[tuple[int, int, str], tuple[MessagePredicate, ...]] = {}
-        self._predicates: dict[tuple[int, int], tuple[MessagePredicate, ...]] = {}
+        self._validated: dict[tuple[str, str, str, bytes], tuple[MessagePredicate, ...]] = {}
 
     @override
     def initialize(self, context: PipelineContext) -> None:
@@ -93,7 +100,7 @@ class MessagePredicateProcessor(InputProcessor):
                 continue
             for channel in summary.channels.values():
                 schema = summary.schemas.get(channel.schema_id) if channel.schema_id else None
-                self._register(input_context.stream_id, channel, schema)
+                self._register(input_context.stream_id, channel.id, channel, schema)
 
     @override
     def on_channel(
@@ -102,14 +109,19 @@ class MessagePredicateProcessor(InputProcessor):
         channel: Channel,
         schema: Schema | None,
     ) -> Action:
-        self._register(context.input.stream_id, channel, schema)
+        stream_id = context.input.stream_id
+        reader = self._register(stream_id, context.input_channel_id, channel, schema)
+        if reader is not None:
+            self._readers[(stream_id, channel.id)] = reader
         return Action.CONTINUE
 
-    def _register(self, stream_id: int, channel: Channel, schema: Schema | None) -> None:
-        self._known_channels.setdefault(stream_id, set()).add(channel.id)
+    def _register(
+        self, stream_id: int, input_channel_id: int, channel: Channel, schema: Schema | None
+    ) -> _MessageReader | None:
+        self._known_channels.setdefault(stream_id, set()).add(input_channel_id)
         paths = self.paths_by_topic.get(channel.topic)
         if paths is None:
-            return
+            return None
         self._registered_topics.add(channel.topic)
         if schema is None:
             raise ValueError(
@@ -125,10 +137,8 @@ class MessagePredicateProcessor(InputProcessor):
                 f"--where cannot decode topic {channel.topic!r} with "
                 f"{channel.message_encoding!r}/{schema.encoding!r}"
             )
-        self._decoders[(stream_id, channel.id)] = decoder
-        self._target_channels.setdefault(stream_id, set()).add(channel.id)
-        self._topics_by_channel[(stream_id, channel.id)] = channel.topic
-        key = (stream_id, schema.id, channel.topic)
+        self._target_channels.setdefault(stream_id, set()).add(input_channel_id)
+        key = (channel.topic, schema.name, schema.encoding, bytes(schema.data))
         if key not in self._validated:
             predicates = tuple(
                 MessagePredicate(each.source, parse_topic_path(each.source)) for each in paths
@@ -136,7 +146,7 @@ class MessagePredicateProcessor(InputProcessor):
             for predicate in predicates:
                 self._validate_path(predicate, schema, channel.topic)
             self._validated[key] = predicates
-        self._predicates[(stream_id, channel.id)] = self._validated[key]
+        return _MessageReader(channel.topic, decoder, self._validated[key])
 
     def _validate_path(
         self,
@@ -181,20 +191,18 @@ class MessagePredicateProcessor(InputProcessor):
 
     @override
     def on_message(self, context: MessageContext, message: Message) -> Iterable[Message]:
-        key = (context.input.stream_id, message.channel_id)
-        decoder = self._decoders.get(key)
-        if decoder is None:
+        reader = self._readers.get((context.input.stream_id, message.channel_id))
+        if reader is None:
             yield message
             return
-        decoded = decoder(message.data)
+        decoded = reader.decode(message.data)
         try:
             matched = any(
                 _result_matches(predicate.path, predicate.path.apply(decoded, self.variables))
-                for predicate in self._predicates[key]
+                for predicate in reader.predicates
             )
         except MessagePathError as exc:
-            topic = self._topics_by_channel[key]
-            raise MessagePathError(f"--where on {topic!r}: {exc}") from exc
+            raise MessagePathError(f"--where on {reader.topic!r}: {exc}") from exc
         if matched:
             yield message
 
