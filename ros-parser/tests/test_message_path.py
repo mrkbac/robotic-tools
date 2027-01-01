@@ -896,7 +896,7 @@ class TestErrorCases:
     def test_invalid_filter_syntax(self):
         """Test error for invalid filter syntax."""
         with pytest.raises(LarkError):
-            parse_message_path("/topic{field}")  # Missing operator and value
+            parse_message_path("/topic{field==}")  # Missing value
 
     def test_unknown_math_modifier_rejected_at_parse_time(self):
         with pytest.raises(MessagePathError, match="Unknown math modifier 'bogus'"):

@@ -11,6 +11,7 @@ from .expression import (
     Binary,
     Call,
     CurrentValue,
+    ExpressionFilter,
     ExpressionStep,
     Literal,
     PathRef,
@@ -83,6 +84,8 @@ _QUOTED_FUNCTION_RE = re.compile(r'"(?:[^"\\]|\\.)*"\.[A-Za-z0-9_-]+\(')
 _STRING_RE = re.compile(r"'((?:[^'\\]|\\.)*)'" + r'|"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _VARIABLE_RE = re.compile(r"\$([A-Za-z0-9_][A-Za-z0-9_-]*)")
 _SLICE_INDEX_RE = re.compile(r"[+-]?[0-9]+")
+_FILTER_END_RE = re.compile(r"\s*(?:[)}]|&&|\|\||(?:and|or)(?![A-Za-z0-9_-]))", re.IGNORECASE)
+_FILTER_FUNCTION_RE = re.compile(r"\.(?:@|[A-Za-z_][A-Za-z0-9_]*\()")
 _ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.DOTALL)
 _ESCAPES = {
     "b": "\b",
@@ -216,6 +219,7 @@ class _Parser:
         self._text = text
         self._pos = 0
         self._furthest = 0
+        self._is_in_filter = False  # where paths start at the element, without a topic
 
     def parse(self) -> MessagePath:
         text = self._text.strip()
@@ -359,6 +363,8 @@ class _Parser:
     # Paths
 
     def _path(self) -> Expression:
+        if self._is_in_filter:
+            return self._element_path()
         if self._peek() in {"`", '"'}:
             if _QUOTED_FUNCTION_RE.match(self._text, self._pos):
                 self._fail()
@@ -368,6 +374,12 @@ class _Parser:
         if self._peek() == "(":
             self._fail()
         return _with_steps(PathRef(topic, []), self._steps())
+
+    def _element_path(self) -> Expression:
+        """A path in a filter, like ``pose.x.abs()``, or ``.norm()`` of the element itself."""
+        if _FILTER_FUNCTION_RE.match(self._text, self._pos):
+            return _with_steps(PathRef("", []), self._steps())
+        return _with_steps(PathRef("", [FieldAccess(self._name())]), self._steps())
 
     def _steps(self) -> list[_Step]:
         """The fields, slices, filters and functions after a value."""
@@ -471,13 +483,45 @@ class _Parser:
         if (self._peek(2) != "!=" and self._accept("!") is not None) or self._is_filter_not():
             self._spaces()
             return CompoundFilter(op="not", children=[self._filter_not()])
+        start = self._pos
         if self._accept("(") is not None:
-            self._spaces()
-            expression = self._filter_or()
-            self._spaces()
-            self._require(")")
-            return expression
-        return self._comparison()
+            try:
+                self._spaces()
+                expression = self._filter_or()
+                self._spaces()
+                self._require(")")
+                self._require_filter_end()
+            except MessagePathSyntaxError:  # As in `(x - y).abs() < 1`
+                self._pos = start
+            else:
+                return expression
+            return self._expression_filter()
+        if _NUMBER_RE.match(self._text, self._pos):  # `{4 <= x}`
+            return self._expression_filter()
+        try:
+            comparison = self._comparison()
+            self._require_filter_end()
+        except MessagePathSyntaxError:
+            self._pos = start
+            return self._expression_filter()
+        return comparison
+
+    def _require_filter_end(self) -> None:
+        if _FILTER_END_RE.match(self._text, self._pos) is None:
+            self._fail()
+
+    def _expression_filter(self) -> ExpressionFilter:
+        """A condition with math or functions, or a field or function alone as a truth test."""
+        was_in_filter, self._is_in_filter = self._is_in_filter, True
+        try:
+            expression = self._logical_not()
+        finally:
+            self._is_in_filter = was_in_filter
+        if not (expression.is_condition or isinstance(expression, (PathRef, Steps, Call))):
+            self._fail()
+        if expression.has_stream():
+            raise MessagePathError("A filter cannot use a function over several messages")
+        return ExpressionFilter(expression)
 
     def _is_filter_not(self) -> bool:
         """Read ``not``, unless it is a field as in ``not == 1``."""
@@ -567,8 +611,22 @@ class _Parser:
             return Unary("not", self._logical_not())
         self._pos = start
         left = self._additive()
-        operator = self._spaced_operator(*_COMPARISONS)
+        if self._is_in_filter:
+            operator = self._filter_comparison()
+        else:
+            operator = self._spaced_operator(*_COMPARISONS)
         return left if operator is None else Binary(operator, left, self._additive())
+
+    def _filter_comparison(self) -> str | None:
+        """In filters, comparisons need no spaces around them."""
+        start = self._pos
+        self._spaces()
+        operator = self._accept(*_COMPARISONS)
+        if operator is None:
+            self._pos = start
+        else:
+            self._spaces()
+        return operator
 
     def _additive(self) -> Expression:
         return self._binary(("+", "-"), lambda: self._binary(("*", "/", "%"), self._unary))
@@ -588,10 +646,14 @@ class _Parser:
             return _with_steps(self._group(), self._steps())
         if next_char == "$":
             return _with_steps(VariableRef(self._variable().name), self._steps())
-        if next_char == "'" or (next_char == '"' and not self._is_quoted_topic()):
+        if next_char == "'" or (
+            next_char == '"' and (self._is_in_filter or not self._is_quoted_topic())
+        ):
             return _with_steps(Literal(self._string(is_strict=True)), self._steps())
         if self._accept("[") is not None:
             return _with_steps(ArrayLiteral(self._items("]", self._expression)), self._steps())
+        if self._is_in_filter and _FILTER_FUNCTION_RE.match(self._text, self._pos):
+            return self._path()
         if next_char.isdigit() or next_char == ".":
             return Literal(self._number())
         constant = self._match(_CONSTANT_RE)

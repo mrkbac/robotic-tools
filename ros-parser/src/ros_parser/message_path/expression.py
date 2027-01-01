@@ -15,6 +15,8 @@ from .models import (
     Action,
     ComparisonOperator,
     Expression,
+    FieldResolutionError,
+    FilterExpression,
     IncomparableError,
     MathModifier,
     MessagePathError,
@@ -255,6 +257,9 @@ class Steps(Expression):
 
     def children(self) -> Sequence[Expression]:
         return (self.expression,)
+
+    def replace_child(self, child: Expression, replacement: Expression) -> Expression:  # noqa: ARG002
+        return Steps(replacement, self.segments)
 
     def has_stream(self) -> bool:
         return self.expression.has_stream() or any(
@@ -553,3 +558,82 @@ class ExpressionStep(Action):
         source = ResolvedType(current_type, current_msgdef)
         result = self.expression.resolve(source, all_definitions)
         return result.type or _FLOAT64_TYPE, result.message_definition
+
+
+def _map_expression(
+    expression: Expression, function: Callable[[Expression], Expression]
+) -> Expression:
+    """A copy with each part replaced by ``function(part)``, the inner ones first."""
+    for child in expression.children():
+        mapped = _map_expression(child, function)
+        if mapped is not child:
+            expression = expression.replace_child(child, mapped)
+    return function(expression)
+
+
+def _split_reducer(expression: Expression) -> tuple[Expression, Sequence[PathSegment]] | None:
+    """``x.max().abs()`` as ``x`` and ``[max(), abs()]``, if there is such a function."""
+    if not isinstance(expression, (PathRef, Steps)):
+        return None
+    for index, segment in enumerate(expression.segments):
+        if isinstance(segment, MathModifier) and segment.is_number_reducer:
+            before = replace(expression, segments=expression.segments[:index])
+            return before, expression.segments[index:]
+    return None
+
+
+@dataclass
+class ExpressionFilter(FilterExpression):
+    """A condition of fields and functions of the element, or one of them alone as a truth test.
+
+    Its paths start at the element: ``{.norm() < 20}``, ``{t - t.min() < 0.1}``, ``{is_active}``.
+    """
+
+    expression: Expression
+
+    def evaluate(self, obj: Any, variables: MessagePathVariables) -> bool:
+        result = self.expression.evaluate(obj, variables)
+        is_list = isinstance(result, _ARRAY_TYPES)
+        if result is None or result is _MISSING or (is_list and self.expression.is_condition):
+            raise FieldResolutionError("The filter has no value to test")
+        if isinstance(result, (bool, str)):
+            return bool(result)
+        return _truth(result) is not False
+
+    @property
+    def uses_list(self) -> bool:
+        found = False
+
+        def visit(part: Expression) -> Expression:
+            nonlocal found
+            found = found or _split_reducer(part) is not None
+            return part
+
+        _map_expression(self.expression, visit)
+        return found
+
+    def bind(self, values: Any, variables: MessagePathVariables) -> FilterExpression:
+        def reduce(part: Expression) -> Expression:
+            split = _split_reducer(part)
+            if split is None:
+                return part
+            inner, (reducer, *steps) = split
+            numbers = [inner.evaluate(value, variables) for value in values]
+            numbers = [each for each in numbers if each is not None and each is not _MISSING]
+            if not numbers or not all(map(_is_number, numbers)):
+                return part  # Each element has a list of its own
+            return Steps(Literal(reducer.apply(numbers, variables)), steps)
+
+        return ExpressionFilter(_map_expression(self.expression, reduce))
+
+    def validate(self, element: ResolvedType, all_definitions: Definitions) -> None:
+        def reduce(part: Expression) -> Expression:
+            split = _split_reducer(part)
+            if split is None:
+                return part
+            inner, (_, *steps) = split
+            type_ = inner.resolve(element, all_definitions).type
+            is_number = type_ is not None and _value_family(type_) == "number"
+            return Steps(Literal(0.0), steps) if is_number else part
+
+        _map_expression(self.expression, reduce).resolve(element, all_definitions)

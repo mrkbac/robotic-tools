@@ -352,7 +352,6 @@ def test_euler_angles_orders_differ() -> None:
         "/a.x + and",
         "/a.x.",
         "/a.x[1",
-        "/a.x{y}",
         "/a.x{y==}",
         "/a.x{in []}",
         "abs()",

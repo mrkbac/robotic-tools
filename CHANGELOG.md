@@ -27,6 +27,10 @@ User-facing notes for releases.
     is `[0]`. `[2:2]` gives the value instead of a list with one value.
   - `.@round` rounds halves up, so `2.5` becomes `3`. `.@div(0)` is infinite, and `.@sqrt` and `.@log`
     give NaN outside their range, instead of an error.
+- Functions of a list need no brackets after a slice: `/detections.objects[:]{score > 0.5}.length()` counts the
+  matches, and `/detections.objects[:].score.max()` is the highest score.
+- Filters can have functions and math, compare with the whole list, and test a field alone:
+  `{pose.position.norm() < 20}`, `{score == score.max()}`, `{is_visible}`.
 - A path that cannot be read raises `MessagePathSyntaxError`, which is both a `MessagePathError` and a `LarkError`.
 
 ## pymcap-cli 0.38.0, mcap-codec-support 0.21.0, mcap-ros2-support-fast 0.10.0, small-mcap 0.19.0, robo-ws-bridge 0.15.0, ros-parser 0.11.0, pointcloud2 0.9.0, pureini 0.12.0
