@@ -270,9 +270,9 @@ r"""
 MessagePathSpec.
 
 Relative MessagePath starting with '.' or '{' and ending in a predicate filter, e.g.
-'.linear_acceleration.@norm{<=30}'.
+'.linear_acceleration.@norm{<=30}', or being a condition, e.g. '.temperature < 85'.
 
-pattern: ^[.{].*\}\s*$
+pattern: ^[.{].*(\}\s*|\s(==|!=|<=?|>=?)\s.*|\.(contains|starts_with|ends_with|bool)\(.*\)\s*)$
 """
 
 
@@ -727,7 +727,8 @@ ValueRuleSpec = Union["MessagePathSpec", "ValueRuleMappingSpec"]
 r"""
 ValueRuleSpec.
 
-A relative MessagePath ending in a predicate filter, or a mapping with explicit bounds.
+A relative MessagePath ending in a predicate filter or being a condition, or a mapping with
+explicit bounds.
 
 Aggregation type: oneOf
 """

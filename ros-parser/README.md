@@ -12,7 +12,7 @@ uv add ros-parser
 
 - **ros1_msg**: Parses ROS1 message definition files (.msg)
 - **ros2_msg**: Parses ROS2 message definition files (.msg)
-- **message_path**: Parses Foxglove message path syntax for data access and filtering
+- **message_path**: Parses Foxglove message paths (FoxQL) for data access and filtering
 
 ## Usage
 
@@ -67,9 +67,8 @@ The project uses Lark to generate standalone parsers from grammar files. If you 
 uv run _generate_standalone.py \
   src/ros_parser/ros1_msg/grammar.lark \
   src/ros_parser/ros2_msg/grammar.lark \
-  src/ros_parser/message_path/grammar.lark \
   --output-dir src/ros_parser \
   --lexer contextual
 ```
 
-For more details on the message path syntax, see [src/ros_parser/message_path/README.md](src/ros_parser/message_path/README.md).
+`message_path` has a hand-written parser. For more details on the message path syntax, see [src/ros_parser/message_path/README.md](src/ros_parser/message_path/README.md).

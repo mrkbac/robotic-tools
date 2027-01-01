@@ -308,7 +308,7 @@
     },
     "ValueRuleSpec": {
       "title": "ValueRuleSpec",
-      "description": "A relative MessagePath ending in a predicate filter, or a mapping with explicit bounds.",
+      "description": "A relative MessagePath ending in a predicate filter or being a condition, or a mapping with explicit bounds.",
       "oneOf": [
         {
           "$ref": "#/definitions/MessagePathSpec"
@@ -320,9 +320,9 @@
     },
     "MessagePathSpec": {
       "title": "MessagePathSpec",
-      "description": "Relative MessagePath starting with '.' or '{' and ending in a predicate filter, e.g. '.linear_acceleration.@norm{<=30}'.",
+      "description": "Relative MessagePath starting with '.' or '{' and ending in a predicate filter, e.g. '.linear_acceleration.@norm{<=30}', or being a condition, e.g. '.temperature < 85'.",
       "type": "string",
-      "pattern": "^[.{].*\\}\\s*$"
+      "pattern": "^[.{].*(\\}\\s*|\\s(==|!=|<=?|>=?)\\s.*|\\.(contains|starts_with|ends_with|bool)\\(.*\\)\\s*)$"
     },
     "ValueRuleMappingSpec": {
       "title": "ValueRuleMappingSpec",

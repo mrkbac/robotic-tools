@@ -1,10 +1,23 @@
-"""Message path parser for Foxglove message path syntax."""
+"""Parser for FoxQL, Foxglove's message path syntax, and our additions to it."""
+
+from __future__ import annotations
 
 import re
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypeVar
 
-from .._lark_standalone_runtime import Token, Transformer
-from ._standalone_parser import Lark_StandAlone
+from .expression import (
+    ArrayLiteral,
+    Binary,
+    Call,
+    CurrentValue,
+    ExpressionStep,
+    Literal,
+    PathRef,
+    Steps,
+    Unary,
+    VariableRef,
+)
 from .models import (
     _MODIFIERS,
     _STREAM_REDUCERS,
@@ -14,9 +27,9 @@ from .models import (
     Comparison,
     ComparisonOperator,
     CompoundFilter,
-    CurrentFilterValue,
     CurrentValueComparison,
     CurrentValueInExpression,
+    Expression,
     FieldAccess,
     Filter,
     FilterExpression,
@@ -26,209 +39,622 @@ from .models import (
     MathModifier,
     MessagePath,
     MessagePathError,
+    MessagePathSyntaxError,
     ModifierArgument,
     ModifierFieldRef,
+    PathSegment,
     StreamModifier,
     Variable,
 )
 
-_STRING_ESCAPE_RE = re.compile(r"\\(['\"ntr\\])")
-_STRING_ESCAPES = {"'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+_T = TypeVar("_T")
+
+_COMPARISONS = ("==", "!=", ">=", "<=", ">", "<")
+_KEYWORDS = {"true", "false", "null", "and", "or", "not"}
+
+# Functions of several values, without a first one that the others change
+_PREFIX_FUNCTIONS = {"array", "atan2", "hypot", "concat"}
+
+# Functions whose arguments are values. In others, a bare name is a field of the input.
+_VALUE_FUNCTIONS = _PREFIX_FUNCTIONS | {
+    *("add", "sub", "mul", "div", "gradient", "contains", "starts_with", "ends_with")
+}
+
+_DIGITS = r"[0-9](?:_?[0-9])*"
+_DECIMAL = r"(?:0|[1-9](?:_?[0-9])*)"
+_INTEGER_RE = re.compile(
+    r"0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*"
+)
+_NUMBER_RE = re.compile(
+    rf"(?:{_DECIMAL}?\.{_DIGITS}|{_DECIMAL})(?:[eE][+-]?{_DIGITS})?(?![A-Za-z0-9_.])"
+)
+_OLD_INTEGER_RE = re.compile(r"0[0-9]+(?![A-Za-z0-9_.])")
+_SPACES_RE = re.compile(r"\s*")
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_-])")
+_CALL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?=\()")
+_TOPIC_RE = re.compile(r"/?[A-Za-z0-9_][A-Za-z0-9_/-]*|/-[A-Za-z0-9_/-]*")
+_BACKTICK_RE = re.compile(r"`((?:[^`]|``)+)`")
+_QUOTED_NAME_RE = re.compile(r'"((?:[^"\\]|\\["\\])+)"')
+_QUOTED_FUNCTION_RE = re.compile(r'"(?:[^"\\]|\\.)*"\.[A-Za-z0-9_-]+\(')
+_STRING_RE = re.compile(r"'((?:[^'\\]|\\.)*)'" + r'|"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_VARIABLE_RE = re.compile(r"\$([A-Za-z0-9_][A-Za-z0-9_-]*)")
+_SLICE_INDEX_RE = re.compile(r"[+-]?[0-9]+")
+_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.DOTALL)
+_ESCAPES = {
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "\\": "\\",
+    "/": "/",
+    "'": "'",
+    '"': '"',
+}
 
 
-def _check_math_operation(operation: str) -> None:
-    if operation in _MODIFIERS:
-        return
-    if operation in _STREAM_TRANSFORMS or operation in _STREAM_REDUCERS:
+@dataclass
+class _ExpressionCall:
+    """A call like ``.sub(/a.x)``, whose arguments read the message and not its input."""
+
+    name: str
+    args: list[Expression]
+
+
+_Step: TypeAlias = PathSegment | _ExpressionCall
+
+
+def _create_legacy_modifier(name: str, arguments: list[ModifierArgument]) -> PathSegment:
+    if name in _MODIFIERS:
+        return MathModifier(operation=name, arguments=arguments)
+    if name in _STREAM_TRANSFORMS and not arguments:
+        return StreamModifier(operation=name)
+    raise _create_unknown_error(name)
+
+
+def _create_unknown_error(name: str) -> MessagePathError:
+    hint = (
+        f"; over all messages it is '.@@{name}'"
+        if name in _STREAM_REDUCERS | _STREAM_TRANSFORMS
+        else ""
+    )
+    return MessagePathError(f"Unknown math modifier '{name}'{hint}")
+
+
+def _create_call(name: str, args: list[ModifierArgument | Expression]) -> _Step:
+    """``.name(args)``, as a segment if no argument reads the message."""
+    if name not in _MODIFIERS and (name not in _STREAM_TRANSFORMS or args):
+        raise _create_unknown_error(name)
+    if name not in _MODIFIERS:
+        return StreamModifier(operation=name)
+    constants: list[ModifierArgument] = [arg for arg in args if not isinstance(arg, Expression)]
+    if len(constants) == len(args):
+        return MathModifier(operation=name, arguments=constants, is_call=True)
+    return _ExpressionCall(
+        name,
+        [arg if isinstance(arg, Expression) else _argument_to_expression(arg) for arg in args],
+    )
+
+
+def _argument_to_expression(arg: ModifierArgument) -> Expression:
+    if isinstance(arg, Variable):
+        return VariableRef(arg.name)
+    if isinstance(arg, ModifierFieldRef):
         raise MessagePathError(
-            f"Unknown math modifier '{operation}'; "
-            f"cross-message operations use '@@' (e.g. '.@@{operation}')"
+            f"Field '{arg.field_path}' cannot be combined with an argument that has a topic"
         )
-    raise MessagePathError(f"Unknown math modifier '{operation}'")
+    return Literal(arg)
 
 
-class MessagePathTransformer(Transformer[Token, MessagePath]):
-    """Transforms Lark parse tree into message path data structures."""
+def _expression_to_argument(expression: Expression) -> ModifierArgument | Expression:
+    """The constant that ``expression`` is, or itself."""
+    if isinstance(expression, Literal):
+        return expression.value
+    if isinstance(expression, VariableRef):
+        return Variable(expression.name)
+    if isinstance(expression, Unary) and expression.op == "-":
+        value = _expression_to_argument(expression.operand)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return -value
+    return expression
 
-    def message_path(self, items: list[Any]) -> MessagePath:
-        """Build MessagePath from topic and segments."""
-        topic = items[0]
-        segments = items[1:]
-        return MessagePath(topic=topic, segments=segments)
 
-    def topic_ref(self, items: list[Token]) -> str:
-        """Extract topic name - supports hierarchical topic paths."""
-        # Join all identifiers with slashes to reconstruct full topic path
-        return "/" + "/".join(str(item) for item in items)
+def _with_steps(value: Expression, steps: list[_Step]) -> Expression:
+    """``value`` with ``steps`` after it."""
+    for step in steps:
+        if isinstance(step, _ExpressionCall):
+            value = Call(step.name, [value, *step.args])
+        elif isinstance(value, (PathRef, Steps)):
+            value = replace(value, segments=[*value.segments, step])
+        else:
+            value = Steps(value, [step])
+    return value
 
-    def field_access(self, items: list[Token]) -> FieldAccess:
-        """Build FieldAccess from field name."""
-        field_name = str(items[0])
-        return FieldAccess(field_name=field_name)
 
-    def array_index(self, items: list[Any]) -> ArrayIndex:
-        """Build ArrayIndex from index value."""
-        index = items[0]
-        # Handle Token or Variable
-        if isinstance(index, Variable):
-            return ArrayIndex(index=index)
-        # It's a Token with integer
-        return ArrayIndex(index=int(index))
+def _create_message_path(expression: Expression) -> MessagePath:
+    topics = {path.topic for path in expression.paths()}
+    if len(topics) > 1:
+        raise MessagePathError(
+            f"An expression can only use one topic, not {', '.join(sorted(topics))}"
+        )
+    topic = next(iter(topics), "")
+    root, segments = _split_stream(expression)
+    if isinstance(root, PathRef):
+        return MessagePath(topic, [*root.segments, *segments])
+    return MessagePath(topic, segments, root)
 
-    def slice_both(self, items: list[Any]) -> ArraySlice:
-        """Handle [start:end] slice."""
-        start = items[0]
-        end = items[1]
-        return ArraySlice(start=start, end=end)
 
-    def slice_start_only(self, items: list[Any]) -> ArraySlice:
-        """Handle [start:] slice."""
-        start = items[0]
-        return ArraySlice(start=start, end=None)
+def _split_stream(expression: Expression) -> tuple[Expression, list[PathSegment]]:
+    """What to evaluate per message, and the segments from the first over several messages on."""
+    if isinstance(expression, PathRef):
+        return expression, []
+    if isinstance(expression, Steps):
+        root, segments = _split_stream(expression.expression)
+        return root, [*segments, *expression.segments]
+    streams = [child for child in expression.children() if child.has_stream()]
+    if not streams:
+        return expression, []
+    if len(streams) > 1 or any(
+        True for child in expression.children() if child is not streams[0] for _ in child.paths()
+    ):
+        raise MessagePathError(
+            "A function over several messages can only be combined with constants, "
+            "not with other fields"
+        )
+    root, segments = _split_stream(streams[0])
+    return root, [*segments, ExpressionStep(expression.replace_child(streams[0], CurrentValue()))]
 
-    def slice_end_only(self, items: list[Any]) -> ArraySlice:
-        """Handle [:end] slice."""
-        end = items[0]
-        return ArraySlice(start=None, end=end)
 
-    def slice_all(self, items: list[Any]) -> ArraySlice:  # noqa: ARG002
-        """Handle [:] slice."""
-        return ArraySlice(start=None, end=None)
+class _Parser:
+    """Recursive descent with one method per rule."""
 
-    def slice_value(self, items: list[Any]) -> int | Variable:
-        """Return slice value (int or Variable)."""
-        item = items[0]
-        if isinstance(item, Variable):
-            return item
-        return int(item)
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._pos = 0
+        self._furthest = 0
 
-    def filter(self, items: list[Any]) -> Filter:
-        """Build Filter from a filter expression."""
-        return Filter(expression=items[0])
+    def parse(self) -> MessagePath:
+        text = self._text.strip()
+        is_constant = text.lower() in _KEYWORDS or any(
+            regex.fullmatch(text) for regex in (_INTEGER_RE, _NUMBER_RE)
+        )
+        # Alone, a path may have a topic that is something else in an expression: `2d/scan.x`
+        rules = (self._expression,) if is_constant else (self._path, self._expression)
+        for rule in rules:
+            self._pos = 0
+            try:
+                self._spaces()
+                expression = rule()
+                self._spaces()
+                if self._pos < len(self._text):
+                    self._fail()
+                return _create_message_path(expression)
+            except MessagePathSyntaxError:
+                continue
+            except RecursionError:
+                break
+        raise MessagePathSyntaxError(
+            f"Cannot read message path at position {self._furthest + 1}: {self._text!r}"
+        )
 
-    def or_expr(self, items: list[FilterExpression]) -> CompoundFilter:
-        """Build OR compound filter."""
-        return CompoundFilter(op="or", children=items)
+    # Reading text
 
-    def and_expr(self, items: list[FilterExpression]) -> CompoundFilter:
-        """Build AND compound filter."""
-        return CompoundFilter(op="and", children=items)
+    def _fail(self) -> NoReturn:
+        """Record how far the text makes sense, and give up the rule."""
+        self._furthest = max(self._furthest, self._pos)
+        raise MessagePathSyntaxError
 
-    def not_filter(self, items: list[FilterExpression]) -> CompoundFilter:
-        """Build NOT compound filter."""
-        return CompoundFilter(op="not", children=[items[0]])
+    def _match(self, regex: re.Pattern[str]) -> re.Match[str] | None:
+        match = regex.match(self._text, self._pos)
+        if match is not None:
+            self._pos = match.end()
+        return match
 
-    def comparison(self, items: list[Any]) -> Comparison:
-        """Build Comparison from field path, operator, and value."""
-        field_path: str = items[0]
-        operator = ComparisonOperator(str(items[1]))
-        value: FilterValue = items[2]
-        return Comparison(field_path=field_path, operator=operator, value=value)
+    def _require_match(self, regex: re.Pattern[str]) -> re.Match[str]:
+        match = self._match(regex)
+        if match is None:
+            self._fail()
+        return match
 
-    def current_value_comparison(self, items: list[Any]) -> CurrentValueComparison:
-        """Build a comparison against the scalar currently flowing through the path."""
-        operator = ComparisonOperator(str(items[0]))
-        value: CurrentFilterValue = items[1]
-        return CurrentValueComparison(operator=operator, value=value)
+    def _spaces(self) -> bool:
+        """Skip spaces, and tell whether there were any."""
+        return bool(self._require_match(_SPACES_RE)[0])
 
-    def current_value_in_expr(self, items: list[CurrentFilterValue]) -> CurrentValueInExpression:
-        """Build a membership test against the current scalar value."""
-        return CurrentValueInExpression(values=items)
+    def _peek(self, length: int = 1) -> str:
+        return self._text[self._pos : self._pos + length]
 
-    def in_expr(self, items: list[Any]) -> InExpression:
-        """Build InExpression from field path and list of values."""
-        field_path: str = items[0]
-        values: list[FilterValue] = items[1:]
-        return InExpression(field_path=field_path, values=values)
+    def _accept(self, *options: str) -> str | None:
+        """Read the first of ``options`` that is here."""
+        for option in options:
+            if self._text.startswith(option, self._pos):
+                self._pos += len(option)
+                return option
+        self._furthest = max(self._furthest, self._pos)
+        return None
 
-    def filter_literal(self, items: list[Any]) -> FilterValue:
-        """Pass through a literal filter value."""
-        return items[0]
+    def _require(self, option: str) -> None:
+        if self._accept(option) is None:
+            self._fail()
 
-    def filter_field_ref(self, items: list[Any]) -> FilterFieldRef:
-        """Build a field reference for cross-field comparison."""
-        return FilterFieldRef(field_path=items[0])
+    def _keyword(self, word: str) -> bool:
+        """Read ``word`` in any case, if it is a whole word."""
+        match = _WORD_RE.match(self._text, self._pos)
+        if match is None or match[0].lower() != word:
+            return False
+        self._pos = match.end()
+        return True
 
-    def field_path(self, items: list[Token]) -> str:
-        """Build field path string from identifiers."""
-        return ".".join(str(item) for item in items)
+    def _spaced_operator(self, *operators: str) -> str | None:
+        """Read an operator with spaces around it, as ``-`` and ``/`` are also part of names."""
+        start = self._pos
+        if self._spaces():
+            for operator in operators:
+                found = (
+                    self._keyword(operator)
+                    if operator in _KEYWORDS
+                    else self._accept(operator) is not None
+                )
+                if found and self._spaces():
+                    return operator
+                if found:
+                    self._furthest = max(self._furthest, self._pos)
+                    break
+        self._pos = start
+        return None
 
-    def modifier_field_ref(self, items: list[str]) -> ModifierFieldRef:
-        """Build a field reference resolved against the modifier input object."""
-        return ModifierFieldRef(field_path=items[0])
-
-    def math_modifier_with_args(self, items: list[Any]) -> MathModifier:
-        """Build MathModifier with arguments from parsed tokens."""
-        operation = str(items[0])  # IDENTIFIER token
-        _check_math_operation(operation)
-        # items[1] is the list of arguments from modifier_args
-        arguments = items[1] if len(items) > 1 else []
-        return MathModifier(operation=operation, arguments=arguments)
-
-    def math_modifier_no_args(self, items: list[Any]) -> MathModifier:
-        """Build MathModifier without arguments from parsed tokens."""
-        operation = str(items[0])  # IDENTIFIER token
-        _check_math_operation(operation)
-        return MathModifier(operation=operation, arguments=[])
-
-    def stream_modifier(self, items: list[Any]) -> StreamModifier:
-        """Build a cross-message stream modifier."""
-        operation = str(items[0])
-        if operation not in _STREAM_TRANSFORMS and operation not in _STREAM_REDUCERS:
-            raise MessagePathError(f"Unknown stream modifier '{operation}'")
-        return StreamModifier(operation=operation)
-
-    def modifier_args(self, items: list[ModifierArgument]) -> list[ModifierArgument]:
-        """Collect all modifier arguments into a flat list."""
+    def _items(self, close: str, item: Callable[[], _T]) -> list[_T]:
+        """Items with commas in between, and maybe one at the end."""
+        items: list[_T] = []
+        self._spaces()
+        while self._accept(close) is None:
+            items.append(item())
+            self._spaces()
+            if self._accept(",") is None:
+                self._require(close)
+                break
+            self._spaces()
         return items
 
-    def variable(self, items: list[Token]) -> Variable:
-        """Build Variable from name."""
-        name = str(items[0])
-        return Variable(name=name)
+    # Names and values
 
-    def BOOLEAN(self, token: Token) -> bool:  # noqa: N802
-        """Transform BOOLEAN terminal."""
-        return str(token) == "true"
+    def _name(self) -> str:
+        backticks = self._match(_BACKTICK_RE)
+        if backticks is not None:
+            return backticks[1].replace("``", "`")
+        quoted = self._match(_QUOTED_NAME_RE)
+        if quoted is not None:
+            return re.sub(r"\\(.)", r"\1", quoted[1])
+        return self._require_match(_NAME_RE)[0]
 
-    def SIGNED_NUMBER(self, token: Token) -> int | float:  # noqa: N802
-        """Transform SIGNED_NUMBER terminal."""
-        s = str(token)
-        if "." in s or "e" in s.lower():
-            return float(s)
-        return int(s)
+    def _variable(self) -> Variable:
+        return Variable(self._require_match(_VARIABLE_RE)[1])
 
-    def STRING(self, token: Token) -> str:  # noqa: N802
-        """Transform STRING terminal."""
-        return self._parse_string(str(token))
+    def _number(self) -> int | float:
+        integer = self._match(_INTEGER_RE)
+        if integer is not None:
+            return int(integer[0], 0)
+        text = self._require_match(_NUMBER_RE)[0].replace("_", "")
+        return int(text) if text.isdigit() else float(text)
 
-    def IDENTIFIER(self, token: Token) -> str:  # noqa: N802
-        """Transform IDENTIFIER terminal."""
-        return str(token)
+    def _string(self, *, is_strict: bool) -> str:
+        """A text in quotes. Outside of filters, only the escapes of JSON are valid."""
+        start = self._pos
+        match = self._require_match(_STRING_RE)
+        text = match[1] if match[1] is not None else match[2]
 
-    def _parse_string(self, s: str) -> str:
-        """Parse string literal, removing quotes and handling escapes."""
-        # Remove surrounding quotes
-        if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
-            s = s[1:-1]
-        return _STRING_ESCAPE_RE.sub(lambda m: _STRING_ESCAPES[m.group(1)], s)
+        def unescape(escape: re.Match[str]) -> str:
+            if escape[1] is not None:
+                return chr(int(escape[1], 16))
+            if is_strict and escape[2] not in _ESCAPES:
+                self._pos = start + 1 + escape.start()
+                self._fail()
+            return _ESCAPES.get(escape[2], escape[0])
+
+        return _ESCAPE_RE.sub(unescape, text)
+
+    # Paths
+
+    def _path(self) -> Expression:
+        if self._peek() in {"`", '"'}:
+            if _QUOTED_FUNCTION_RE.match(self._text, self._pos):
+                self._fail()
+            topic = self._name()
+        else:
+            topic = self._require_match(_TOPIC_RE)[0]
+        if self._peek() == "(":
+            self._fail()
+        return _with_steps(PathRef(topic, []), self._steps())
+
+    def _steps(self) -> list[_Step]:
+        """The fields, slices, filters and functions after a value."""
+        steps: list[_Step] = []
+        while True:
+            start = self._pos
+            self._spaces()
+            if self._accept("[") is not None:
+                steps.append(self._slice())
+            elif self._accept("{") is not None:
+                steps.append(self._filter())
+            elif self._accept(".@@") is not None:
+                steps.append(self._stream_modifier())
+            elif self._accept(".@") is not None:
+                steps.append(self._legacy_modifier())
+            elif self._accept(".") is not None:
+                steps.append(self._field_or_call())
+            else:
+                self._pos = start
+                return steps
+
+    def _field_or_call(self) -> _Step:
+        name = self._match(_CALL_RE)
+        return FieldAccess(self._name()) if name is None else self._call(name[0])
+
+    def _call(self, name: str) -> _Step:
+        self._require("(")
+        return _create_call(name, self._items(")", lambda: self._argument(name)))
+
+    def _argument(self, name: str) -> ModifierArgument | Expression:
+        start = self._pos
+        if name not in _VALUE_FUNCTIONS and self._match(_WORD_RE) is not None:
+            self._pos = start
+            return ModifierFieldRef(self._field_path())
+        return _expression_to_argument(self._expression())
+
+    def _legacy_modifier(self) -> PathSegment:
+        name = self._require_match(_NAME_RE)[0]
+        arguments: list[ModifierArgument] = []
+        if self._accept("(") is not None:
+            arguments = self._items(")", self._legacy_argument)
+        return _create_legacy_modifier(name, arguments)
+
+    def _legacy_argument(self) -> ModifierArgument:
+        next_char = self._peek()
+        if next_char == "$":
+            return self._variable()
+        if next_char in {"'", '"'}:
+            return self._string(is_strict=False)
+        if _WORD_RE.match(self._text, self._pos):
+            return ModifierFieldRef(self._field_path())
+        return self._signed_number()
+
+    def _stream_modifier(self) -> StreamModifier:
+        name = self._require_match(_NAME_RE)[0]
+        if name not in _STREAM_TRANSFORMS and name not in _STREAM_REDUCERS:
+            raise MessagePathError(f"Unknown stream modifier '{name}'")
+        return StreamModifier(operation=name)
+
+    def _slice(self) -> PathSegment:
+        self._spaces()
+        start = self._slice_index()
+        self._spaces()
+        if self._accept("]") is not None and start is not None:
+            return ArrayIndex(index=start)
+        self._require(":")
+        self._spaces()
+        end = self._slice_index()
+        self._spaces()
+        self._require("]")
+        return ArraySlice(start=start, end=end)
+
+    def _slice_index(self) -> int | Variable | None:
+        if self._peek() == "$":
+            return self._variable()
+        index = self._match(_SLICE_INDEX_RE)
+        return None if index is None else int(index[0])
+
+    # Filters
+
+    def _filter(self) -> Filter:
+        self._spaces()
+        expression = self._filter_or()
+        self._spaces()
+        self._require("}")
+        return Filter(expression=expression)
+
+    def _filter_or(self) -> FilterExpression:
+        children = [self._filter_and()]
+        while self._filter_operator("||", "or"):
+            children.append(self._filter_and())
+        return children[0] if len(children) == 1 else CompoundFilter(op="or", children=children)
+
+    def _filter_and(self) -> FilterExpression:
+        children = [self._filter_not()]
+        while self._filter_operator("&&", "and"):
+            children.append(self._filter_not())
+        return children[0] if len(children) == 1 else CompoundFilter(op="and", children=children)
+
+    def _filter_operator(self, symbol: str, word: str) -> bool:
+        self._spaces()
+        is_found = self._accept(symbol) is not None or self._keyword(word)
+        self._spaces()
+        return is_found
+
+    def _filter_not(self) -> FilterExpression:
+        if (self._peek(2) != "!=" and self._accept("!") is not None) or self._is_filter_not():
+            self._spaces()
+            return CompoundFilter(op="not", children=[self._filter_not()])
+        if self._accept("(") is not None:
+            self._spaces()
+            expression = self._filter_or()
+            self._spaces()
+            self._require(")")
+            return expression
+        return self._comparison()
+
+    def _is_filter_not(self) -> bool:
+        """Read ``not``, unless it is a field as in ``not == 1``."""
+        start = self._pos
+        if self._keyword("not") and self._spaces() and self._peek() not in {"=", "!", "<", ">"}:
+            return True
+        self._pos = start
+        return False
+
+    def _comparison(self) -> FilterExpression:
+        if self._is_in_list():
+            return CurrentValueInExpression(values=self._items("]", self._current_filter_value))
+        operator = self._accept(*_COMPARISONS)
+        if operator is not None:
+            self._spaces()
+            return CurrentValueComparison(
+                operator=ComparisonOperator(operator), value=self._current_filter_value()
+            )
+        field_path = self._field_path()
+        self._spaces()
+        if self._is_in_list():
+            return InExpression(field_path=field_path, values=self._items("]", self._filter_value))
+        operator = self._accept(*_COMPARISONS)
+        if operator is None:
+            self._fail()
+        self._spaces()
+        return Comparison(
+            field_path=field_path,
+            operator=ComparisonOperator(operator),
+            value=self._filter_value(),
+        )
+
+    def _is_in_list(self) -> bool:
+        return self._match(_IN_LIST_RE) is not None
+
+    def _field_path(self) -> str:
+        """A path like ``a.b``; names with other characters are in backticks."""
+        names = [self._name()]
+        while self._accept(".") is not None:
+            names.append(self._name())
+        return ".".join(
+            name if _NAME_RE.fullmatch(name) else "`" + name.replace("`", "``") + "`"
+            for name in names
+        )
+
+    def _filter_value(self) -> FilterValue:
+        is_field = self._peek() == "`" or (
+            _WORD_RE.match(self._text, self._pos) and not self._is_constant_word()
+        )
+        return FilterFieldRef(self._field_path()) if is_field else self._current_filter_value()
+
+    def _is_constant_word(self) -> bool:
+        return _CONSTANT_RE.match(self._text, self._pos) is not None
+
+    def _current_filter_value(self) -> bool | int | float | str | Variable | None:
+        next_char = self._peek()
+        if next_char == "$":
+            return self._variable()
+        if next_char in {"'", '"'}:
+            return self._string(is_strict=False)
+        constant = self._match(_CONSTANT_RE)
+        if constant is not None:
+            word = constant[0].lower()
+            return None if word == "null" else word == "true"
+        return self._signed_number()
+
+    def _signed_number(self) -> int | float:
+        sign = -1 if self._accept("-", "+") == "-" else 1
+        old = self._match(_OLD_INTEGER_RE)  # `007`, which only older filters have
+        return sign * (self._number() if old is None else int(old[0]))
+
+    # Expressions
+
+    def _expression(self) -> Expression:
+        return self._binary(("or",), lambda: self._binary(("and",), self._logical_not))
+
+    def _binary(self, operators: tuple[str, ...], operand: Callable[[], Expression]) -> Expression:
+        left = operand()
+        while (operator := self._spaced_operator(*operators)) is not None:
+            left = Binary(operator, left, operand())
+        return left
+
+    def _logical_not(self) -> Expression:
+        """``not`` binds looser than comparisons: ``not /a.x == 1`` is ``not (/a.x == 1)``."""
+        start = self._pos
+        if self._keyword("not") and self._spaces():
+            return Unary("not", self._logical_not())
+        self._pos = start
+        left = self._additive()
+        operator = self._spaced_operator(*_COMPARISONS)
+        return left if operator is None else Binary(operator, left, self._additive())
+
+    def _additive(self) -> Expression:
+        return self._binary(("+", "-"), lambda: self._binary(("*", "/", "%"), self._unary))
+
+    def _unary(self) -> Expression:
+        """``-2 ** x`` is ``-(2 ** x)``; the exponent may be negative: ``2 ** -1``."""
+        sign = self._accept("-", "+")
+        if sign is not None:
+            self._spaces()
+            return Unary(sign, self._unary())
+        base = self._primary()
+        return base if self._spaced_operator("**") is None else Binary("**", base, self._unary())
+
+    def _primary(self) -> Expression:
+        next_char = self._peek()
+        if next_char == "(":
+            return _with_steps(self._group(), self._steps())
+        if next_char == "$":
+            return _with_steps(VariableRef(self._variable().name), self._steps())
+        if next_char == "'" or (next_char == '"' and not self._is_quoted_topic()):
+            return _with_steps(Literal(self._string(is_strict=True)), self._steps())
+        if self._accept("[") is not None:
+            return _with_steps(ArrayLiteral(self._items("]", self._expression)), self._steps())
+        if next_char.isdigit() or next_char == ".":
+            return Literal(self._number())
+        constant = self._match(_CONSTANT_RE)
+        if constant is not None:
+            word = constant[0].lower()
+            return Literal(None if word == "null" else word == "true")
+        name = self._match(_CALL_RE)
+        if name is not None:
+            return _with_steps(self._prefix_call(name[0]), self._steps())
+        if _WORD_RE.match(self._text, self._pos) and any(map(self._keyword, _KEYWORDS)):
+            self._fail()
+        return self._path()
+
+    def _is_quoted_topic(self) -> bool:
+        """``"/my topic".x``: a topic in quotes needs a field, else it is a text."""
+        return (
+            _QUOTED_FUNCTION_RE.match(self._text, self._pos) is None
+            and _QUOTED_TOPIC_RE.match(self._text, self._pos) is not None
+        )
+
+    def _group(self) -> Expression:
+        self._require("(")
+        self._spaces()
+        expression = self._expression()
+        self._spaces()
+        self._require(")")
+        return expression
+
+    def _prefix_call(self, name: str) -> Expression:
+        """``atan2(y, x)``, or ``abs(x)``, which is ``(x).abs()``."""
+        self._require("(")
+        args = self._items(")", self._expression)
+        if name in _PREFIX_FUNCTIONS:
+            return Call(name, args)
+        if not args:
+            self._fail()
+        call = _create_call(name, [_expression_to_argument(arg) for arg in args[1:]])
+        return _with_steps(args[0], [call])
 
 
-_parser: Any = Lark_StandAlone(transformer=MessagePathTransformer())  # ty: ignore[invalid-argument-type]  # generated parser stub
+_IN_LIST_RE = re.compile(r"in\s*\[(?!\s*\])")
+_CONSTANT_RE = re.compile(r"(?:true|false|null)(?![A-Za-z0-9_/.`-])", re.IGNORECASE)
+_QUOTED_TOPIC_RE = re.compile(r'"(?:[^"\\]|\\["\\])+"\s*[.{\[]')
 
 
 def parse_message_path(path: str) -> MessagePath:
     """
-    Parse a message path string into a MessagePath object.
+    Parse a message path or FoxQL expression.
 
     Args:
-        path: The message path string (e.g., "/topic.field[0]{x>5}")
+        path: The source, e.g. ``/topic.field[0]{x>5}`` or ``/topic.a.abs() - /topic.b``
 
     Returns:
         Parsed MessagePath object
 
     Raises:
-        LarkError: If the path syntax is invalid
-        MessagePathError: If a modifier name is unknown
+        MessagePathSyntaxError: If the syntax is invalid; also a ``LarkError``
+        MessagePathError: If a function is unknown, or the expression cannot be evaluated
     """
-    return _parser.parse(path)
+    return _Parser(path).parse()

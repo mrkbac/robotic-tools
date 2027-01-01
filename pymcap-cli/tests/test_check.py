@@ -961,6 +961,37 @@ topics:
     assert result.summary.endswith("has 1 failing values")
 
 
+@pytest.mark.parametrize(
+    ("rule", "level"),
+    [
+        (".value < 6", 0),
+        (".value < 5", 2),
+        (".value.@@max <= 5", 0),
+        (".value.@@max <= 4", 2),
+    ],
+)
+def test_check_condition_must_be_true(tmp_path: Path, rule: str, level: int) -> None:
+    path = tmp_path / "recording.mcap"
+    _write_json_mcap(
+        path,
+        [("/temperature", index, f'{{"value": {value}}}') for index, value in enumerate([2, 5, 4])],
+    )
+    spec = _spec(
+        f"""
+version: 1
+topics:
+  temperature:
+    topic: /temperature
+    values:
+      - '{rule}'
+"""
+    )
+
+    result = _result(check_mcap(str(path), spec), "temperature:/temperature/value[0]")
+
+    assert result.level == level
+
+
 def test_check_cross_message_max_assertion(tmp_path: Path) -> None:
     path = tmp_path / "recording.mcap"
     _write_json_mcap(

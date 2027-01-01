@@ -750,8 +750,12 @@ def _parse_value_rule(value: YamlValue, path: str) -> ValueRule:
         )
     )
     is_predicate = bool(parsed_path.segments) and isinstance(parsed_path.segments[-1], Filter)
-    if comparator_families == 0 and not is_predicate:
-        raise CheckSpecError(f"{path} must end in a filter or define min/max, equals, or one_of")
+    if comparator_families == 0 and parsed_path.is_condition:
+        equals = True
+    elif comparator_families == 0 and not is_predicate:
+        raise CheckSpecError(
+            f"{path} must end in a filter, be a condition, or define min/max, equals, or one_of"
+        )
     if comparator_families > 1:
         raise CheckSpecError(f"{path} cannot combine numeric bounds with equals or one_of")
     return ValueRule(path_source, parsed_path, minimum, maximum, equals, one_of)
