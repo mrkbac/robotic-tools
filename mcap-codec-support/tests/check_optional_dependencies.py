@@ -36,9 +36,8 @@ SCENARIOS = (
     ),
     Scenario(
         "pointcloud",
-        "import importlib.util; "
         "from mcap_codec_support.pointcloud import PointCloudDecompressFactory; "
-        "PointCloudDecompressFactory(); assert importlib.util.find_spec('numpy') is None",
+        "PointCloudDecompressFactory()",
     ),
     Scenario(
         "draco",

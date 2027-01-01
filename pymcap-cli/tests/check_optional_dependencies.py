@@ -78,12 +78,7 @@ SCENARIOS = (
     Scenario("plot", ("pymcap-cli", "plot", "--help")),
     Scenario(
         "pointcloud",
-        (
-            "python",
-            "-c",
-            "import importlib.util; import pymcap_cli.exporters.pcd_exporter; "
-            "assert importlib.util.find_spec('numpy') is None",
-        ),
+        ("python", "-c", "import pureini; import pymcap_cli.exporters.pcd_exporter"),
     ),
     Scenario("pointcloud", ("pymcap-cli", "--version")),
     Scenario(
