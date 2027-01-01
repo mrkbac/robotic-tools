@@ -471,6 +471,8 @@ def _compare(left: Any, operator: ComparisonOperator, right: Any) -> bool:
     function = _COMPARISON_FUNCTIONS.get(operator)
     if function is None:
         raise MessagePathError(f"Unsupported comparison operator: {operator}")
+    if type(left) in _PLAIN_NUMBER_TYPES and type(right) in _PLAIN_NUMBER_TYPES:  # Fast path
+        return function(left, right)
     is_equality = operator in (ComparisonOperator.EQUAL, ComparisonOperator.NOT_EQUAL)
     if right is None and is_equality:
         return (left is None) == (operator == ComparisonOperator.EQUAL)
@@ -485,6 +487,8 @@ def _compare(left: Any, operator: ComparisonOperator, right: Any) -> bool:
         )
     return bool(function(left, right))
 
+
+_PLAIN_NUMBER_TYPES = frozenset((int, float))
 
 _COMPARISON_FUNCTIONS: dict[ComparisonOperator, Callable[[Any, Any], Any]] = {
     ComparisonOperator.EQUAL: operator_functions.eq,
@@ -1360,8 +1364,12 @@ def _apply_to_each(
     """Apply a segment to each selected value; those without a result become ``_MISSING``."""
     results: list[Any] = []
     error: MessagePathError | None = None
+    is_field = type(segment) is FieldAccess
     for value in values:
         try:
+            if is_field and value is not None and value is not _MISSING:  # Fast path
+                results.append(segment.apply(value, variables))
+                continue
             result, is_selection = apply_segments(value, [segment], variables)
         except MessagePathUsageError:
             raise
