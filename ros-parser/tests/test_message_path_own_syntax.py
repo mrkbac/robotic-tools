@@ -126,6 +126,7 @@ def test_list_function_takes_each_or_all(path: str, expected: list[Any]) -> None
         ("{sizes.max() - 1==1}", ["car"]),
         # Their largest sum is that of all
         ("{sizes.sum()==sizes.sum().max()}", ["car", "bus"]),
+        ("{sizes[:].sum()==sizes[:].sum().max()}", ["car", "bus"]),
         # Of all, not only of what the filter before leaves
         ("{score<2}{score==score.max()}", []),
     ],
@@ -279,6 +280,7 @@ def _resolve(source: str) -> tuple[MessagePath, str]:
         ("/t.items[:]{sizes.max() > score.max().abs()}.name", "string[]"),
         ("/t.items[:]{(score * 2).max() > $limit}.name", "string[]"),
         ("/t.items[:]{on}.score", "float64[]"),
+        ("/t.items[:]{nope.max()==null}.score", "float64[]"),
         ("/t.items[:]{on and not name.contains('a')}.score", "float64[]"),
         ("/t.numbers[:]{.abs() > 2}", "int32[]"),
     ],
@@ -293,6 +295,7 @@ def test_resolve_type(source: str, expected: str) -> None:
         "/t.items[:].name.max()",
         "/t.numbers[:].contains(/t.numbers[0])",
         "/t.items[:]{nope}.name",
+        "/t.items[:]{nope.max()==1}.name",
         "/t.items[:]{name==name.max()}.name",
         "/t.items[:]{score.lower()=='a'}.name",
         "/t.items[:]{score.abs()=='a'}.name",

@@ -575,6 +575,10 @@ def _map_expression(
     return function(expression)
 
 
+def _is_empty(value: Any) -> bool:
+    return value is None or value is _MISSING or (isinstance(value, Selection) and not value)
+
+
 def _split_reducers(
     expression: Expression,
 ) -> Iterator[tuple[Expression, Sequence[PathSegment]]]:
@@ -621,7 +625,7 @@ class ExpressionFilter(FilterExpression):
         def reduce(part: Expression) -> Expression:
             for inner, (reducer, *steps) in _split_reducers(part):
                 numbers = [inner.evaluate(value, variables) for value in values]
-                numbers = [each for each in numbers if each is not None and each is not _MISSING]
+                numbers = [each for each in numbers if not _is_empty(each)]
                 # Otherwise each element has a list of its own
                 if numbers and all(map(_is_number, numbers)):
                     return Steps(Literal(reducer.apply(numbers, variables)), steps)
@@ -632,7 +636,10 @@ class ExpressionFilter(FilterExpression):
     def validate(self, element: ResolvedType, all_definitions: Definitions) -> None:
         def reduce(part: Expression) -> Expression:
             for inner, (_, *steps) in _split_reducers(part):
-                source = inner.resolve(element, all_definitions)
+                try:
+                    source = inner.resolve(element, all_definitions)
+                except ValidationError:  # Raised again below, unless it is compared with null
+                    return part
                 is_number = source.type is not None and _value_family(source.type) == "number"
                 if is_number and not source.is_selection:
                     return Steps(Literal(0.0), steps)
