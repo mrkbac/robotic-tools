@@ -159,12 +159,8 @@ def test_empty_list_is_read_with_the_schema_of_its_channel(types: tuple[str, str
         channel = Channel(
             id=id_, schema_id=id_, topic="/events", message_encoding="cdr", metadata={}
         )
-        schema = Schema(
-            id=id_,
-            name=f"test/msg/E{id_}",
-            encoding="ros2msg",
-            data=data,
-        )
+        data = f"{type_}[] values".encode()
+        schema = Schema(id=id_, name=f"test/msg/E{id_}", encoding="ros2msg", data=data)
         processor.on_channel(channel_context(channel), channel, schema)
 
     empty = b"\x00\x01\x00\x00" + bytes(4)
