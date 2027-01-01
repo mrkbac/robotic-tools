@@ -150,3 +150,24 @@ def test_missing_where_topic_is_reported_at_end() -> None:
 
     with pytest.raises(ValueError, match="/missing"):
         tuple(processor.finalize())
+
+
+@pytest.mark.parametrize("types", [("int32", "string"), ("string", "int32")])
+def test_empty_list_is_read_with_the_schema_of_its_channel(types: tuple[str, str]) -> None:
+    processor = MessagePredicateProcessor(["/events.values[:].length() == 0"])
+    for id_, type_ in enumerate(types, start=1):
+        channel = Channel(
+            id=id_, schema_id=id_, topic="/events", message_encoding="cdr", metadata={}
+        )
+        schema = Schema(
+            id=id_,
+            name=f"test/msg/E{id_}",
+            encoding="ros2msg",
+            data=data,
+        )
+        processor.on_channel(channel_context(channel), channel, schema)
+
+    empty = b"\x00\x01\x00\x00" + bytes(4)
+    for id_, type_ in enumerate(types, start=1):
+        # Of texts each has its own length, so an empty list has none
+        assert _keeps(processor, _StubMessage(id_, empty)) is (type_ == "int32")
