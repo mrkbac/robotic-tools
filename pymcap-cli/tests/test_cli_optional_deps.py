@@ -111,10 +111,10 @@ def test_cyclopts_dependency_excludes_untested_major_version() -> None:
     assert "<5" in cyclopts[0]
 
 
-def test_ros_parser_dependency_requires_stream_modifier_api() -> None:
+def test_ros_parser_dependency_requires_foxql_api() -> None:
     requirements = metadata.requires("pymcap-cli") or []
 
-    assert "ros-parser>=0.8.0" in requirements
+    assert "ros-parser>=0.12.0" in requirements
 
 
 def test_bridge_dependency_requires_server_endpoint_api() -> None:
