@@ -35,7 +35,7 @@ Repository = "https://github.com/mrkbac/robotic-tools"
 Issues = "https://github.com/mrkbac/robotic-tools/issues"
 
 [build-system]
-requires = ["scikit-build-core>=1.2,<2"]
+requires = ["scikit-build-core>=1.2.1,<2"]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
